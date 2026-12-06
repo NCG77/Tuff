@@ -2,13 +2,149 @@ name: Dependabot Auto-Merge
 
 on:
   pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+  statuses: read
 
 jobs:
   auto-merge:
-    if: github.actor == 'dependabot[bot]'
-    uses: NCG77/central-actions/.github/workflows/auto-merge-dependabot.yml@main
-    with:
-      pr-url: ${{ github.event.pull_request.html_url }}
-    permissions:
-      pull-requests: write
-      contents: write
+    if: >-
+      github.actor == 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Fetch Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@v2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Skip non-patch updates
+        if: steps.metadata.outputs.update-type != 'version-update:semver-patch'
+        env:
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+        run: |
+          echo "Skipping auto-merge for '$UPDATE_TYPE'. Only semver-patch updates are auto-merged."
+
+      - name: Wait for CI and Vercel checks, then merge patch update
+        if: steps.metadata.outputs.update-type == 'version-update:semver-patch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          import time
+          import urllib.request
+
+          repo = os.environ["REPO"]
+          sha = os.environ["HEAD_SHA"]
+          token = os.environ["GH_TOKEN"]
+          required_ci_jobs = {
+              "Frontend (Type-check, Lint, Build)",
+              "Backend (Pytest)",
+          }
+
+          def api_get(path: str) -> dict:
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}{path}",
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          deadline = time.time() + 15 * 60
+          start = time.time()
+          vercel_grace_seconds = 120
+
+          while time.time() < deadline:
+              check_runs = api_get(f"/commits/{sha}/check-runs").get("check_runs", [])
+              latest_runs = {}
+              for run in check_runs:
+                  latest_runs[run["name"]] = run
+
+              ci_done = True
+              for name in required_ci_jobs:
+                  run = latest_runs.get(name)
+                  if not run or run.get("status") != "completed":
+                      ci_done = False
+                  elif run.get("conclusion") != "success":
+                      print(f"CI check '{name}' failed with conclusion={run.get('conclusion')}")
+                      sys.exit(1)
+
+              vercel_check_runs = [
+                  r for name, r in latest_runs.items()
+                  if "vercel" in name.lower()
+              ]
+              for r in vercel_check_runs:
+                  if r.get("status") == "completed" and r.get("conclusion") not in {"success", "neutral", "skipped"}:
+                      print(f"Vercel check-run '{r.get('name')}' failed with conclusion={r.get('conclusion')}")
+                      sys.exit(1)
+
+              combined = api_get(f"/commits/{sha}/status")
+              vercel_statuses = [
+                  s for s in combined.get("statuses", [])
+                  if s.get("context", "").lower().startswith("vercel")
+              ]
+              failed_vercel = [
+                  s for s in vercel_statuses if s.get("state") in {"failure", "error"}
+              ]
+              if failed_vercel:
+                  print(
+                      f"Vercel deployment check failed (state={failed_vercel[0].get('state')}): "
+                      f"{failed_vercel[0].get('description')}"
+                  )
+                  sys.exit(1)
+
+              if vercel_statuses:
+                  vercel_state = (
+                      "success"
+                      if all(s.get("state") == "success" for s in vercel_statuses)
+                      else "pending"
+                  )
+              elif vercel_check_runs:
+                  vercel_state = (
+                      "success"
+                      if all(r.get("status") == "completed" for r in vercel_check_runs)
+                      else "pending"
+                  )
+              else:
+                  vercel_state = None
+
+              vercel_done = (
+                  vercel_state == "success"
+                  or (vercel_state is None and (time.time() - start) >= vercel_grace_seconds)
+              )
+
+              print(
+                  f"Waiting for checks on {sha[:7]}: "
+                  f"ci_done={ci_done}, vercel_state={vercel_state or 'none'}"
+              )
+
+              if ci_done and vercel_done:
+                  print("All required CI and Vercel checks passed.")
+                  sys.exit(0)
+
+              time.sleep(15)
+
+          print("Timed out waiting for CI/Vercel checks to pass.")
+          sys.exit(1)
+          PY
+
+          gh pr merge "$PR_URL" --squash --delete-branch --match-head-commit "$HEAD_SHA"
