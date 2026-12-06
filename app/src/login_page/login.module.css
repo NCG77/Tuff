@@ -266,7 +266,7 @@
   }
 
   .left {
-    padding: 20px;
+    padding: 64px 20px 24px;
     min-height: 100vh;
   }
 
@@ -277,7 +277,7 @@
 
 @media (max-width: 480px) {
   .left {
-    padding: 16px;
+    padding: 60px 16px 20px;
   }
 
   .card {
