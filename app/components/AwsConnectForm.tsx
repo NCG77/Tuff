@@ -254,6 +254,8 @@ export default function AwsConnectForm({
             top: "20px",
             left: "50%",
             transform: "translateX(-50%)",
+            width: "calc(100% - 32px)",
+            maxWidth: "460px",
             background: "#fff9c4",
             border: "1px solid #fbc02d",
             padding: "16px 24px",

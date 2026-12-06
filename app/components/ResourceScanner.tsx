@@ -27,7 +27,7 @@ export default function ResourceScanner({
 
   return (
     <div className={styles.resourceCardsPanel}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "16px" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "12px", marginBottom: "16px" }}>
         <h3 className={styles.scannerTitle} style={{ marginBottom: 0 }}>
           Select Resource Type to Analyze
         </h3>

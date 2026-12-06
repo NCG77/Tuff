@@ -78,7 +78,7 @@ const styles = {
     transition: 'transform 200ms',
   },
   content: {
-    padding: '40px 32px 32px 32px',
+    padding: 'clamp(24px, 5vw, 40px) clamp(20px, 5vw, 32px) clamp(24px, 5vw, 32px)',
     display: 'flex',
     flexDirection: 'column' as const,
     alignItems: 'center',

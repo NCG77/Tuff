@@ -1,5 +1,6 @@
 "use client";
 
+import styles from "@/app/src/main_page/page.module.css";
 import type { DashboardTab } from "@/app/lib/types";
 
 interface TabFiltersProps {
@@ -18,15 +19,7 @@ export default function TabFilters({
   securityCount,
 }: TabFiltersProps) {
   return (
-    <div
-      style={{
-        display: "flex",
-        gap: "12px",
-        marginBottom: "24px",
-        borderBottom: "1px solid rgba(139, 115, 85, 0.2)",
-        paddingBottom: "12px",
-      }}
-    >
+    <div className={styles.tabFiltersBar}>
       <button
         onClick={() => setActiveTab("all")}
         style={{

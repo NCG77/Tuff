@@ -36,12 +36,12 @@ export default function LogsPanel({ actionHistory }: LogsPanelProps) {
                 bottom of a scrolling list. */}
             {actionHistory.map((record) => (
               <div key={record.id} className={styles.logRow}>
-                <span className={styles.logCell} title={formatTimestamp(record.timestamp)}>
+                <span className={styles.logCell} data-label="Timestamp" title={formatTimestamp(record.timestamp)}>
                   {formatRelativeTime(record.timestamp) || formatTimestamp(record.timestamp)}
                 </span>
-                <span className={styles.logCell}>{record.resourceId}</span>
-                <span className={styles.logCell}>{record.type}</span>
-                <span className={`${styles.logCell} ${styles[`status${record.action}`]}`}>
+                <span className={styles.logCell} data-label="Resource ID">{record.resourceId}</span>
+                <span className={styles.logCell} data-label="Type">{record.type}</span>
+                <span className={`${styles.logCell} ${styles[`status${record.action}`]}`} data-label="Action">
                   {record.action}
                 </span>
               </div>

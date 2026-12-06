@@ -20,6 +20,8 @@ import {
   HelpCircle,
   LogOut,
   ShieldAlert,
+  Menu,
+  X,
 } from "lucide-react";
 import { api, devLog, devError, extractErrorMessage, networkErrorMessage, isTuffCreditsExhausted, parseErrorDetail } from "@/app/lib/config";
 import {
@@ -131,6 +133,7 @@ export default function MainPage() {
   const [tier, setTier] = useState<string>("free");
   const [credits, setCredits] = useState<number>(0);
   const [isPricingModalOpen, setIsPricingModalOpen] = useState(false);
+  const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
   const [alertConfigs, setAlertConfigs] = useState<AlertConfig[]>([]);
   const [triggeredAlerts, setTriggeredAlerts] = useState<TriggeredAlert[]>([]);
@@ -145,6 +148,15 @@ export default function MainPage() {
   useEffect(() => {
     if (!loading && !user) router.replace("/src/login_page");
   }, [user, loading, router]);
+
+  useEffect(() => {
+    if (!isMobileMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setIsMobileMenuOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isMobileMenuOpen]);
 
   const authHeaders = useCallback(async () => {
     if (!user) return null;
@@ -786,10 +798,26 @@ export default function MainPage() {
 
   return (
     <div className={styles.dashboardLayout}>
-      <aside className={styles.sidebar}>
+      {isMobileMenuOpen && (
+        <div
+          className={styles.sidebarBackdrop}
+          onClick={() => setIsMobileMenuOpen(false)}
+          aria-hidden="true"
+        />
+      )}
+
+      <aside className={`${styles.sidebar} ${isMobileMenuOpen ? styles.active : ""}`}>
         <div className={styles.sidebarLogo}>
           <span className={styles.logoText}>Tuff</span>
           <span className={styles.logoSubtext}>{"// console"}</span>
+          <button
+            type="button"
+            className={styles.sidebarCloseBtn}
+            onClick={() => setIsMobileMenuOpen(false)}
+            aria-label="Close navigation menu"
+          >
+            <X size={18} />
+          </button>
         </div>
 
         <nav className={styles.navLinks} aria-label="Dashboard sections">
@@ -802,7 +830,10 @@ export default function MainPage() {
                   ? `${styles.navItem} ${styles.navItemActive}`
                   : styles.navItem
               }
-              onClick={() => setActiveTab(item.tab)}
+              onClick={() => {
+                setActiveTab(item.tab);
+                setIsMobileMenuOpen(false);
+              }}
               aria-current={activeTab === item.tab ? "page" : undefined}
             >
               {item.icon}
@@ -812,7 +843,14 @@ export default function MainPage() {
         </nav>
 
         <div className={styles.sidebarActions}>
-          <button type="button" className={styles.navItem} onClick={handleStartScan}>
+          <button
+            type="button"
+            className={styles.navItem}
+            onClick={() => {
+              handleStartScan();
+              setIsMobileMenuOpen(false);
+            }}
+          >
             <FileText size={18} />
             <span>Scan Resources</span>
           </button>
@@ -820,7 +858,10 @@ export default function MainPage() {
           <button
             type="button"
             className={styles.connectAwsBtn}
-            onClick={() => setShowAwsForm((prev) => !prev)}
+            onClick={() => {
+              setShowAwsForm((prev) => !prev);
+              setIsMobileMenuOpen(false);
+            }}
             aria-expanded={showAwsForm}
           >
             <Wallet size={18} />
@@ -834,13 +875,23 @@ export default function MainPage() {
                 ? `${styles.navItem} ${styles.navItemActive}`
                 : styles.navItem
             }
-            onClick={() => setActiveTab("help")}
+            onClick={() => {
+              setActiveTab("help");
+              setIsMobileMenuOpen(false);
+            }}
           >
             <HelpCircle size={18} />
             <span>Help</span>
           </button>
 
-          <button type="button" onClick={handleLogout} className={styles.logoutItem}>
+          <button
+            type="button"
+            onClick={() => {
+              setIsMobileMenuOpen(false);
+              handleLogout();
+            }}
+            className={styles.logoutItem}
+          >
             <LogOut size={18} />
             <span>Logout</span>
           </button>
@@ -857,9 +908,20 @@ export default function MainPage() {
 
       <main className={styles.mainContent}>
         <div className={styles.topbar}>
-          <h1>{TAB_TITLES[activeTab]}</h1>
+          <div className={styles.topbarTitleGroup}>
+            <button
+              type="button"
+              className={styles.mobileMenuBtn}
+              onClick={() => setIsMobileMenuOpen((prev) => !prev)}
+              aria-label="Open navigation menu"
+              aria-expanded={isMobileMenuOpen}
+            >
+              <Menu size={20} />
+            </button>
+            <h1>{TAB_TITLES[activeTab]}</h1>
+          </div>
           <div className={styles.topbarRight}>
-            <div className="flex items-center gap-3 mr-4">
+            <div className={styles.topbarPlanWrap}>
               <div
                 title={`${credits} AI credits remaining`}
                 style={{

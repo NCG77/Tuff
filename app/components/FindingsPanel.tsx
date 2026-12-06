@@ -178,9 +178,9 @@ export default function FindingsPanel({
   return (
     <div className={`${styles.largeCard} ${styles.findingsCard}`}>
       <div className={styles.cardHeader} style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", width: "100%" }}>
+        <div className={styles.findingsTopRow}>
           <h3 style={{ margin: 0 }}>Cloud Resources Requiring Action</h3>
-          <div style={{ display: "flex", gap: "12px", alignItems: "center" }}>
+          <div style={{ display: "flex", gap: "12px", alignItems: "center", flexWrap: "wrap" }}>
             {availableRegions.length > 1 && (
               <select
                 aria-label="Filter by region"
@@ -326,6 +326,7 @@ export default function FindingsPanel({
                     {isActionable(f) && f.type.includes("EC2") && (
                       <select
                         aria-label={`Choose another action for ${f.id}`}
+                        className={styles.moreActionsSelect}
                         defaultValue=""
                         onChange={(e) => {
                           const val = e.target.value;
@@ -336,19 +337,6 @@ export default function FindingsPanel({
                           } else {
                             requestApproval(f, "scale_instance", val);
                           }
-                        }}
-                        style={{
-                          background: "rgba(139, 115, 85, 0.1)",
-                          color: "#8b7355",
-                          border: "1px solid rgba(139, 115, 85, 0.3)",
-                          padding: "6px 10px",
-                          borderRadius: "4px",
-                          fontSize: "12px",
-                          fontWeight: 600,
-                          cursor: "pointer",
-                          outline: "none",
-                          fontFamily: "Jost, sans-serif",
-                          marginLeft: "8px",
                         }}
                       >
                         <option value="">More actions…</option>
@@ -475,6 +463,8 @@ export default function FindingsPanel({
                   display: "flex",
                   justifyContent: "space-between",
                   alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: "10px",
                   marginBottom: "12px",
                 }}
               >
@@ -627,6 +617,7 @@ export default function FindingsPanel({
             left: 0,
             right: 0,
             bottom: 0,
+            padding: "16px",
             backgroundColor: "rgba(0,0,0,0.4)",
             backdropFilter: "blur(4px)",
             display: "flex",
@@ -642,7 +633,8 @@ export default function FindingsPanel({
               background: "#f9f7f4",
               border: "1px solid rgba(139, 115, 85, 0.3)",
               borderRadius: "12px",
-              padding: "32px",
+              padding: "28px 24px",
+              width: "100%",
               maxWidth: "440px",
               textAlign: "center",
               boxShadow: "0 20px 40px rgba(139, 115, 85, 0.15)",

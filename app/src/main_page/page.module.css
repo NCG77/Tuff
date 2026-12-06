@@ -1532,3 +1532,304 @@
 .findingGroupBlock .findingRow:last-child {
   border-bottom: none;
 }
+
+/* Mobile-only navigation controls (hidden on desktop > 768px) */
+.mobileMenuBtn,
+.sidebarCloseBtn,
+.sidebarBackdrop {
+  display: none;
+}
+
+/* Shared desktop base layout classes (overridden below at <= 768px) */
+.topbarTitleGroup {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.topbarPlanWrap {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-right: 16px;
+}
+
+.findingsTopRow {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
+  gap: 12px;
+}
+
+.moreActionsSelect {
+  background: rgba(139, 115, 85, 0.1);
+  color: #8b7355;
+  border: 1px solid rgba(139, 115, 85, 0.3);
+  padding: 6px 10px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  outline: none;
+  font-family: 'Jost', sans-serif;
+  margin-left: 8px;
+}
+
+.tabFiltersBar {
+  display: flex;
+  gap: 12px;
+  margin-bottom: 24px;
+  border-bottom: 1px solid rgba(139, 115, 85, 0.2);
+  padding-bottom: 12px;
+}
+
+.helpContainer {
+  padding: 24px;
+  font-family: 'Jost', sans-serif;
+}
+
+.helpSection {
+  background: rgba(255, 255, 255, 0.5);
+  border-radius: 16px;
+  padding: 32px;
+  border: 1px solid rgba(139, 115, 85, 0.15);
+  box-shadow: 0 10px 30px rgba(139, 115, 85, 0.05);
+}
+
+.helpManualGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 24px;
+}
+
+/* Mobile-only responsive overrides (desktop > 768px untouched) */
+@media (max-width: 768px) {
+  .mobileMenuBtn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 40px;
+    height: 40px;
+    flex-shrink: 0;
+    border-radius: 8px;
+    background: rgba(139, 115, 85, 0.1);
+    border: 1px solid rgba(139, 115, 85, 0.3);
+    color: #8b7355;
+    cursor: pointer;
+  }
+
+  .sidebar {
+    background: rgba(245, 241, 237, 0.98);
+    box-shadow: 4px 0 24px rgba(0, 0, 0, 0.15);
+  }
+
+  .sidebarCloseBtn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-left: auto;
+    width: 34px;
+    height: 34px;
+    border-radius: 6px;
+    background: transparent;
+    border: 1px solid rgba(139, 115, 85, 0.25);
+    color: #8b7355;
+    cursor: pointer;
+  }
+
+  .sidebarBackdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: rgba(28, 25, 23, 0.45);
+    backdrop-filter: blur(2px);
+    z-index: 999;
+  }
+
+  .mainContent {
+    margin-left: 0;
+    padding: 20px 16px;
+    gap: 20px;
+  }
+
+  .topbar {
+    gap: 12px;
+  }
+
+  .topbar h1 {
+    font-size: 24px;
+    line-height: 1.2;
+  }
+
+  .topbarRight {
+    width: 100%;
+  }
+
+  .topbarPlanWrap {
+    width: 100%;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-right: 0;
+  }
+
+  .largeCard {
+    padding: 18px 16px;
+  }
+
+  .findingsTopRow {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .tabFiltersBar {
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 16px;
+  }
+
+  .queueCols {
+    display: none;
+  }
+
+  .findingRow {
+    grid-template-columns: 1fr auto;
+    gap: 10px 12px;
+    padding: 14px;
+    align-items: start;
+  }
+
+  .findingIdWrapper {
+    grid-column: 1 / 2;
+    min-width: 0;
+  }
+
+  .findingId {
+    word-break: break-word;
+  }
+
+  .findingRegion,
+  .findingCost,
+  .findingSave,
+  .findingCpu {
+    font-size: 12px;
+  }
+
+  .actionButtons {
+    grid-column: 1 / -1;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    width: 100%;
+  }
+
+  .approveBtn,
+  .dismissBtn {
+    min-height: 38px;
+  }
+
+  .moreActionsSelect {
+    margin-left: 0;
+    min-height: 38px;
+    flex: 1 1 150px;
+  }
+
+  .detailPanel {
+    width: 100%;
+    z-index: 1100;
+    border-left: none;
+    border-top: none;
+  }
+
+  .detailHeader {
+    padding: 16px;
+  }
+
+  .detailContent {
+    padding: 16px;
+  }
+
+  .detailActions {
+    flex-wrap: wrap;
+    padding-bottom: 16px;
+  }
+
+  .alertForm {
+    grid-template-columns: 1fr;
+    padding: 14px;
+  }
+
+  .alertConfigHeader,
+  .alertHistoryHeader,
+  .logsHeader {
+    display: none;
+  }
+
+  .alertConfigRow,
+  .alertHistoryRow,
+  .logRow {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 14px;
+    border: 1px solid rgba(139, 115, 85, 0.15);
+    border-radius: 6px;
+    margin-bottom: 8px;
+  }
+
+  .configCell,
+  .historyCell,
+  .logCell {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    font-size: 12px;
+    text-align: right;
+    word-break: break-word;
+  }
+
+  .configCell::before,
+  .historyCell::before,
+  .logCell::before {
+    content: attr(data-label);
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: #8b7355;
+    font-weight: 700;
+    text-align: left;
+    flex-shrink: 0;
+  }
+
+  .removeAlertBtn {
+    align-self: flex-end;
+    min-height: 36px;
+    padding: 6px 14px;
+  }
+
+  .helpContainer {
+    padding: 4px;
+  }
+
+  .helpSection {
+    padding: 20px 16px;
+  }
+
+  .helpManualGrid {
+    grid-template-columns: 1fr;
+    gap: 16px;
+  }
+
+  .helpSection code {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+}
+
+@media (max-width: 480px) {
+  .resourceCardsGrid {
+    grid-template-columns: 1fr;
+  }
+}

@@ -187,16 +187,16 @@ export default function AlertsPanel({
               </div>
               {alertConfigs.map((config) => (
                 <div key={config.id} className={styles.alertConfigRow}>
-                  <span className={styles.configCell}>
+                  <span className={styles.configCell} data-label="Resource">
                     {config.resourceType}
                   </span>
-                  <span className={styles.configCell}>
+                  <span className={styles.configCell} data-label="Metric">
                     {METRIC_LABELS[config.metric] ?? config.metric}
                   </span>
-                  <span className={styles.configCell}>
+                  <span className={styles.configCell} data-label="Condition">
                     {config.thresholdType}
                   </span>
-                  <span className={styles.configCell}>{config.threshold}</span>
+                  <span className={styles.configCell} data-label="Threshold">{config.threshold}</span>
                   <button
                     className={styles.removeAlertBtn}
                     onClick={() => onRemoveAlert(config.id)}
@@ -246,18 +246,19 @@ export default function AlertsPanel({
                   key={`${alert.configId}-${alert.resourceId}-${alert.timestamp}`}
                   className={styles.alertHistoryRow}
                 >
-                  <span className={styles.historyCell}>{formatTimestamp(alert.timestamp)}</span>
-                  <span className={styles.historyCell}>{alert.resourceId}</span>
-                  <span className={styles.historyCell}>{alert.resourceType}</span>
-                  <span className={styles.historyCell}>
+                  <span className={styles.historyCell} data-label="Timestamp">{formatTimestamp(alert.timestamp)}</span>
+                  <span className={styles.historyCell} data-label="Resource ID">{alert.resourceId}</span>
+                  <span className={styles.historyCell} data-label="Type">{alert.resourceType}</span>
+                  <span className={styles.historyCell} data-label="Metric">
                     {METRIC_LABELS[alert.metric] ?? alert.metric}
                   </span>
-                  <span className={styles.historyCell}>
+                  <span className={styles.historyCell} data-label="Value">
                     {Number.isFinite(alert.value) ? Number(alert.value).toFixed(2) : "—"}
                   </span>
-                  <span className={styles.historyCell}>{alert.threshold}</span>
+                  <span className={styles.historyCell} data-label="Threshold">{alert.threshold}</span>
                   <span
                     className={`${styles.historyCell} ${styles[`alertCondition${alert.condition}`]}`}
+                    data-label="Condition"
                   >
                     {alert.condition}
                   </span>

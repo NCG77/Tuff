@@ -1,9 +1,10 @@
 import React from 'react';
 import { BookOpen, Key, Shield, Zap, Info, ArrowRight } from 'lucide-react';
+import styles from '@/app/src/main_page/page.module.css';
 
 export default function HelpPanel({ onUpgradeClick }: { onUpgradeClick: () => void }) {
   return (
-    <div style={{ padding: '24px', fontFamily: 'Jost, sans-serif' }}>
+    <div className={styles.helpContainer}>
       <div style={{ 
         maxWidth: '1000px', 
         margin: '0 auto', 
@@ -27,13 +28,7 @@ export default function HelpPanel({ onUpgradeClick }: { onUpgradeClick: () => vo
           </p>
         </div>
 
-        <section style={{ 
-          background: 'rgba(255, 255, 255, 0.5)', 
-          borderRadius: '16px', 
-          padding: '32px',
-          border: '1px solid rgba(139, 115, 85, 0.15)',
-          boxShadow: '0 10px 30px rgba(139, 115, 85, 0.05)'
-        }}>
+        <section className={styles.helpSection}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '20px' }}>
             <div style={{ padding: '10px', background: 'rgba(139, 115, 85, 0.1)', borderRadius: '12px' }}>
               <Key style={{ color: '#8b7355', width: '24px', height: '24px' }} />
@@ -69,13 +64,7 @@ export default function HelpPanel({ onUpgradeClick }: { onUpgradeClick: () => vo
           </div>
         </section>
 
-        <section style={{ 
-          background: 'rgba(255, 255, 255, 0.5)', 
-          borderRadius: '16px', 
-          padding: '32px',
-          border: '1px solid rgba(139, 115, 85, 0.15)',
-          boxShadow: '0 10px 30px rgba(139, 115, 85, 0.05)'
-        }}>
+        <section className={styles.helpSection}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '20px' }}>
             <div style={{ padding: '10px', background: 'rgba(139, 115, 85, 0.1)', borderRadius: '12px' }}>
               <Zap style={{ color: '#8b7355', width: '24px', height: '24px' }} />
@@ -94,13 +83,7 @@ export default function HelpPanel({ onUpgradeClick }: { onUpgradeClick: () => vo
           </div>
         </section>
 
-        <section style={{ 
-          background: 'rgba(255, 255, 255, 0.5)', 
-          borderRadius: '16px', 
-          padding: '32px',
-          border: '1px solid rgba(139, 115, 85, 0.15)',
-          boxShadow: '0 10px 30px rgba(139, 115, 85, 0.05)'
-        }}>
+        <section className={styles.helpSection}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '20px' }}>
             <div style={{ padding: '10px', background: 'rgba(139, 115, 85, 0.1)', borderRadius: '12px' }}>
               <BookOpen style={{ color: '#8b7355', width: '24px', height: '24px' }} />
@@ -108,7 +91,7 @@ export default function HelpPanel({ onUpgradeClick }: { onUpgradeClick: () => vo
             <h3 style={{ fontSize: '22px', fontWeight: 600, color: '#6b5344' }}>Application Manual</h3>
           </div>
           
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '24px' }}>
+          <div className={styles.helpManualGrid}>
             
             <div style={{ padding: '20px', border: '1px solid rgba(139, 115, 85, 0.1)', borderRadius: '12px', background: 'rgba(255, 255, 255, 0.3)' }}>
               <h4 style={{ fontSize: '18px', fontWeight: 600, color: '#6b5344', marginBottom: '12px' }}>Cloud Overview</h4>
@@ -135,10 +118,8 @@ export default function HelpPanel({ onUpgradeClick }: { onUpgradeClick: () => vo
           </div>
         </section>
 
-        <section style={{ 
+        <section className={styles.helpSection} style={{ 
           background: 'linear-gradient(135deg, rgba(139, 115, 85, 0.05), rgba(110, 90, 65, 0.1))', 
-          borderRadius: '16px', 
-          padding: '32px',
           border: '1px solid rgba(139, 115, 85, 0.25)',
           boxShadow: '0 10px 30px rgba(139, 115, 85, 0.08)'
         }}>
