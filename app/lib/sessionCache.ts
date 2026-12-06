@@ -1,6 +1,6 @@
 /**
  * Short-lived sessionStorage cache for dashboard API slices.
- * Avoids cold-hitting Supabase on every refresh within the TTL window.
+ * Avoids cold-hitting the database on every refresh within the TTL window.
  */
 
 const PREFIX = "tuff:dash:";

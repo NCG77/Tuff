@@ -14,7 +14,7 @@ Two things about the previous version of this script are worth knowing, because
 they made it ineffective and, in one case, dangerous:
 
 1. It used ``auth.uid()``, which is a Supabase extension and does not exist on
-   plain PostgreSQL or RDS. Every ``CREATE POLICY`` therefore failed while the
+   plain PostgreSQL, Neon, or RDS. Every ``CREATE POLICY`` therefore failed while the
    preceding ``ENABLE ROW LEVEL SECURITY`` succeeded -- leaving tables with RLS
    on and no policies at all.
 2. It ran every statement inside a single ``engine.begin()`` transaction. In
@@ -44,8 +44,9 @@ from dotenv import load_dotenv
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
-# Match the loading order the rest of the backend uses so this script talks to
-# the same database as the API.
+# Match the loading order the rest of the backend uses (backend/.env.local ->
+# backend/.env -> root .env fallback) so this script talks to the same database
+# as the API.
 _HERE = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(_HERE, ".env.local"))
 load_dotenv(os.path.join(_HERE, ".env"))

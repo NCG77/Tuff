@@ -20,12 +20,13 @@ from sqlalchemy.orm import Session
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Prefer .env.local (local overrides) then .env. load_dotenv alone only looks
-# for ".env", which is why a backend that only ships .env.local previously
-# started with every setting missing.
+# Prefer backend/.env.local (local overrides), then backend/.env, then fall back
+# to the repository root .env (e.g., DATABASE_URL written by `neon init`).
+# Existing process environment variables always take precedence.
 _HERE = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(_HERE, ".env.local"))
 load_dotenv(os.path.join(_HERE, ".env"))
+load_dotenv(os.path.join(_HERE, os.pardir, ".env"))
 
 from ai_insights import CREDITS_PER_FINDING, ai_configured, explain_finding, humanize_insight
 from aws_engine import AWSEngine
@@ -39,6 +40,7 @@ from db import (
     UserSubscription,
     get_db,
     init_db,
+    redact_db_credentials,
     utcnow,
 )
 from security import (
@@ -137,7 +139,7 @@ async def lifespan(_: FastAPI):
         logger.error(
             "Database initialization failed during startup: %s. "
             "Server will start in degraded mode; database-dependent routes will fail or retry upon request.",
-            e,
+            redact_db_credentials(str(e)),
         )
     if not ai_configured():
         logger.warning("No AI provider configured; /api/analyze will reject requests.")
@@ -442,7 +444,7 @@ def bootstrap_me(
     """Single auth + single DB session for dashboard slices.
 
     Replaces the old parallel sync/config/logs/triggered fan-out that paid
-    Firebase verify and a Supabase checkout four times on every reload.
+    Firebase verify and a database checkout four times on every reload.
     """
     t0 = time.perf_counter()
     requested = {part.strip().lower() for part in include.split(",") if part.strip()}
@@ -1826,8 +1828,8 @@ def health_timing(
 
     Auth cost is mostly paid inside ``get_current_user`` before this body runs;
     ``auth_dependency_ms`` is only the residual. ``db_select_ms`` is a bare
-    ``SELECT 1`` against Supabase — if that alone is tens of seconds, the
-    pooler/network path is the bottleneck.
+    ``SELECT 1`` against PostgreSQL (Neon) — if that alone is tens of seconds, the
+    cold-wake or network path is the bottleneck.
     """
     body_t0 = time.perf_counter()
     db_t0 = time.perf_counter()
@@ -1840,7 +1842,7 @@ def health_timing(
         "handler_ms": round((time.perf_counter() - body_t0) * 1000, 1),
         "hint": (
             "Compare server log 'Firebase token verified … ms' (or cache hit) "
-            "with db_select_ms. Large db_select_ms ⇒ Supabase connect path; "
+            "with db_select_ms. Large db_select_ms ⇒ database connect/cold-wake path; "
             "large verify ms ⇒ Firebase/network."
         ),
     }

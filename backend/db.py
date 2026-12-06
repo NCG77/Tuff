@@ -1,56 +1,113 @@
 from sqlalchemy import create_engine, Column, String, Float, DateTime, JSON, Integer, Boolean, Index
-from sqlalchemy.orm import declarative_base
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import declarative_base, sessionmaker
 from datetime import datetime, timezone
+import logging
 import os
+import re
+import time
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from dotenv import load_dotenv
 
+# Load backend/.env.local, then backend/.env, then fall back to the repository
+# root .env (e.g., DATABASE_URL written by `neon init`). Earlier files and
+# existing process environment variables take precedence.
 _HERE = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(_HERE, ".env.local"))
 load_dotenv(os.path.join(_HERE, ".env"))
+load_dotenv(os.path.join(_HERE, os.pardir, ".env"))
 
-DATABASE_URL = os.getenv("DATABASE_URL")
-if not DATABASE_URL:
-    import logging
-    logging.warning("DATABASE_URL is not set. Defaulting to ephemeral SQLite database.")
-    DATABASE_URL = "sqlite:///./tuff_local.db"
-elif DATABASE_URL.startswith("postgres://"):
-    # Normalize legacy postgres:// URI provided by platforms like Render
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+logger = logging.getLogger(__name__)
 
-# Supabase transaction pooler (:6543) + SQLAlchemy's own pool causes slow,
-# flaky checkouts. Prefer session mode (:5432) or the direct db host.
-if ":6543" in DATABASE_URL:
-    import logging as _logging
+_LOCAL_DB_HOSTS = {"localhost", "127.0.0.1", "::1"}
+_CREDENTIAL_URI_RE = re.compile(r"(://)[^:@/\s]+:[^@/\s]+(@)")
 
-    _logging.getLogger(__name__).warning(
-        "DATABASE_URL uses port 6543 (transaction pooler). For FastAPI + "
-        "SQLAlchemy prefer session mode on port 5432 to avoid multi-second "
-        "connection stalls."
-    )
 
-_connect_args = {}
-_engine_kwargs = {
-    "echo": False,
-    "pool_pre_ping": True,
-}
+def redact_db_credentials(message: str) -> str:
+    """Mask ``user:password`` inside URI-like substrings before logging."""
+    return _CREDENTIAL_URI_RE.sub(r"\1***:***\2", message)
 
-if DATABASE_URL.startswith("sqlite"):
-    # SQLite is fine for local preview; FastAPI serves requests from worker
-    # threads, so check_same_thread must be disabled. Connection pooling
-    # knobs below are Postgres-specific and are skipped here.
-    _connect_args["check_same_thread"] = False
-else:
-    # Session-mode Postgres: keep a small warm pool. Recycle before typical
-    # pooler idle timeouts so checkouts do not wait on a dead socket.
-    _engine_kwargs.update(
-        {
-            "pool_size": 5,
-            "max_overflow": 10,
-            "pool_recycle": 300,
-            "pool_timeout": 30,
-        }
-    )
+
+def normalize_database_url(raw_url: str | None) -> str:
+    """Normalize a DATABASE_URL for SQLAlchemy and Neon Serverless PostgreSQL.
+
+    - Falls back to local SQLite when unset.
+    - Converts legacy ``postgres://`` scheme to ``postgresql://``.
+    - Ensures ``sslmode=require`` is present for non-local PostgreSQL hosts
+      (required by Neon and most managed PostgreSQL providers).
+    """
+    if not raw_url or not raw_url.strip():
+        logger.warning("DATABASE_URL is not set. Defaulting to ephemeral SQLite database.")
+        return "sqlite:///./tuff_local.db"
+
+    url = raw_url.strip()
+    if url.startswith("postgres://"):
+        # Normalize legacy postgres:// URI provided by platforms like Render
+        url = url.replace("postgres://", "postgresql://", 1)
+
+    if url.startswith("sqlite"):
+        return url
+
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.port == 6543:
+        logger.warning(
+            "DATABASE_URL uses port 6543 (transaction pooler). Prefer Neon PostgreSQL "
+            "or direct/session mode on port 5432 to avoid connection stalls."
+        )
+
+    if host and host not in _LOCAL_DB_HOSTS:
+        query_params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        if "sslmode" not in query_params:
+            query_params["sslmode"] = "require"
+            parsed = parsed._replace(query=urlencode(query_params))
+            url = urlunparse(parsed)
+
+    return url
+
+
+def build_engine_options(database_url: str) -> tuple[dict, dict]:
+    """Return ``(connect_args, engine_kwargs)`` tuned for SQLite or Neon Postgres.
+
+    Enables ``pool_pre_ping`` for all engines. For PostgreSQL, sets
+    ``connect_timeout=15`` (for Neon serverless cold-wake), ``pool_recycle=180``
+    (under Neon's 5-minute idle suspend), and disables psycopg v3 prepared
+    statements (``prepare_threshold=None``) on ``-pooler`` hostnames.
+    """
+    connect_args: dict = {}
+    engine_kwargs: dict = {
+        "echo": False,
+        "pool_pre_ping": True,
+    }
+
+    if database_url.startswith("sqlite"):
+        # SQLite is fine for local preview; FastAPI serves requests from worker
+        # threads, so check_same_thread must be disabled. Connection pooling
+        # knobs below are Postgres-specific and are skipped here.
+        connect_args["check_same_thread"] = False
+    else:
+        # Allow enough connect_timeout for Neon serverless compute cold-wake
+        # (~0.5-2s typical) and recycle connections under Neon's 5m idle suspend.
+        connect_args["connect_timeout"] = 15
+        if database_url.startswith("postgresql+psycopg:") and "-pooler" in database_url:
+            # psycopg v3 auto-prepares statements, which conflicts with PgBouncer
+            # transaction pooling on Neon's `-pooler` hostnames.
+            connect_args["prepare_threshold"] = None
+
+        engine_kwargs.update(
+            {
+                "pool_size": 5,
+                "max_overflow": 10,
+                "pool_recycle": 180,
+                "pool_timeout": 30,
+            }
+        )
+
+    return connect_args, engine_kwargs
+
+
+DATABASE_URL = normalize_database_url(os.getenv("DATABASE_URL"))
+_connect_args, _engine_kwargs = build_engine_options(DATABASE_URL)
 
 engine = create_engine(DATABASE_URL, connect_args=_connect_args, **_engine_kwargs)
 
@@ -173,8 +230,36 @@ class ActionLog(Base):
     timestamp = Column(DateTime, default=utcnow)
 
 
-def init_db():
-    Base.metadata.create_all(bind=engine)
+def init_db(max_retries: int = 3, retry_delay: float = 1.5):
+    """Create tables if needed, retrying transient cold-wake errors (e.g. Neon).
+
+    Retries ``OperationalError`` up to ``max_retries`` total attempts with linear
+    backoff (``retry_delay * attempt`` seconds), then re-raises the error.
+    Fails closed in production if the configured database is ephemeral SQLite.
+    """
+    env = os.getenv("ENVIRONMENT", "development").strip().lower()
+    if env == "production" and DATABASE_URL.startswith("sqlite"):
+        raise RuntimeError(
+            "DATABASE_URL must point to PostgreSQL (e.g. Neon) when ENVIRONMENT=production."
+        )
+
+    attempts = max(1, max_retries)
+    for attempt in range(1, attempts + 1):
+        try:
+            Base.metadata.create_all(bind=engine)
+            return
+        except OperationalError as exc:
+            if attempt >= attempts:
+                raise
+            wait_seconds = retry_delay * attempt
+            logger.warning(
+                "Database initialization attempt %d/%d failed (%s); retrying in %.1fs...",
+                attempt,
+                attempts,
+                redact_db_credentials(str(exc)),
+                wait_seconds,
+            )
+            time.sleep(wait_seconds)
 
 
 def get_db():

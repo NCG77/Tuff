@@ -22,6 +22,9 @@ if _HERE not in sys.path:
 
 from dotenv import load_dotenv
 
+# Load backend/.env.local then backend/.env before importing local modules;
+# importing `db` below also loads the repository root .env as a fallback
+# for DATABASE_URL (e.g., when provisioned via `neon init`).
 load_dotenv(os.path.join(_HERE, ".env.local"))
 load_dotenv(os.path.join(_HERE, ".env"))
 

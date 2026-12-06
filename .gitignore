@@ -47,3 +47,4 @@ __pycache__/
 npm-install.log
 *.db
 backend/*.db
+.neon
