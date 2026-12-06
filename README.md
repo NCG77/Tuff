@@ -27,13 +27,14 @@ cd backend
 python -m venv .venv
 source .venv/bin/activate  # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-cp .env.example .env       # Configure your DB & API keys
+cp .env.example .env       # Configure DATABASE_URL (Neon Postgres or omit for local SQLite), Firebase, & AI keys
 uvicorn app:app --reload
 ```
+*Note: The backend loads `backend/.env.local`, then `backend/.env`, then falls back to the repository root `.env` (for example, `DATABASE_URL` written by `neon init`).*
 
 ### 2. Frontend Setup
 ```bash
-cp .env.example .env.local # Configure Firebase credentials
+cp .env.example .env.local # Configure Firebase credentials & matching NEXT_PUBLIC_ENCRYPTION_KEY
 npm install
 npm run dev
 ```
@@ -50,8 +51,9 @@ python mcp_server.py --transport sse    # Or HTTP/SSE mode on port 8001
 ## 🛠️ Tech Stack
 
 - **Frontend:** Next.js, React, TypeScript, Tailwind CSS, Firebase Auth
-- **Backend:** Python, FastAPI, PostgreSQL, SQLAlchemy
-- **Integrations:** AWS SDK (Boto3), Razorpay, AI (OpenAI)
+- **Backend:** Python, FastAPI, PostgreSQL (Neon Serverless PostgreSQL with local SQLite fallback), SQLAlchemy
+- **Integrations:** AWS SDK (Boto3), Razorpay, AI (OpenRouter / Groq via OpenAI SDK)
+- **Tooling & CI:** Neon CLI config (`neon.ts`), GitHub Actions (`.github/workflows/ci.yml`)
 
 ## Documentation
 

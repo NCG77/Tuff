@@ -8,9 +8,9 @@ This guide explains how to set up the TUFF project for both development and prod
 - **Backend**: FastAPI Python application in the `backend/` directory
 
 ## Prerequisites
-- Node.js 18+
-- Python 3.9+
-- PostgreSQL database (via Neon or local)
+- Node.js 20+
+- Python 3.10+ (3.11 recommended; required for PEP 604 `str | None` type unions in `backend/db.py`)
+- PostgreSQL database (Neon Serverless PostgreSQL recommended, local PostgreSQL, or automatic local SQLite fallback when `DATABASE_URL` is unset)
 - AWS Account with appropriate permissions
 
 ## Frontend Setup
@@ -31,10 +31,11 @@ cp .env.example .env.local
 # Edit with your values
 ```
 
-**Required Variables:**
-- `NEXT_PUBLIC_FIREBASE_API_KEY` - Firebase authentication
-- `NEXT_PUBLIC_FIREBASE_PROJECT_ID` - Firebase project ID
-- `NEXT_PUBLIC_API_URL` - Backend API URL (default: http://localhost:8000)
+**Required & Key Variables:**
+- `NEXT_PUBLIC_API_URL` - Backend API URL (default: `http://localhost:8000`)
+- `NEXT_PUBLIC_FIREBASE_API_KEY`, `NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN`, `NEXT_PUBLIC_FIREBASE_PROJECT_ID`, `NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET`, `NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID`, `NEXT_PUBLIC_FIREBASE_APP_ID` - Firebase web app config
+- `NEXT_PUBLIC_RAZORPAY_KEY_ID` - Razorpay publishable key ID (optional if billing is unused)
+- `NEXT_PUBLIC_ENCRYPTION_KEY` - Shared 16+ character key matching `ENCRYPTION_KEY` in `backend/.env` (encrypts AWS credentials in browser storage and transit)
 
 ### 3. Development
 ```bash
@@ -78,13 +79,26 @@ cp .env.example .env
 # Edit with your values
 ```
 
-**Required Variables:**
-- `DATABASE_URL` - PostgreSQL connection string
-- `OpenRouter_API_KEY` - OpenRouter API key for AI insights
-- `BACKEND_HOST` - Server host (default: 0.0.0.0)
-- `BACKEND_PORT` - Server port (default: 8000)
-- `ENVIRONMENT` - Environment name (development/production)
-- `FRONTEND_URL` - Frontend URL for CORS
+**Key Variables:**
+- `FIREBASE_PROJECT_ID` - Firebase project ID (required to verify user ID tokens)
+- `DATABASE_URL` - PostgreSQL connection string (Neon Serverless PostgreSQL recommended; if omitted, falls back to local SQLite `sqlite:///./tuff_local.db`)
+- `GROQ_API_KEY` / `OPENROUTER_API_KEY` - AI provider key(s) for AI insights (`GROQ_API_KEY` alone is enough for local/dev)
+- `ENCRYPTION_KEY` - Shared 16+ character key matching `NEXT_PUBLIC_ENCRYPTION_KEY` (required when `ENVIRONMENT=production`)
+- `BACKEND_HOST` - Server host (default: `127.0.0.1`; use `0.0.0.0` in containers/remote hosts)
+- `BACKEND_PORT` - Server port (default: `8000`)
+- `ENVIRONMENT` - Environment name (`development` or `production`)
+- `FRONTEND_URL` - Comma-separated list of exact allowed CORS origins (default: `http://localhost:3000`; wildcards are not supported)
+- `RAZORPAY_KEY_ID` / `RAZORPAY_KEY_SECRET` - Optional Razorpay billing credentials
+- `AWS_WEBHOOK_SECRET` - Optional shared secret (`X-Tuff-Webhook-Secret`) for `/api/webhooks/aws`
+
+**Environment File Loading Order:**
+`backend/db.py`, `backend/app.py`, and `backend/apply_rls.py` call `load_dotenv()` without overriding existing environment variables, giving precedence in this order:
+1. Process/host environment variables (e.g., Render, Docker, GitHub Actions)
+2. `backend/.env.local` (local overrides)
+3. `backend/.env` (primary backend configuration)
+4. Root `.env` (fallback populated by `neon init`)
+
+*Note: `backend/security.py`, `backend/ai_insights.py`, and `backend/mcp_server.py` (before importing `db`) only load `backend/.env.local` and `backend/.env`. Keep `FIREBASE_PROJECT_ID`, `ENCRYPTION_KEY`, `GROQ_API_KEY`, and `OPENROUTER_API_KEY` in `backend/.env` or `backend/.env.local`.*
 
 ### 4. Development
 ```bash
@@ -123,10 +137,24 @@ BACKEND_PORT=8000
 
 ## Database Setup
 
-### Neon (PostgreSQL)
-1. Create account at https://neon.tech
-2. Create a project and database
-3. Copy the connection string to `DATABASE_URL` in `.env`
+### Neon Serverless PostgreSQL (Recommended)
+Neon scales compute to zero when idle and automatically wakes on the first query (no permanent project pausing).
+
+**Option A — Neon Console:**
+1. Create a free account and project at https://neon.tech
+2. Click **Connect** and copy the PostgreSQL connection string (including `?sslmode=require`)
+3. Set `DATABASE_URL` in `backend/.env` (and in your backend host's environment variables, e.g. Render):
+   ```env
+   DATABASE_URL=postgresql://neondb_owner:your_password@ep-your-endpoint.region.aws.neon.tech/neondb?sslmode=require
+   ```
+
+**Option B — Neon CLI (`neon.ts`):**
+The repository includes `neon.ts` (`@neon/config` and `@neon/env`) with `auth: false` and a 7-day branch TTL (`ttl: "7d"`) for new non-default branches created via `neon checkout <name>`. Running `neon init` writes `DATABASE_URL` to the root `.env` (loaded as a fallback by `backend/db.py` and `backend/app.py`) and stores local CLI state in `.neon` (gitignored).
+
+**Connection & Cold-Wake Behavior (`backend/db.py`):**
+- `normalize_database_url()` converts legacy `postgres://` URIs to `postgresql://`, appends `sslmode=require` for non-local hosts if missing, warns on `:6543` transaction pooler ports, and falls back to `sqlite:///./tuff_local.db` when `DATABASE_URL` is unset.
+- `build_engine_options()` configures `pool_pre_ping=True`, `connect_timeout=15`, `pool_size=5`, `max_overflow=10`, `pool_recycle=180` (under Neon's 5-minute idle suspend), `pool_timeout=30`, and sets `prepare_threshold=None` for `postgresql+psycopg:` `-pooler` hostnames.
+- `init_db()` retries transient `OperationalError` failures up to 3 times (`1.5s * attempt`) during Neon serverless compute cold-wake.
 
 ### Local PostgreSQL
 ```bash
@@ -137,13 +165,27 @@ createdb tuff
 DATABASE_URL=postgresql://user:password@localhost:5432/tuff
 ```
 
+### Optional PostgreSQL Row-Level Security (RLS)
+To apply defense-in-depth PostgreSQL RLS policies on tenant tables (`app.current_user_id` session variable — standard PostgreSQL/Neon compatible, without Supabase's `auth.uid()`):
+```bash
+cd backend
+python apply_rls.py --apply
+# Roll back if needed:
+python apply_rls.py --revert
+```
+
 ## Deployment
 
 ### Vercel (Recommended for Frontend)
 1. Push your code to GitHub
 2. Connect your repository to Vercel
-3. Add environment variables in Vercel settings
+3. Add environment variables in Vercel settings (`NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_FIREBASE_*`, `NEXT_PUBLIC_ENCRYPTION_KEY`, `NEXT_PUBLIC_RAZORPAY_KEY_ID`)
 4. Deploy
+
+### Render / Backend Hosting
+1. Create a Web Service pointing to `backend/` (start command: `uvicorn app:app --host 0.0.0.0 --port $PORT`)
+2. Set `DATABASE_URL` (your Neon connection string with `?sslmode=require`), `ENVIRONMENT=production`, `FIREBASE_PROJECT_ID`, `ENCRYPTION_KEY` (matching `NEXT_PUBLIC_ENCRYPTION_KEY`), `FRONTEND_URL` (exact comma-separated frontend origin(s), no wildcards), and AI provider key (`GROQ_API_KEY` / `OPENROUTER_API_KEY`)
+3. Deploy and verify `GET /api/health`
 
 ### Docker
 
@@ -160,7 +202,7 @@ CMD ["npm", "start"]
 
 #### Backend
 ```dockerfile
-FROM python:3.9-slim
+FROM python:3.11-slim
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
@@ -168,6 +210,13 @@ COPY . .
 EXPOSE 8000
 CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
 ```
+
+## CI/CD & Automated Checks
+
+- **CI (`.github/workflows/ci.yml`)**: Runs on pushes and pull requests to `main`:
+  - `Frontend (Type-check, Lint, Build)`: Node.js 20 — `npm ci`, `npm run type-check`, `npm run lint`, and `npm run build`
+  - `Backend (Pytest)`: Python 3.11 — installs `backend/requirements.txt` and `pytest`, then runs `pytest backend/tests` (including `backend/tests/test_db.py`)
+- **Dependabot Auto-Merge (`.github/workflows/dependabot.yml`)**: Automatically merges `semver-patch` Dependabot PRs once both required CI jobs and Vercel status checks succeed.
 
 ## API Configuration
 
@@ -198,15 +247,16 @@ No hardcoded URLs in component code!
 - Verify firewall allows connections
 
 ### Backend database connection fails
-- Verify `DATABASE_URL` is correct
-- Ensure database server is running
-- Check network connectivity
-- Verify credentials
+- Verify `DATABASE_URL` in `backend/.env` (or root `.env` if provisioned via `neon init`) is valid and includes `?sslmode=require` for Neon/managed PostgreSQL
+- If `DATABASE_URL` is intentionally omitted for local preview, check write permissions for `tuff_local.db`
+- Use authenticated `GET /api/health/timing` to inspect `db_select_ms` and diagnose Neon serverless cold-wake or network latency
+- Check network connectivity and database credentials
 
 ### Environment variables not loading
 - Clear build cache: `npm run build` (frontend) or restart server (backend)
 - Verify variable names start with `NEXT_PUBLIC_` in frontend
-- Check `.env` file exists and has correct format
+- Check precedence: process env > `backend/.env.local` > `backend/.env` > root `.env` (fallback only for `db.py`, `app.py`, and `apply_rls.py`)
+- Ensure `FIREBASE_PROJECT_ID`, `ENCRYPTION_KEY`, `GROQ_API_KEY`, and `OPENROUTER_API_KEY` are defined in `backend/.env` or `backend/.env.local`
 
 ## Additional Resources
 

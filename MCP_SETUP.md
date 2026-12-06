@@ -249,6 +249,17 @@ Tuff resolves AWS credentials in the following order:
 
 ---
 
+## 🗄️ Environment & Database Loading
+
+Because MCP clients (Claude Desktop, Cursor, Windsurf) may launch `backend/mcp_server.py` from any working directory, `mcp_server.py` resolves environment files relative to its own `backend/` directory:
+
+1. **AI & App Settings (`backend/mcp_server.py`, `backend/ai_insights.py`):** Loads `backend/.env.local`, then `backend/.env` (without overriding variables passed in the MCP client JSON `"env"` block). Set `GROQ_API_KEY` or `OPENROUTER_API_KEY` in `backend/.env` (or `"env"`) if you want `tuff_explain_finding` or `tuff_audit_aws(..., explain_with_ai=true)` to use live LLM analysis.
+2. **Database Persistence (`backend/db.py`):** Loads `backend/.env.local`, then `backend/.env`, then falls back to the repository root `.env` (e.g., `DATABASE_URL` created by `neon init`).
+   - With a Neon Serverless PostgreSQL `DATABASE_URL` configured, scan logs (`tuff_get_scan_history`) and remediation audit trails persist to Neon regardless of the MCP client's working directory.
+   - If `DATABASE_URL` is unset, `backend/db.py` falls back to `sqlite:///./tuff_local.db` relative to the launched process's current working directory.
+
+---
+
 ## ⚙️ Client Configuration Guides
 
 ### 1. Claude Desktop
