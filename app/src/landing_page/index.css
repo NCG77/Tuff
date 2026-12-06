@@ -1450,3 +1450,255 @@ footer {
 .d3 { animation-delay: 0.42s; }
 .d4 { animation-delay: 0.6s; }
 .d5 { animation-delay: 0.78s; }
+
+/* Keep hamburger button visually identical to desktop icon, reset button defaults */
+button.hamburger {
+  background: transparent;
+  border: none;
+}
+
+/* Mobile-only navigation drawer (hidden on desktop > 768px) */
+.mobile-nav-drawer {
+  display: none;
+}
+
+/* Tablet/mobile responsive overrides (desktop > 1024px untouched) */
+@media (max-width: 1024px) {
+  .phases-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
+@media (max-width: 900px) {
+  .terminal-section {
+    padding: 56px 24px;
+  }
+
+  .terminal-layout {
+    grid-template-columns: 1fr;
+    gap: 32px;
+  }
+
+  .terminal-copy p {
+    max-width: 100%;
+  }
+
+  .term-body {
+    padding: 20px 16px;
+    font-size: 11px;
+    height: auto;
+    max-height: 280px;
+    overflow-x: auto;
+  }
+
+  .queue-section {
+    padding: 56px 24px;
+  }
+
+  .queue-header {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 12px;
+    margin-bottom: 24px;
+  }
+
+  .queue-cols {
+    display: none;
+  }
+
+  .finding {
+    grid-template-columns: 1fr 1fr;
+    gap: 10px 12px;
+    padding: 16px;
+  }
+
+  .finding > :first-child {
+    grid-column: 1 / -1;
+  }
+
+  .finding > :last-child {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+  }
+}
+
+@media (max-width: 768px) {
+  nav.nav-bar {
+    padding: 16px 20px;
+    background-attachment: scroll;
+  }
+
+  .nav-center {
+    display: none;
+  }
+
+  .nav-right {
+    gap: 12px;
+  }
+
+  .pill {
+    padding: 8px 14px;
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    white-space: nowrap;
+  }
+
+  .mobile-nav-drawer {
+    position: fixed;
+    top: 67px;
+    left: 0;
+    right: 0;
+    z-index: 99;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    padding: 20px 24px 24px;
+    background: rgba(249, 247, 244, 0.96);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border-bottom: 1px solid rgba(139, 115, 85, 0.2);
+    box-shadow: 0 12px 28px rgba(61, 61, 61, 0.12);
+  }
+
+  .mobile-nav-drawer a {
+    color: #5a4633;
+    text-decoration: none;
+    font-size: 12px;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    padding: 6px 0;
+  }
+
+  .mobile-nav-drawer a.mobile-nav-cta {
+    margin-top: 4px;
+    padding: 12px 18px;
+    text-align: center;
+    background: linear-gradient(135deg, #8b7355, #704935);
+    color: #f5f1ed;
+    border-radius: 100px;
+  }
+
+  .hero {
+    min-height: 100svh;
+    margin-top: -69px;
+    padding-top: 69px;
+    background-attachment: scroll !important;
+  }
+
+  .hero-headline {
+    padding-left: 20px;
+    padding-right: 20px;
+  }
+
+  .eyebrow {
+    margin-top: 32px;
+    margin-bottom: 20px;
+    letter-spacing: 0.16em;
+  }
+
+  .hero h1 {
+    font-size: clamp(44px, 12vw, 68px);
+    line-height: 0.95;
+  }
+
+  .subtitle {
+    margin-top: 24px;
+    max-width: 100%;
+    font-size: 12px;
+    line-height: 1.7;
+  }
+
+  .hero-bottom {
+    padding: 36px 20px 32px;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 16px;
+  }
+
+  .hero-corner {
+    text-align: left;
+  }
+
+  .metrics {
+    grid-template-columns: 1fr;
+  }
+
+  .metric {
+    padding: 28px 20px;
+    border-right: none;
+    border-bottom: 1px solid rgba(139, 115, 85, 0.1);
+  }
+
+  .metric:last-child {
+    border-bottom: none;
+  }
+
+  .phases-section {
+    padding: 56px 0;
+  }
+
+  .section-header {
+    padding: 0 20px;
+    margin-bottom: 32px;
+  }
+
+  .phases-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .phase {
+    padding: 28px 20px;
+    border-right: none;
+    border-bottom: 1px solid rgba(139, 115, 85, 0.08);
+  }
+
+  .phase:last-child {
+    border-bottom: none;
+  }
+
+  .terminal-section,
+  .queue-section {
+    padding: 56px 20px;
+  }
+
+  .cta {
+    padding: 72px 20px;
+  }
+
+  .cta::before {
+    max-width: 100%;
+  }
+
+  .cta p {
+    margin-bottom: 32px;
+  }
+
+  .cta-btns {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .btn-filled,
+  .btn-outline {
+    padding: 14px 24px;
+    text-align: center;
+  }
+
+  footer {
+    padding: 24px 20px;
+    flex-direction: column;
+    gap: 10px;
+    text-align: center;
+  }
+}
+
+@media (max-width: 480px) {
+  .finding {
+    grid-template-columns: 1fr;
+  }
+
+  .approve-btn,
+  .dismiss-btn {
+    min-height: 40px;
+  }
+}

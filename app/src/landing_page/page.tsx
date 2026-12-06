@@ -74,6 +74,7 @@ export default function LandingPage() {
   const [approved, setApproved] = useState(new Set<string>());
   const [dismissed, setDismissed] = useState(new Set<string>());
   const [isScrolled, setIsScrolled] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   useEffect(() => {
     const canvas = grainCanvasRef.current;
@@ -264,6 +265,15 @@ export default function LandingPage() {
     return () => window.removeEventListener('scroll', handleScroll);
   }, []);
 
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileMenuOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileMenuOpen]);
+
   const handleApprove = (id: string) => {
     setApproved((prev) => new Set(prev).add(id));
   };
@@ -292,12 +302,30 @@ export default function LandingPage() {
           </div>
           <div className="nav-right fade-up d2">
             <Link href="/src/login_page" className="pill">Request Access</Link>
-            <div className="hamburger">
+            <button
+              type="button"
+              className={`hamburger ${mobileMenuOpen ? 'is-open' : ''}`}
+              onClick={() => setMobileMenuOpen((prev) => !prev)}
+              aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
+              aria-expanded={mobileMenuOpen}
+            >
               <span></span>
               <span></span>
-            </div>
+            </button>
           </div>
         </nav>
+
+        {mobileMenuOpen && (
+          <div className="mobile-nav-drawer" role="dialog" aria-label="Mobile navigation">
+            <a href="#architecture" onClick={() => setMobileMenuOpen(false)}>Architecture</a>
+            <a href="#demo" onClick={() => setMobileMenuOpen(false)}>Demo</a>
+            <a href="#queue" onClick={() => setMobileMenuOpen(false)}>Queue</a>
+            <a href="#cta" onClick={() => setMobileMenuOpen(false)}>Access</a>
+            <Link href="/src/login_page" className="mobile-nav-cta" onClick={() => setMobileMenuOpen(false)}>
+              Request Access →
+            </Link>
+          </div>
+        )}
 
         <section className="hero" style={{
           backgroundImage: 'url(/main_background.jpg)',
