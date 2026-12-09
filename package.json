@@ -16,7 +16,7 @@
     "@neon/config": "^1.14.17",
     "@neon/env": "^2.1.20",
     "@next/bundle-analyzer": "^16.2.9",
-    "@tanstack/react-virtual": "^3.14.5",
+    "@tanstack/react-virtual": "^3.14.32",
     "@types/crypto-js": "^4.2.2",
     "crypto-js": "^4.2.0",
     "firebase": "^12.13.0",
