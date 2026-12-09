@@ -1,8 +1,9 @@
 name: Dependabot Auto-Merge
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
 
 permissions:
   contents: write
@@ -13,51 +14,43 @@ permissions:
 jobs:
   auto-merge:
     if: >-
-      github.actor == 'dependabot[bot]' &&
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      !github.event.pull_request.draft &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
-      - name: Fetch Dependabot metadata
-        id: metadata
-        uses: dependabot/fetch-metadata@v2
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Skip non-patch updates
-        if: steps.metadata.outputs.update-type != 'version-update:semver-patch'
-        env:
-          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
-        run: |
-          echo "Skipping auto-merge for '$UPDATE_TYPE'. Only semver-patch updates are auto-merged."
-
-      - name: Wait for CI and Vercel checks, then merge patch update
-        if: steps.metadata.outputs.update-type == 'version-update:semver-patch'
+      - name: Verify patch-only update and Vercel check, then merge
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          OWNER: ${{ github.repository_owner }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           python3 - <<'PY'
           import json
           import os
+          import re
           import subprocess
           import sys
           import time
+          import urllib.parse
           import urllib.request
 
           repo = os.environ["REPO"]
+          owner = os.environ["OWNER"]
+          branch = os.environ["HEAD_BRANCH"]
           sha = os.environ["HEAD_SHA"]
           token = os.environ["GH_TOKEN"]
+
           required_ci_jobs = {
               "Frontend (Type-check, Lint, Build)",
               "Backend (Pytest)",
           }
 
-          def api_get(path: str) -> dict:
+          def api_get(path: str):
               req = urllib.request.Request(
                   f"https://api.github.com/repos/{repo}{path}",
                   headers={
@@ -69,37 +62,119 @@ jobs:
               with urllib.request.urlopen(req, timeout=20) as resp:
                   return json.loads(resp.read().decode("utf-8"))
 
-          deadline = time.time() + 15 * 60
+          head_query = urllib.parse.quote(f"{owner}:{branch}", safe="")
+          prs = api_get(f"/pulls?state=open&head={head_query}")
+          if not prs:
+              print(f"No open PR found for {owner}:{branch}; skipping.")
+              sys.exit(0)
+
+          pr = prs[0]
+          pr_number = pr["number"]
+          pr_url = pr["html_url"]
+
+          if pr.get("user", {}).get("login") != "dependabot[bot]":
+              print("PR author is not dependabot[bot]; skipping.")
+              sys.exit(0)
+          if pr.get("draft"):
+              print(f"PR #{pr_number} is a draft; skipping.")
+              sys.exit(0)
+          if pr.get("base", {}).get("ref") != "main":
+              print(f"PR #{pr_number} does not target main; skipping.")
+              sys.exit(0)
+          if pr.get("head", {}).get("sha") != sha:
+              print(f"PR #{pr_number} head moved beyond {sha[:7]}; skipping stale run.")
+              sys.exit(0)
+
+          # Parse version transitions from PR commits / body and require every
+          # updated package to be strictly a semver patch bump (X.Y.Z -> X.Y.W).
+          commits = api_get(f"/pulls/{pr_number}/commits")
+          texts = [pr.get("title") or "", pr.get("body") or ""]
+          for c in commits:
+              texts.append(c.get("commit", {}).get("message") or "")
+          combined_text = "\n".join(texts)
+
+          # Match single-package "from X.Y.Z to A.B.C", compatibility badge params,
+          # or grouped PR table rows "| pkg | X.Y.Z | A.B.C |".
+          pairs = []
+          pairs.extend(
+              re.findall(
+                  r"\bfrom\s+v?(\d+\.\d+\.\d+)\s+to\s+v?(\d+\.\d+\.\d+)\b",
+                  combined_text,
+                  flags=re.IGNORECASE,
+              )
+          )
+          pairs.extend(
+              re.findall(
+                  r"previous-version=v?(\d+\.\d+\.\d+)&new-version=v?(\d+\.\d+\.\d+)",
+                  combined_text,
+              )
+          )
+          pairs.extend(
+              re.findall(
+                  r"\|\s*`?[^|\n]+`?\s*\|\s*v?(\d+\.\d+\.\d+)\s*\|\s*v?(\d+\.\d+\.\d+)\s*\|",
+                  combined_text,
+              )
+          )
+
+          # Reject pre-release bumps if mentioned in title/from-to.
+          if re.search(r"\bfrom\s+v?\d+\.\d+\.\d+[-+]", combined_text, re.IGNORECASE) or re.search(
+              r"\bto\s+v?\d+\.\d+\.\d+[-+]", combined_text, re.IGNORECASE
+          ):
+              print(f"PR #{pr_number} includes pre-release/build version bump; skipping auto-merge.")
+              sys.exit(0)
+
+          unique_pairs = sorted(set(pairs))
+          if not unique_pairs:
+              print(f"PR #{pr_number}: could not verify semver-patch version transitions; skipping auto-merge.")
+              sys.exit(0)
+
+          def is_patch_bump(old_v: str, new_v: str) -> bool:
+              o = tuple(int(x) for x in old_v.split("."))
+              n = tuple(int(x) for x in new_v.split("."))
+              return o[0] == n[0] and o[1] == n[1] and n[2] > o[2]
+
+          non_patch = [(o, n) for o, n in unique_pairs if not is_patch_bump(o, n)]
+          if non_patch:
+              print(f"PR #{pr_number} contains non-patch update(s): {non_patch}; skipping auto-merge.")
+              sys.exit(0)
+
+          print(f"PR #{pr_number} verified as patch-only update: {unique_pairs}")
+
+          deadline = time.time() + 10 * 60
           start = time.time()
           vercel_grace_seconds = 120
 
           while time.time() < deadline:
               check_runs = api_get(f"/commits/{sha}/check-runs").get("check_runs", [])
-              latest_runs = {}
-              for run in check_runs:
-                  latest_runs[run["name"]] = run
+              latest_runs = {
+                  run["name"]: run
+                  for run in sorted(check_runs, key=lambda r: r.get("id", 0))
+              }
 
-              ci_done = True
               for name in required_ci_jobs:
                   run = latest_runs.get(name)
-                  if not run or run.get("status") != "completed":
-                      ci_done = False
-                  elif run.get("conclusion") != "success":
-                      print(f"CI check '{name}' failed with conclusion={run.get('conclusion')}")
+                  if not run or run.get("status") != "completed" or run.get("conclusion") != "success":
+                      print(f"Required CI check '{name}' is not passing on {sha[:7]}.")
                       sys.exit(1)
 
               vercel_check_runs = [
-                  r for name, r in latest_runs.items()
-                  if "vercel" in name.lower()
+                  r for name, r in latest_runs.items() if "vercel" in name.lower()
               ]
               for r in vercel_check_runs:
-                  if r.get("status") == "completed" and r.get("conclusion") not in {"success", "neutral", "skipped"}:
-                      print(f"Vercel check-run '{r.get('name')}' failed with conclusion={r.get('conclusion')}")
+                  if r.get("status") == "completed" and r.get("conclusion") not in {
+                      "success",
+                      "neutral",
+                      "skipped",
+                  }:
+                      print(
+                          f"Vercel check-run '{r.get('name')}' failed with conclusion={r.get('conclusion')}"
+                      )
                       sys.exit(1)
 
               combined = api_get(f"/commits/{sha}/status")
               vercel_statuses = [
-                  s for s in combined.get("statuses", [])
+                  s
+                  for s in combined.get("statuses", [])
                   if s.get("context", "").lower().startswith("vercel")
               ]
               failed_vercel = [
@@ -127,24 +202,33 @@ jobs:
               else:
                   vercel_state = None
 
-              vercel_done = (
-                  vercel_state == "success"
-                  or (vercel_state is None and (time.time() - start) >= vercel_grace_seconds)
+              vercel_done = vercel_state == "success" or (
+                  vercel_state is None and (time.time() - start) >= vercel_grace_seconds
               )
 
               print(
-                  f"Waiting for checks on {sha[:7]}: "
-                  f"ci_done={ci_done}, vercel_state={vercel_state or 'none'}"
+                  f"Checks on {sha[:7]}: ci=success, vercel_state={vercel_state or 'none'}"
               )
 
-              if ci_done and vercel_done:
-                  print("All required CI and Vercel checks passed.")
+              if vercel_done:
+                  print(f"All required CI and Vercel checks passed for PR #{pr_number}; merging.")
+                  subprocess.run(
+                      [
+                          "gh",
+                          "pr",
+                          "merge",
+                          pr_url,
+                          "--squash",
+                          "--delete-branch",
+                          "--match-head-commit",
+                          sha,
+                      ],
+                      check=True,
+                  )
                   sys.exit(0)
 
               time.sleep(15)
 
-          print("Timed out waiting for CI/Vercel checks to pass.")
+          print("Timed out waiting for Vercel deployment status.")
           sys.exit(1)
           PY
-
-          gh pr merge "$PR_URL" --squash --delete-branch --match-head-commit "$HEAD_SHA"
