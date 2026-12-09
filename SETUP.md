@@ -179,8 +179,10 @@ python apply_rls.py --revert
 ### Vercel (Recommended for Frontend)
 1. Push your code to GitHub
 2. Connect your repository to Vercel
-3. Add environment variables in Vercel settings (`NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_FIREBASE_*`, `NEXT_PUBLIC_ENCRYPTION_KEY`, `NEXT_PUBLIC_RAZORPAY_KEY_ID`)
+3. Add environment variables in Vercel settings (`NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_FIREBASE_*`, `NEXT_PUBLIC_ENCRYPTION_KEY`, `NEXT_PUBLIC_RAZORPAY_KEY_ID`) for **Production** (and **Preview** if you want live auth/API access on preview URLs)
 4. Deploy
+
+*Preview Build Behavior:* If `NEXT_PUBLIC_FIREBASE_API_KEY` or `NEXT_PUBLIC_FIREBASE_PROJECT_ID` is omitted in a Vercel Preview environment (such as automated Dependabot PR previews), `app/lib/firebase.ts` skips Firebase initialization (`app = null`, `auth = null`) and `AuthProvider` (`app/context/AuthContext.tsx`) resolves `loading = false` with `user = null` so Next.js prerendering succeeds instead of failing with `auth/invalid-api-key`. Interactive sign-in remains unavailable until Firebase config variables are present.
 
 ### Render / Backend Hosting
 1. Create a Web Service pointing to `backend/` (start command: `uvicorn app:app --host 0.0.0.0 --port $PORT`)
@@ -214,9 +216,10 @@ CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
 ## CI/CD & Automated Checks
 
 - **CI (`.github/workflows/ci.yml`)**: Runs on pushes and pull requests to `main`:
-  - `Frontend (Type-check, Lint, Build)`: Node.js 20 — `npm ci`, `npm run type-check`, `npm run lint`, and `npm run build`
+  - `Frontend (Type-check, Lint, Build)`: Node.js 20 — `npm ci`, `npm run type-check`, `npm run lint`, and `npm run build` (uses CI placeholder `NEXT_PUBLIC_*` env vars during build)
   - `Backend (Pytest)`: Python 3.11 — installs `backend/requirements.txt` and `pytest`, then runs `pytest backend/tests` (including `backend/tests/test_db.py`)
-- **Dependabot Auto-Merge (`.github/workflows/dependabot.yml`)**: Automatically merges `semver-patch` Dependabot PRs once both required CI jobs and Vercel status checks succeed.
+- **Dependabot Updates (`.github/dependabot.yml`)**: Checks weekly on Mondays (max 5 open PRs per ecosystem) for `npm` (`/`) and `pip` (`/backend`), grouping PRs into `*-security-patch`, `*-patch-updates`, and `*-minor-updates`.
+- **Dependabot Auto-Merge (`.github/workflows/dependabot.yml`)**: Triggered via `workflow_run` when `CI` completes with `success` for a `dependabot[bot]` PR targeting `main`. Verifies from the PR title/body/commits that every package transition is strictly a non-prerelease semver patch bump (`X.Y.Z` → `X.Y.W`), re-checks both required CI jobs on the head commit, waits for Vercel check-runs/commit statuses (up to 10 minutes, or proceeds after a 120-second grace period if no Vercel check is reported), and squash-merges with `--delete-branch --match-head-commit`.
 
 ## API Configuration
 
