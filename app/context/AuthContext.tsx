@@ -31,14 +31,27 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
+/**
+ * Provides Firebase authentication state and actions to child components.
+ *
+ * When `auth` is `null` (such as Next.js prerendering or Preview builds missing
+ * `NEXT_PUBLIC_FIREBASE_*` environment variables), resolves `loading` to
+ * `false` with `user` as `null` without subscribing to Firebase Auth.
+ */
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(Boolean(auth));
 
   useEffect(() => {
     // Credentials written by older builds lived in localStorage and outlived
     // sign-out; remove them the first time the new client runs.
     purgeLegacyCredentials();
+
+    // Unconfigured builds (e.g. Preview deployments without Firebase env vars)
+    // skip the auth listener and settle into an unauthenticated state.
+    if (!auth) {
+      return;
+    }
 
     const unsubscribe = onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser);
@@ -52,9 +65,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => unsubscribe();
   }, []);
 
+  /**
+   * Returns the initialized Firebase Auth client or throws if authentication
+   * is unconfigured in this deployment (caught by auth action wrappers).
+   */
+  const requireAuthClient = () => {
+    if (!auth) {
+      throw new Error("Authentication is not configured for this deployment.");
+    }
+    return auth;
+  };
+
   const signIn = async (email: string, password: string) => {
     try {
-      await signInWithEmailAndPassword(auth, email, password);
+      await signInWithEmailAndPassword(requireAuthClient(), email, password);
     } catch (error) {
       logErrorForDebug(error, 'AuthContext.signIn');
       throw new Error(getAuthErrorMessage(error));
@@ -63,7 +87,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signUp = async (email: string, password: string) => {
     try {
-      await createUserWithEmailAndPassword(auth, email, password);
+      await createUserWithEmailAndPassword(requireAuthClient(), email, password);
     } catch (error) {
       logErrorForDebug(error, 'AuthContext.signUp');
       throw new Error(getAuthErrorMessage(error));
@@ -73,7 +97,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signInWithGoogle = async () => {
     try {
       const provider = new GoogleAuthProvider();
-      await signInWithPopup(auth, provider);
+      await signInWithPopup(requireAuthClient(), provider);
     } catch (error) {
       logErrorForDebug(error, 'AuthContext.signInWithGoogle');
       throw new Error(getAuthErrorMessage(error));
@@ -82,6 +106,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = async () => {
     clearCredentials();
+    if (!auth) return;
     try {
       await signOut(auth);
     } catch (error) {
