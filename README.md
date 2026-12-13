@@ -17,6 +17,7 @@ Tuff is a production-ready analyzer that connects to your AWS environment to opt
 - **Security Hardening:** Detect vulnerabilities and automatically generate IAM policies.
 - **AI Insights:** Get intelligent explanations and actionable remediation steps.
 - **Real-Time Monitoring:** Active alerting backed by complete audit logs.
+- **Responsive Light & Dark UI:** System-aware light/dark theme switching (`ThemeProvider` / `ThemeToggle`) with persistent preferences and mobile-responsive layouts across landing, auth, and dashboard views.
 - **MCP Server Support:** Native Model Context Protocol (MCP) server to query audits and cost waste directly from Claude Desktop, Cursor, or AI agents.
 
 ## 🚀 Quick Start

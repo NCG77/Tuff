@@ -230,6 +230,19 @@ All API calls use centralized configuration in `app/lib/config.ts`. To change th
 
 No hardcoded URLs in component code!
 
+## Frontend Theming & Responsiveness
+
+### Theme Architecture (`light` / `dark`)
+- **Pre-hydration script (`app/layout.tsx`):** `THEME_INIT_SCRIPT` runs in `<head>` before React mounts, reading `localStorage` key `tuff-theme` (or falling back to `window.matchMedia('(prefers-color-scheme: dark)')`) and setting `document.documentElement.dataset.theme` and `style.colorScheme`.
+- **State provider (`app/context/ThemeContext.tsx`):** `ThemeProvider` and `useTheme()` manage `{ theme, mounted, setTheme, toggleTheme }` via `useSyncExternalStore`, staying synced with `localStorage`, `data-theme`, and OS `prefers-color-scheme` changes when no explicit preference is saved.
+- **Toggle UI (`app/components/ThemeToggle.tsx`):** Accessible `<button>` supporting `variant="default" | "overlay"` and `showLabel?: boolean`, rendered on the landing header (`app/src/landing_page/page.tsx`), auth pages (`app/src/login_page/page.tsx`, `app/src/signup_page/page.tsx`), and dashboard topbar (`app/src/main_page/page.tsx`).
+- **Design tokens (`app/globals.css`):** Semantic CSS custom properties (`--bg-page`, `--bg-surface*`, `--text-*`, `--accent*`, `--border-*`, `--shadow-*`, `--term-*`, and status tokens) are scoped to `:root` / `[data-theme="light"]`, `@media (prefers-color-scheme: dark)`, and `[data-theme="dark"]`, and consumed across all pages, `app/error.tsx`, `app/not-found.tsx`, and dashboard components.
+
+### Mobile & Responsive Layouts
+- **Landing page (`app/src/landing_page/page.tsx`, `index.css`):** Breakpoints at `1024px`, `900px`, `768px`, and `480px` (plus `prefers-reduced-motion: reduce`), featuring a collapsible `mobile-nav-drawer` (dismissible with `Escape`) and stacked finding rows with `data-label` metadata.
+- **Dashboard (`app/src/main_page/page.tsx`, `page.module.css`):** Breakpoints at `1280px`, `1024px`, `768px`, and `480px`, featuring a slide-out mobile navigation sidebar with backdrop/close controls and CSS-module/token styling across `AlertsPanel`, `AwsConnectForm`, `CodeDrawer`, `FindingsPanel`, `HelpPanel`, `LogsPanel`, `MetricPanel`, `PricingModal`, `ResourceScanner`, `StatsPanel`, and `TabFilters`.
+- **Auth pages (`app/src/login_page/`, `app/src/signup_page/`):** Responsive layouts at `900px`, `480px`, and `360px` with a top bar containing the back link and `ThemeToggle`.
+
 ## Security Checklist
 
 - [ ] Environment variables are not committed to git
