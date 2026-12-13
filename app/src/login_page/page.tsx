@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
+import ThemeToggle from "@/app/components/ThemeToggle";
 import { useAuth } from "../../context/AuthContext";
 import { logErrorForDebug } from "../../lib/errorHandler";
 import styles from "./login.module.css";
@@ -56,9 +57,12 @@ export default function Login() {
 
   return (
     <div className={styles.page}>
-      <Link href="/src/landing_page" className={styles.logoLink} aria-label="Back to Tuff">
-        ← Back
-      </Link>
+      <div className={styles.topBar}>
+        <Link href="/src/landing_page" className={styles.logoLink} aria-label="Back to Tuff">
+          ← Back
+        </Link>
+        <ThemeToggle />
+      </div>
       <div className={styles.left}>
         <div className={styles.card}>
           <h1 className={styles.title}>Welcome Back</h1>
@@ -151,10 +155,10 @@ export default function Login() {
 
       <div className={styles.right}>
         <div className={styles.brand}>
-          <span>KNOW ABOUT WERE YOU SPEND</span>
+          <span>KNOW ABOUT WHERE YOU SPEND</span>
           <h1>Tuff: Your AI-Powered Cloud Cost Optimizer</h1>
           <p>
-            Tuff analyzes and provides insights into your cloud spending, helping you optimize 
+            Tuff analyzes and provides insights into your cloud spending, helping you optimize
             costs and improve efficiency.
           </p>
         </div>

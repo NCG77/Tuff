@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
+import ThemeToggle from '@/app/components/ThemeToggle';
 import './index.css';
 
 interface DemoFinding {
@@ -261,6 +262,7 @@ export default function LandingPage() {
     const handleScroll = () => {
       setIsScrolled(window.scrollY > 10);
     };
+    handleScroll();
     window.addEventListener('scroll', handleScroll);
     return () => window.removeEventListener('scroll', handleScroll);
   }, []);
@@ -286,7 +288,7 @@ export default function LandingPage() {
   const visibleFindings = findings.filter((f) => !dismissed.has(f.id));
 
   return (
-    <>
+    <div className="landing-shell">
       <canvas ref={grainCanvasRef} id="grain-canvas"></canvas>
 
       <div className="outer-bg"></div>
@@ -301,6 +303,7 @@ export default function LandingPage() {
             <a href="#cta">Access</a>
           </div>
           <div className="nav-right fade-up d2">
+            <ThemeToggle variant={isScrolled ? 'default' : 'overlay'} />
             <Link href="/src/login_page" className="pill">Request Access</Link>
             <button
               type="button"
@@ -327,12 +330,7 @@ export default function LandingPage() {
           </div>
         )}
 
-        <section className="hero" style={{
-          backgroundImage: 'url(/main_background.jpg)',
-          backgroundSize: 'cover',
-          backgroundPosition: 'center',
-          backgroundAttachment: 'fixed'
-        }}>
+        <section className="hero">
           <div className="hero-headline">
             <div className="eyebrow fade-up d2">
               FinOps Intelligence &nbsp;·&nbsp; AWS Cost Optimization
@@ -426,7 +424,7 @@ export default function LandingPage() {
         </section>
 
         <section className="terminal-section" id="demo">
-          <div className="section-header" style={{ padding: '0', marginBottom: '52px' }}>
+          <div className="section-header terminal-section-header">
             <span className="section-label">Live Agent Output</span>
             <div className="section-rule"></div>
           </div>
@@ -476,56 +474,44 @@ export default function LandingPage() {
 
           <div id="findings">
             {visibleFindings.length === 0 ? (
-              <div
-                style={{
-                  textAlign: 'center',
-                  padding: '48px',
-                  fontSize: '12px',
-                  color: 'rgba(237,224,206,0.18)',
-                  letterSpacing: '.14em',
-                  textTransform: 'uppercase',
-                }}
-              >
+              <div className="queue-empty">
                 All findings processed
               </div>
             ) : (
               visibleFindings.map((f) => (
                 <div key={f.id} className="finding" id={`row-${f.id}`}>
-                  <div>
+                  <div className="finding-primary">
                     <div className="finding-id">{f.id}</div>
                     <div className="finding-inst">{f.inst}</div>
                   </div>
-                  <div>
+                  <div className="finding-cell">
                     <span className="badge">{f.type}</span>
                   </div>
-                  <div className="finding-region">{f.region}</div>
-                  <div className="finding-cost">{f.cur}</div>
-                  <div className="finding-save">↓ {f.save}</div>
+                  <div className="finding-cell finding-region" data-label="Region">{f.region}</div>
+                  <div className="finding-cell finding-cost" data-label="Current">{f.cur}</div>
+                  <div className="finding-cell finding-save" data-label="Savings">↓ {f.save}</div>
                   <div
-                    className="finding-cpu"
-                    style={{
-                      color: f.cpuWarn ? 'rgba(220,90,70,.8)' : 'rgba(237,224,206,.5)',
-                    }}
+                    className={`finding-cell finding-cpu ${f.cpuWarn ? 'finding-cpu--warn' : ''}`}
+                    data-label="CPU avg"
                   >
                     {f.cpu}
                   </div>
-                  <div style={{ display: 'flex', gap: '6px' }}>
+                  <div className="finding-actions">
                     {approved.has(f.id) ? (
-                      <span
-                        style={{
-                          fontSize: '10px',
-                          color: 'rgba(140,185,130,.75)',
-                          letterSpacing: '.1em',
-                        }}
-                      >
+                      <span className="queued-badge">
                         ✓ Queued
                       </span>
                     ) : (
                       <>
-                        <button className="approve-btn" onClick={() => handleApprove(f.id)}>
+                        <button type="button" className="approve-btn" onClick={() => handleApprove(f.id)}>
                           Approve
                         </button>
-                        <button className="dismiss-btn" onClick={() => handleDismiss(f.id)}>
+                        <button
+                          type="button"
+                          className="dismiss-btn"
+                          onClick={() => handleDismiss(f.id)}
+                          aria-label={`Dismiss ${f.id}`}
+                        >
                           ✕
                         </button>
                       </>
@@ -557,6 +543,6 @@ export default function LandingPage() {
           <span className="f-copy">© 2026 Tuff FinOps</span>
         </footer>
       </div>
-    </>
+    </div>
   );
 }

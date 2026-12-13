@@ -157,7 +157,7 @@ export default function AlertsPanel({
             </div>
 
             {formError && (
-              <p role="alert" style={{ color: "#d43a2a", fontSize: "12px", margin: 0 }}>
+              <p role="alert" className={styles.formErrorText}>
                 {formError}
               </p>
             )}
@@ -215,7 +215,7 @@ export default function AlertsPanel({
         <div className={styles.cardHeader}>
           <h3>Triggered Alerts ({triggeredAlerts.length})</h3>
           {triggeredAlerts.length > 0 && (
-            <span style={{ fontSize: "12px", color: "#8b7355" }}>newest first</span>
+            <span className={styles.headerMetaText}>newest first</span>
           )}
         </div>
 

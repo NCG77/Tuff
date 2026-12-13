@@ -13,21 +13,21 @@ export default function NotFound() {
         padding: "32px",
         textAlign: "center",
         fontFamily: "Jost, sans-serif",
-        background: "#f9f7f4",
-        color: "#6b5344",
+        background: "var(--bg-page-gradient)",
+        color: "var(--text-primary)",
       }}
     >
       <h1 style={{ fontSize: "48px", fontWeight: 600, margin: 0 }}>404</h1>
-      <p style={{ maxWidth: "420px", margin: 0, lineHeight: 1.6, color: "#8b7355" }}>
+      <p style={{ maxWidth: "420px", margin: 0, lineHeight: 1.6, color: "var(--text-secondary)" }}>
         We couldn&apos;t find that page.
       </p>
-      <div style={{ display: "flex", gap: "12px", marginTop: "8px" }}>
+      <div style={{ display: "flex", gap: "12px", marginTop: "8px", flexWrap: "wrap", justifyContent: "center" }}>
         <Link
           href="/"
           style={{
             padding: "10px 20px",
-            background: "#8b7355",
-            color: "#fff",
+            background: "var(--accent-gradient)",
+            color: "var(--accent-contrast)",
             borderRadius: "6px",
             textDecoration: "none",
             fontWeight: 600,
@@ -39,9 +39,9 @@ export default function NotFound() {
           href="/src/main_page"
           style={{
             padding: "10px 20px",
-            background: "rgba(139, 115, 85, 0.08)",
-            color: "#8b7355",
-            border: "1px solid rgba(139, 115, 85, 0.25)",
+            background: "var(--bg-subtle)",
+            color: "var(--text-primary)",
+            border: "1px solid var(--border-default)",
             borderRadius: "6px",
             textDecoration: "none",
             fontWeight: 600,

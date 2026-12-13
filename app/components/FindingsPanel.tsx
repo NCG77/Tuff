@@ -177,26 +177,16 @@ export default function FindingsPanel({
 
   return (
     <div className={`${styles.largeCard} ${styles.findingsCard}`}>
-      <div className={styles.cardHeader} style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
+      <div className={`${styles.cardHeader} ${styles.findingsHeader}`}>
         <div className={styles.findingsTopRow}>
-          <h3 style={{ margin: 0 }}>Cloud Resources Requiring Action</h3>
-          <div style={{ display: "flex", gap: "12px", alignItems: "center", flexWrap: "wrap" }}>
+          <h3>Cloud Resources Requiring Action</h3>
+          <div className={styles.findingsControls}>
             {availableRegions.length > 1 && (
               <select
                 aria-label="Filter by region"
                 value={regionFilter}
                 onChange={(e) => setRegionFilter(e.target.value)}
-                style={{
-                  background: "rgba(255, 255, 255, 0.95)",
-                  border: "1px solid #8b7355",
-                  padding: "6px 12px",
-                  color: "#000000",
-                  borderRadius: "4px",
-                  fontSize: "12px",
-                  fontWeight: 600,
-                  outline: "none",
-                  fontFamily: "Jost, sans-serif",
-                }}
+                className={styles.regionSelect}
               >
                 <option value="all">All Regions</option>
                 {availableRegions.map((r) => (
@@ -208,19 +198,9 @@ export default function FindingsPanel({
             )}
             {activeTab === "cost" && onScanAgain && (
               <button
+                type="button"
                 onClick={onScanAgain}
-                style={{
-                  background: "#8b7355",
-                  color: "#ffffff",
-                  padding: "6px 12px",
-                  border: "none",
-                  borderRadius: "4px",
-                  cursor: "pointer",
-                  fontSize: "12px",
-                  fontWeight: "bold",
-                  textTransform: "uppercase",
-                  fontFamily: "Jost, sans-serif",
-                }}
+                className={styles.scanAgainBtn}
               >
                 Scan Again
               </button>
@@ -281,10 +261,10 @@ export default function FindingsPanel({
               <div>
                 <span className={styles.badge}>{f.type}</span>
               </div>
-              <div className={styles.findingRegion}>{f.region}</div>
-              <div className={styles.findingCost}>{f.cur}</div>
-              <div className={styles.findingSave}>{f.save}</div>
-              <div className={styles.findingCpu}>{f.cpu}</div>
+              <div className={styles.findingRegion} data-label="Region">{f.region}</div>
+              <div className={styles.findingCost} data-label="Cost">{f.cur}</div>
+              <div className={styles.findingSave} data-label="Savings">{f.save}</div>
+              <div className={styles.findingCpu} data-label="CPU">{f.cpu}</div>
               <div className={styles.actionButtons} onClick={(e) => e.stopPropagation()}>
                 {approved.has(f.uid) ? (
                   <span className={styles.executingStatus}>⚙ EXECUTING...</span>
@@ -309,14 +289,7 @@ export default function FindingsPanel({
                             ? `Blocked: ${blockerLines(f).join(", ")}`
                             : "Informational only — Tuff will not change this resource"
                         }
-                        style={{
-                          color: "#8b7355",
-                          fontSize: "11px",
-                          fontWeight: 600,
-                          textTransform: "uppercase",
-                          letterSpacing: "0.04em",
-                          padding: "6px 8px",
-                        }}
+                        className={styles.statusLabel}
                       >
                         {f.metrics?.is_default || f.remediation_mode === "informational"
                           ? "Info only"
@@ -382,28 +355,16 @@ export default function FindingsPanel({
 
           <div className={styles.detailContent}>
             {selectedFinding.requires_upgrade && (
-              <div
-                className={styles.insightBox}
-                style={{ background: "rgba(139, 115, 85, 0.08)", border: "1px solid #8b7355" }}
-              >
+              <div className={`${styles.insightBox} ${styles.insightBoxAccent}`}>
                 <div className={styles.insightLabel}>AI analysis not run</div>
                 <p className={styles.insightText}>
                   You reached your free credit limit before Tuff could analyse this finding.
                 </p>
                 {onUpgradeClick && (
                   <button
+                    type="button"
                     onClick={onUpgradeClick}
-                    style={{
-                      marginTop: "8px",
-                      background: "#8b7355",
-                      color: "#fff",
-                      border: "none",
-                      padding: "8px 16px",
-                      borderRadius: "4px",
-                      cursor: "pointer",
-                      fontWeight: 600,
-                      fontFamily: "Jost, sans-serif",
-                    }}
+                    className={styles.upgradeInlineBtn}
                   >
                     Upgrade to Pro
                   </button>
@@ -451,52 +412,30 @@ export default function FindingsPanel({
                   <span className={styles.detailValue}>{selectedFinding.cpu}</span>
                 </div>
               </div>
-              <p style={{ fontSize: "11px", color: "#8b7355", marginTop: "8px" }}>
+              <p className={styles.detailEstimateNote}>
                 Costs are on-demand list-price estimates and exclude Savings Plans, Reserved
                 Instances and data transfer.
               </p>
             </div>
 
             <div className={styles.detailSection}>
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  flexWrap: "wrap",
-                  gap: "10px",
-                  marginBottom: "12px",
-                }}
-              >
-                <h3 className={styles.sectionTitle} style={{ margin: 0 }}>
+              <div className={styles.detailSectionHeader}>
+                <h3 className={styles.sectionTitle} style={{ margin: 0, borderBottom: "none", paddingBottom: 0 }}>
                   AI Analysis & Insights
                 </h3>
                 <button
+                  type="button"
                   onClick={handleHumanize}
                   disabled={isHumanizing}
-                  style={{
-                    background: "#8b7355",
-                    color: "#fff",
-                    border: "none",
-                    padding: "6px 12px",
-                    borderRadius: "4px",
-                    cursor: isHumanizing ? "not-allowed" : "pointer",
-                    fontSize: "12px",
-                    fontWeight: "bold",
-                    textTransform: "uppercase",
-                    fontFamily: "Jost, sans-serif",
-                  }}
+                  className={styles.explainBtn}
                 >
                   {isHumanizing ? "Explaining…" : "Explain simply"}
                 </button>
               </div>
 
               {humanizedText && (
-                <div
-                  className={styles.insightBox}
-                  style={{ background: "rgba(100, 140, 80, 0.1)", border: "1px solid #648c50" }}
-                >
-                  <div className={styles.insightLabel} style={{ color: "#648c50" }}>
+                <div className={`${styles.insightBox} ${styles.insightBoxSuccess}`}>
+                  <div className={`${styles.insightLabel} ${styles.insightLabelSuccess}`}>
                     Plain English Summary
                   </div>
                   <p className={styles.insightText}>{humanizedText}</p>
@@ -525,14 +464,11 @@ export default function FindingsPanel({
               )}
 
               {blockerLines(selectedFinding).length > 0 && (
-                <div
-                  className={styles.insightBox}
-                  style={{ background: "rgba(180, 90, 60, 0.12)", border: "1px solid rgba(180, 90, 60, 0.45)" }}
-                >
-                  <div className={styles.insightLabel} style={{ color: "#c47a5a" }}>
+                <div className={`${styles.insightBox} ${styles.insightBoxDanger}`}>
+                  <div className={`${styles.insightLabel} ${styles.insightLabelDanger}`}>
                     Blocking Dependencies
                   </div>
-                  <ul className={styles.insightText} style={{ margin: "8px 0 0", paddingLeft: "18px" }}>
+                  <ul className={`${styles.insightText} ${styles.insightList}`}>
                     {blockerLines(selectedFinding).map((item) => (
                       <li key={item}>{item}</li>
                     ))}
@@ -582,14 +518,7 @@ export default function FindingsPanel({
                           : "Approve & Execute"}
                     </button>
                   ) : (
-                    <span
-                      style={{
-                        color: "#8b7355",
-                        fontSize: "12px",
-                        fontWeight: 600,
-                        alignSelf: "center",
-                      }}
-                    >
+                    <span className={styles.statusLabel}>
                       No automated action available
                     </span>
                   )}
@@ -611,61 +540,29 @@ export default function FindingsPanel({
           role="dialog"
           aria-modal="true"
           aria-labelledby="confirm-title"
-          style={{
-            position: "fixed",
-            top: 0,
-            left: 0,
-            right: 0,
-            bottom: 0,
-            padding: "16px",
-            backgroundColor: "rgba(0,0,0,0.4)",
-            backdropFilter: "blur(4px)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            zIndex: 9999,
-          }}
+          className={styles.confirmOverlay}
           onClick={() => setConfirmation(null)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            style={{
-              background: "#f9f7f4",
-              border: "1px solid rgba(139, 115, 85, 0.3)",
-              borderRadius: "12px",
-              padding: "28px 24px",
-              width: "100%",
-              maxWidth: "440px",
-              textAlign: "center",
-              boxShadow: "0 20px 40px rgba(139, 115, 85, 0.15)",
-              display: "flex",
-              flexDirection: "column",
-              gap: "16px",
-              fontFamily: "Jost, sans-serif",
-            }}
+            className={styles.confirmDialog}
           >
-            <h3 id="confirm-title" style={{ color: "#d43a2a", margin: 0, fontSize: "1.4rem", fontWeight: 600 }}>
+            <h3 id="confirm-title" className={styles.confirmTitle}>
               Confirm action
             </h3>
-            <p style={{ color: "#3d3d3d", margin: 0, fontSize: "1rem", lineHeight: 1.6 }}>
+            <p className={styles.confirmMessage}>
               {confirmation.message}
             </p>
-            <div style={{ display: "flex", gap: "16px", justifyContent: "center", marginTop: "8px" }}>
+            <div className={styles.confirmActions}>
               <button
+                type="button"
                 onClick={() => setConfirmation(null)}
-                style={{
-                  padding: "10px 20px",
-                  background: "rgba(139, 115, 85, 0.05)",
-                  border: "1px solid rgba(139, 115, 85, 0.2)",
-                  color: "#8b7355",
-                  borderRadius: "6px",
-                  cursor: "pointer",
-                  fontWeight: 600,
-                }}
+                className={styles.confirmCancelBtn}
               >
                 Cancel
               </button>
               <button
+                type="button"
                 autoFocus
                 onClick={() => {
                   onApprove(
@@ -675,15 +572,7 @@ export default function FindingsPanel({
                   );
                   setConfirmation(null);
                 }}
-                style={{
-                  padding: "10px 20px",
-                  background: "#d43a2a",
-                  border: "none",
-                  color: "#fff",
-                  borderRadius: "6px",
-                  cursor: "pointer",
-                  fontWeight: 600,
-                }}
+                className={styles.confirmProceedBtn}
               >
                 Yes, continue
               </button>

@@ -15,47 +15,77 @@ export default function MetricsPanel({
     <div
       style={{
         display: "grid",
-        gridTemplateColumns: "1fr 340px",
-        gap: "40px",
+        gridTemplateColumns: "repeat(auto-fit, minmax(min(280px, 100%), 1fr))",
+        gap: "24px",
         padding: "0 4%",
-        marginTop: "140px",
+        marginTop: "40px",
         marginBottom: "40px",
       }}
     >
       <div
-        className="metrics"
         style={{
-          padding: "0",
-          margin: "0",
+          padding: 0,
+          margin: 0,
           display: "grid",
-          gridTemplateColumns: "1fr 1fr",
+          gridTemplateColumns: "repeat(auto-fit, minmax(min(180px, 100%), 1fr))",
+          gap: "16px",
         }}
       >
-        <div className="metric">
+        <div
+          style={{
+            padding: "20px",
+            background: "var(--bg-surface)",
+            border: "1px solid var(--border-subtle)",
+            borderRadius: "8px",
+          }}
+        >
           <div
-            className="metric-num"
-            style={{ color: totalSavings > 0 ? "#8cb982" : "#ede0ce" }}
+            style={{
+              fontFamily: "Cormorant Garamond, serif",
+              fontSize: "36px",
+              color: totalSavings > 0 ? "var(--success)" : "var(--text-primary)",
+            }}
           >
             ${totalSavings.toLocaleString()}/mo
           </div>
-          <div className="metric-label">Recoverable Leakage Value</div>
+          <div style={{ fontSize: "11px", textTransform: "uppercase", color: "var(--text-muted)" }}>
+            Recoverable Leakage Value
+          </div>
         </div>
-        <div className="metric">
-          <div className="metric-num">{zombiesCount}</div>
-          <div className="metric-label">Active Anomalous Vectors</div>
+        <div
+          style={{
+            padding: "20px",
+            background: "var(--bg-surface)",
+            border: "1px solid var(--border-subtle)",
+            borderRadius: "8px",
+          }}
+        >
+          <div
+            style={{
+              fontFamily: "Cormorant Garamond, serif",
+              fontSize: "36px",
+              color: "var(--text-primary)",
+            }}
+          >
+            {zombiesCount}
+          </div>
+          <div style={{ fontSize: "11px", textTransform: "uppercase", color: "var(--text-muted)" }}>
+            Active Anomalous Vectors
+          </div>
         </div>
       </div>
 
       {/* Cumulative Burn Optimization Chart Simulation Box */}
       <div
         style={{
-          background: "rgba(237,224,206,0.02)",
-          border: "1px solid rgba(237,224,206,0.06)",
-          borderRadius: "4px",
+          background: "var(--bg-surface)",
+          border: "1px solid var(--border-subtle)",
+          borderRadius: "8px",
           padding: "16px",
           display: "flex",
           flexDirection: "column",
           justifyContent: "space-between",
+          gap: "12px",
         }}
       >
         <div
@@ -63,7 +93,8 @@ export default function MetricsPanel({
             fontSize: "10px",
             textTransform: "uppercase",
             letterSpacing: ".1em",
-            color: "rgba(237,224,206,0.4)",
+            color: "var(--text-muted)",
+            fontWeight: 600,
           }}
         >
           Cost Trajectory Delta Projection
@@ -75,12 +106,12 @@ export default function MetricsPanel({
             gap: "8px",
             height: "50px",
             paddingBottom: "4px",
-            borderBottom: "1px solid rgba(237,224,206,0.1)",
+            borderBottom: "1px solid var(--border-default)",
           }}
         >
           <div
             style={{
-              background: "rgba(220,90,70,0.3)",
+              background: "var(--danger-border)",
               width: "25%",
               height: hasFindings ? "90%" : "20%",
               transition: "all 0.6s",
@@ -88,7 +119,7 @@ export default function MetricsPanel({
           ></div>
           <div
             style={{
-              background: "rgba(237,224,206,0.2)",
+              background: "var(--border-default)",
               width: "25%",
               height: hasFindings ? "70%" : "20%",
               transition: "all 0.6s",
@@ -96,7 +127,7 @@ export default function MetricsPanel({
           ></div>
           <div
             style={{
-              background: "#8cb982",
+              background: "var(--success)",
               width: "25%",
               height: hasFindings ? "35%" : "20%",
               transition: "all 0.6s",
@@ -104,7 +135,7 @@ export default function MetricsPanel({
           ></div>
           <div
             style={{
-              background: "#8cb982",
+              background: "var(--success)",
               width: "25%",
               height: hasFindings ? "12%" : "20%",
               transition: "all 0.6s",
@@ -115,8 +146,8 @@ export default function MetricsPanel({
           style={{
             display: "flex",
             justifyContent: "space-between",
-            fontSize: "9px",
-            opacity: 0.4,
+            fontSize: "10px",
+            color: "var(--text-muted)",
             fontFamily: "monospace",
           }}
         >

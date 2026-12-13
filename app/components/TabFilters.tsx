@@ -21,56 +21,35 @@ export default function TabFilters({
   return (
     <div className={styles.tabFiltersBar}>
       <button
+        type="button"
         onClick={() => setActiveTab("all")}
-        style={{
-          background:
-            activeTab === "all" ? "rgba(139, 115, 85, 0.15)" : "transparent",
-          border: "none",
-          color: activeTab === "all" ? "#4a3b2c" : "rgba(139, 115, 85, 0.7)",
-          padding: "6px 12px",
-          fontSize: "11px",
-          textTransform: "uppercase",
-          letterSpacing: ".1em",
-          cursor: "pointer",
-          fontFamily: "monospace",
-        }}
+        className={
+          activeTab === "all"
+            ? `${styles.tabFilterBtn} ${styles.tabFilterBtnActive}`
+            : styles.tabFilterBtn
+        }
       >
         All Targets ({allCount})
       </button>
       <button
+        type="button"
         onClick={() => setActiveTab("cost")}
-        style={{
-          background:
-            activeTab === "cost" ? "rgba(139, 115, 85, 0.15)" : "transparent",
-          border: "none",
-          color: activeTab === "cost" ? "#2d5a22" : "rgba(139, 115, 85, 0.7)",
-          padding: "6px 12px",
-          fontSize: "11px",
-          textTransform: "uppercase",
-          letterSpacing: ".1em",
-          cursor: "pointer",
-          fontFamily: "monospace",
-        }}
+        className={
+          activeTab === "cost"
+            ? `${styles.tabFilterBtn} ${styles.tabFilterBtnCost} ${styles.tabFilterBtnActive}`
+            : `${styles.tabFilterBtn} ${styles.tabFilterBtnCost}`
+        }
       >
         FinOps Leaks ({costCount})
       </button>
       <button
+        type="button"
         onClick={() => setActiveTab("security")}
-        style={{
-          background:
-            activeTab === "security" ? "rgba(139, 115, 85, 0.15)" : "transparent",
-          border: "none",
-          color:
-            activeTab === "security"
-              ? "#a12c23"
-              : "rgba(139, 115, 85, 0.7)",
-          padding: "6px 12px",
-          fontSize: "11px",
-          textTransform: "uppercase",
-          letterSpacing: ".1em",
-          cursor: "pointer",
-          fontFamily: "monospace",
-        }}
+        className={
+          activeTab === "security"
+            ? `${styles.tabFilterBtn} ${styles.tabFilterBtnSecurity} ${styles.tabFilterBtnActive}`
+            : `${styles.tabFilterBtn} ${styles.tabFilterBtnSecurity}`
+        }
       >
         Security Vectors ({securityCount})
       </button>

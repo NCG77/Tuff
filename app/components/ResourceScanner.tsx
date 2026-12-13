@@ -27,8 +27,8 @@ export default function ResourceScanner({
 
   return (
     <div className={styles.resourceCardsPanel}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "12px", marginBottom: "16px" }}>
-        <h3 className={styles.scannerTitle} style={{ marginBottom: 0 }}>
+      <div className={styles.scannerHeaderRow}>
+        <h3 className={styles.scannerTitle}>
           Select Resource Type to Analyze
         </h3>
         <select
@@ -39,17 +39,7 @@ export default function ResourceScanner({
             setPreferredRegion(e.target.value);
           }}
           disabled={scanningResource !== null}
-          style={{
-            background: "rgba(255, 255, 255, 0.95)",
-            border: "1px solid #8b7355",
-            padding: "8px 12px",
-            color: "#000000",
-            borderRadius: "4px",
-            fontSize: "13px",
-            fontWeight: 600,
-            outline: "none",
-            fontFamily: "Jost, sans-serif"
-          }}
+          className={styles.regionSelect}
         >
           <option value="all">All Regions</option>
           <option value="us-east-1">US East (N. Virginia)</option>

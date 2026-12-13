@@ -47,19 +47,13 @@ export default function StatsPanel({
       <div className={styles.card}>
         <p className={styles.statLabel}>Actions Approved</p>
         <h2 className={styles.statValue}>{approved.size}</h2>
-        <span>this session</span>
+        <span className={styles.statMuted}>this session</span>
       </div>
 
       <button
-        className={styles.card}
+        type="button"
+        className={`${styles.card} ${styles.alertStatCard}`}
         onClick={onAlertTabClick}
-        style={{
-          cursor: "pointer",
-          textAlign: "left",
-          background:
-            "linear-gradient(135deg, rgba(100, 140, 80, 0.12), rgba(100, 140, 80, 0.06))",
-          border: "1px solid rgba(100, 140, 80, 0.3)",
-        }}
       >
         <p className={styles.statLabel}>Alerts</p>
         <h2 className={styles.statValue}>{alertConfigs.length}</h2>

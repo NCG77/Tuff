@@ -41,9 +41,9 @@ export default function CodeDrawer({
   return (
     <div
       style={{
-        background: "#0e0e0e",
-        border: "1px solid rgba(237,224,206,0.08)",
-        borderRadius: "4px",
+        background: "var(--bg-surface-elevated)",
+        border: "1px solid var(--border-default)",
+        borderRadius: "8px",
         padding: "20px",
         position: "sticky",
         top: "140px",
@@ -62,18 +62,20 @@ export default function CodeDrawer({
             fontSize: "10px",
             textTransform: "uppercase",
             letterSpacing: ".1em",
-            color: "#ede0ce",
+            color: "var(--text-primary)",
             fontWeight: "bold",
           }}
         >
           Agent Script Context
         </span>
         <button
+          type="button"
           onClick={onClose}
+          aria-label="Close script context"
           style={{
             background: "transparent",
             border: "none",
-            color: "rgba(237,224,206,0.4)",
+            color: "var(--text-muted)",
             cursor: "pointer",
             fontSize: "14px",
           }}
@@ -85,7 +87,7 @@ export default function CodeDrawer({
       <div
         style={{
           fontSize: "12px",
-          color: "#fff",
+          color: "var(--text-primary)",
           fontFamily: "monospace",
           marginBottom: "6px",
           wordBreak: "break-all",
@@ -95,9 +97,9 @@ export default function CodeDrawer({
       </div>
       <p
         style={{
-          fontSize: "11px",
-          color: "rgba(237,224,206,0.6)",
-          lineHeight: "1.4",
+          fontSize: "12px",
+          color: "var(--text-secondary)",
+          lineHeight: "1.45",
           marginBottom: "16px",
         }}
       >
@@ -106,9 +108,9 @@ export default function CodeDrawer({
 
       <div
         style={{
-          fontSize: "9px",
+          fontSize: "10px",
           textTransform: "uppercase",
-          color: "rgba(237,224,206,0.4)",
+          color: "var(--text-muted)",
           marginBottom: "6px",
           fontFamily: "monospace",
         }}
@@ -117,12 +119,12 @@ export default function CodeDrawer({
       </div>
       <pre
         style={{
-          background: "#000",
-          border: "1px solid #222",
+          background: "var(--term-bg)",
+          border: "1px solid var(--border-default)",
           padding: "12px",
-          borderRadius: "3px",
-          color: "#a8ff60",
-          fontSize: "10px",
+          borderRadius: "6px",
+          color: "var(--term-green)",
+          fontSize: "11px",
           fontFamily: "monospace",
           overflowX: "auto",
           whiteSpace: "pre-wrap",
@@ -136,16 +138,17 @@ export default function CodeDrawer({
         style={{
           marginTop: "20px",
           padding: "12px",
-          background: "rgba(237,224,206,0.02)",
-          borderRadius: "3px",
-          borderLeft: "2px solid rgba(237,224,206,0.2)",
+          background: "var(--bg-subtle)",
+          borderRadius: "6px",
+          borderLeft: "2px solid var(--accent)",
         }}
       >
         <div
           style={{
             fontSize: "10px",
-            color: "#ede0ce",
+            color: "var(--text-primary)",
             textTransform: "uppercase",
+            fontWeight: 600,
             marginBottom: "4px",
           }}
         >
@@ -153,9 +156,9 @@ export default function CodeDrawer({
         </div>
         <div
           style={{
-            fontSize: "11px",
-            color: "rgba(237,224,206,0.5)",
-            lineHeight: "1.4",
+            fontSize: "12px",
+            color: "var(--text-secondary)",
+            lineHeight: "1.45",
           }}
         >
           {selectedFinding.business_impact}

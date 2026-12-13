@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import styles from "@/app/src/main_page/page.module.css";
 import { api, devLog, extractErrorMessage, networkErrorMessage, isTuffCreditsExhausted, parseErrorDetail } from "@/app/lib/config";
 import { useAuth } from "@/app/context/AuthContext";
 import {
@@ -235,45 +236,19 @@ export default function AwsConnectForm({
   const canScan = !scanning && accessKey.trim().length > 0 && secretKey.trim().length > 0;
 
   return (
-    <div
-      className="aws-connect-card"
-      style={{
-        padding: "24px",
-        background: "rgba(237, 224, 206, 0.03)",
-        border: "1px solid rgba(237, 224, 206, 0.08)",
-        borderRadius: "4px",
-        marginBottom: "40px",
-      }}
-    >
+    <div className={styles.awsCard}>
       {scanning && (
         <div
           role="status"
           aria-live="polite"
-          style={{
-            position: "fixed",
-            top: "20px",
-            left: "50%",
-            transform: "translateX(-50%)",
-            width: "calc(100% - 32px)",
-            maxWidth: "460px",
-            background: "#fff9c4",
-            border: "1px solid #fbc02d",
-            padding: "16px 24px",
-            borderRadius: "8px",
-            boxShadow: "0 4px 12px rgba(0,0,0,0.15)",
-            zIndex: 9999,
-            color: "#f57f17",
-            display: "flex",
-            alignItems: "center",
-            gap: "12px",
-          }}
+          className={styles.awsScanToast}
         >
-          <div style={{ fontSize: "24px" }}>{showSlowNotice ? "⚠️" : "⏳"}</div>
+          <div className={styles.awsScanToastIcon}>{showSlowNotice ? "⚠️" : "⏳"}</div>
           <div>
-            <p style={{ margin: 0, fontWeight: "bold", fontSize: "16px" }}>
+            <p className={styles.awsScanToastTitle}>
               {showSlowNotice ? "Still working" : "Scanning your AWS account"}
             </p>
-            <p style={{ margin: "4px 0 0", fontSize: "14px" }}>
+            <p className={styles.awsScanToastText}>
               {showSlowNotice
                 ? "Large accounts and all-region scans can take several minutes."
                 : region === "all"
@@ -283,16 +258,7 @@ export default function AwsConnectForm({
             <button
               type="button"
               onClick={() => abortRef.current?.abort()}
-              style={{
-                marginTop: "8px",
-                padding: "4px 12px",
-                background: "#fbc02d",
-                border: "none",
-                borderRadius: "4px",
-                color: "#000",
-                fontWeight: "bold",
-                cursor: "pointer",
-              }}
+              className={styles.awsCancelScanBtn}
             >
               Cancel scan
             </button>
@@ -300,38 +266,23 @@ export default function AwsConnectForm({
         </div>
       )}
 
-      <h3
-        style={{
-          textTransform: "uppercase",
-          letterSpacing: ".12em",
-          fontSize: "14px",
-          marginBottom: "16px",
-          color: "#3d3d3d",
-          fontWeight: 600,
-        }}
-      >
+      <h3 className={styles.awsTitle}>
         Connect Target Cloud Environment
       </h3>
 
       {error && (
-        <p
-          role="alert"
-          style={{ color: "#d43a2a", fontSize: "12px", marginBottom: "12px", fontWeight: 500 }}
-        >
+        <p role="alert" className={styles.awsError}>
           {error}
         </p>
       )}
       {success && (
-        <p
-          role="status"
-          style={{ color: "#648c50", fontSize: "12px", marginBottom: "12px", fontWeight: 500 }}
-        >
+        <p role="status" className={styles.awsSuccess}>
           ✓ {success}
         </p>
       )}
 
-      <form onSubmit={handleSubmit} style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
-        <label htmlFor="aws-access-key" style={{ fontSize: "12px", color: "#3d3d3d", fontWeight: 600 }}>
+      <form onSubmit={handleSubmit} className={styles.awsForm}>
+        <label htmlFor="aws-access-key" className={styles.awsLabel}>
           AWS Access Key ID
         </label>
         <input
@@ -343,16 +294,10 @@ export default function AwsConnectForm({
           value={accessKey}
           onChange={(e) => setAccessKey(e.target.value)}
           required
-          style={{
-            background: "rgba(255, 255, 255, 0.95)",
-            border: "1px solid #8b7355",
-            padding: "10px",
-            color: "#000000",
-            borderRadius: "4px",
-          }}
+          className={styles.awsInput}
         />
 
-        <label htmlFor="aws-secret-key" style={{ fontSize: "12px", color: "#3d3d3d", fontWeight: 600 }}>
+        <label htmlFor="aws-secret-key" className={styles.awsLabel}>
           AWS Secret Access Key
         </label>
         <input
@@ -364,29 +309,17 @@ export default function AwsConnectForm({
           value={secretKey}
           onChange={(e) => setSecretKey(e.target.value)}
           required
-          style={{
-            background: "rgba(255, 255, 255, 0.95)",
-            border: "1px solid #8b7355",
-            padding: "10px",
-            color: "#000000",
-            borderRadius: "4px",
-          }}
+          className={styles.awsInput}
         />
 
-        <label htmlFor="aws-region" style={{ fontSize: "12px", color: "#3d3d3d", fontWeight: 600 }}>
+        <label htmlFor="aws-region" className={styles.awsLabel}>
           Region
         </label>
         <select
           id="aws-region"
           value={region}
           onChange={(e) => setRegion(e.target.value)}
-          style={{
-            background: "rgba(255, 255, 255, 0.95)",
-            border: "1px solid #8b7355",
-            padding: "10px",
-            color: "#000000",
-            borderRadius: "4px",
-          }}
+          className={styles.awsInput}
         >
           {REGIONS.map((r) => (
             <option key={r.value} value={r.value}>
@@ -398,19 +331,7 @@ export default function AwsConnectForm({
         <button
           type="submit"
           disabled={!canScan}
-          style={{
-            background: canScan ? "#648c50" : "#d3d3d3",
-            color: "#ffffff",
-            padding: "12px",
-            border: "none",
-            borderRadius: "4px",
-            cursor: canScan ? "pointer" : "not-allowed",
-            textTransform: "uppercase",
-            fontWeight: "bold",
-            letterSpacing: ".1em",
-            fontSize: "12px",
-            transition: "background 0.3s",
-          }}
+          className={styles.awsSubmitBtn}
         >
           {scanning ? "SCANNING..." : "CONNECT & SCAN →"}
         </button>
@@ -419,63 +340,22 @@ export default function AwsConnectForm({
           type="button"
           onClick={handleCopyIAMPolicy}
           disabled={generatingPolicy}
-          style={{
-            width: "100%",
-            background: generatingPolicy ? "#d3d3d3" : "#5a7a9e",
-            color: "#ffffff",
-            padding: "12px",
-            border: "none",
-            borderRadius: "4px",
-            cursor: generatingPolicy ? "not-allowed" : "pointer",
-            textTransform: "uppercase",
-            fontWeight: "bold",
-            letterSpacing: ".1em",
-            fontSize: "12px",
-          }}
+          className={styles.awsPolicyBtn}
         >
           {generatingPolicy ? "⟳ PREPARING…" : "COPY IAM POLICY JSON"}
         </button>
 
         {policyJson && (
-          <div
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              gap: "8px",
-              marginTop: "4px",
-            }}
-          >
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-              }}
-            >
-              <span
-                style={{
-                  fontSize: "11px",
-                  fontWeight: 600,
-                  color: "#5a7a9e",
-                  textTransform: "uppercase",
-                  letterSpacing: ".08em",
-                }}
-              >
+          <div className={styles.awsPolicyWrap}>
+            <div className={styles.awsPolicyHeader}>
+              <span className={styles.awsPolicyTitle}>
                 IAM policy JSON
               </span>
               <button
                 type="button"
                 onClick={() => setPolicyJson(null)}
                 aria-label="Close IAM policy preview"
-                style={{
-                  background: "transparent",
-                  border: "none",
-                  color: "#8b7355",
-                  cursor: "pointer",
-                  fontSize: "12px",
-                  fontWeight: 600,
-                  padding: "2px 6px",
-                }}
+                className={styles.awsPolicyCloseBtn}
               >
                 Close ✕
               </button>
@@ -485,19 +365,7 @@ export default function AwsConnectForm({
               aria-label="IAM policy JSON"
               value={policyJson}
               onFocus={(e) => e.currentTarget.select()}
-              style={{
-                width: "100%",
-                minHeight: "120px",
-                fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
-                fontSize: "11px",
-                lineHeight: 1.4,
-                padding: "10px",
-                borderRadius: "4px",
-                border: "1px solid rgba(139, 115, 85, 0.35)",
-                background: "rgba(255,255,255,0.92)",
-                color: "#1a1a1a",
-                resize: "vertical",
-              }}
+              className={styles.awsPolicyTextarea}
             />
           </div>
         )}
@@ -506,26 +374,14 @@ export default function AwsConnectForm({
           <button
             type="button"
             onClick={handleDisconnect}
-            style={{
-              width: "100%",
-              background: "transparent",
-              color: "#d43a2a",
-              padding: "10px",
-              border: "1px solid rgba(212, 58, 42, 0.35)",
-              borderRadius: "4px",
-              cursor: "pointer",
-              textTransform: "uppercase",
-              fontWeight: 600,
-              letterSpacing: ".1em",
-              fontSize: "11px",
-            }}
+            className={styles.awsDisconnectBtn}
           >
             Disconnect & forget keys
           </button>
         )}
       </form>
 
-      <p style={{ fontSize: "11px", color: "#8b7355", marginTop: "16px", lineHeight: 1.6 }}>
+      <p className={styles.awsFootnote}>
         Keys are held only for this browser tab and are cleared when you sign out or close it.
         {!isEncryptionConfigured && " Set NEXT_PUBLIC_ENCRYPTION_KEY to encrypt them at rest."} Use a
         dedicated IAM user with the policy JSON above rather than your root credentials.

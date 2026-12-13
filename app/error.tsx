@@ -33,27 +33,27 @@ export default function GlobalError({
         padding: "32px",
         textAlign: "center",
         fontFamily: "Jost, sans-serif",
-        background: "#f9f7f4",
-        color: "#6b5344",
+        background: "var(--bg-page-gradient)",
+        color: "var(--text-primary)",
       }}
     >
       <h1 style={{ fontSize: "28px", fontWeight: 600, margin: 0 }}>Something went wrong</h1>
-      <p style={{ maxWidth: "460px", margin: 0, lineHeight: 1.6, color: "#8b7355" }}>
+      <p style={{ maxWidth: "460px", margin: 0, lineHeight: 1.6, color: "var(--text-secondary)" }}>
         Tuff hit an unexpected error while rendering this page. Your cloud resources were not
         modified.
       </p>
       {error.digest && (
-        <code style={{ fontSize: "12px", color: "rgba(139, 115, 85, 0.7)" }}>
+        <code style={{ fontSize: "12px", color: "var(--text-muted)" }}>
           Reference: {error.digest}
         </code>
       )}
-      <div style={{ display: "flex", gap: "12px", marginTop: "8px" }}>
+      <div style={{ display: "flex", gap: "12px", marginTop: "8px", flexWrap: "wrap", justifyContent: "center" }}>
         <button
           onClick={reset}
           style={{
             padding: "10px 20px",
-            background: "#8b7355",
-            color: "#fff",
+            background: "var(--accent-gradient)",
+            color: "var(--accent-contrast)",
             border: "none",
             borderRadius: "6px",
             cursor: "pointer",
@@ -66,9 +66,9 @@ export default function GlobalError({
           href="/src/main_page"
           style={{
             padding: "10px 20px",
-            background: "rgba(139, 115, 85, 0.08)",
-            color: "#8b7355",
-            border: "1px solid rgba(139, 115, 85, 0.25)",
+            background: "var(--bg-subtle)",
+            color: "var(--text-primary)",
+            border: "1px solid var(--border-default)",
             borderRadius: "6px",
             textDecoration: "none",
             fontWeight: 600,

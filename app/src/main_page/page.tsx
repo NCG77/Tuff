@@ -11,6 +11,7 @@ import AlertsPanel from "@/app/components/AlertsPanel";
 import FindingsPanel from "@/app/components/FindingsPanel";
 import PricingModal from "@/app/components/PricingModal";
 import HelpPanel from "@/app/components/HelpPanel";
+import ThemeToggle from "@/app/components/ThemeToggle";
 import {
   Home,
   BarChart3,
@@ -42,7 +43,6 @@ import type {
   Finding,
   TriggeredAlert,
 } from "@/app/lib/types";
-import "../landing_page/index.css";
 import styles from "./page.module.css";
 
 const TAB_TITLES: Record<DashboardTab, string> = {
@@ -922,77 +922,26 @@ export default function MainPage() {
           </div>
           <div className={styles.topbarRight}>
             <div className={styles.topbarPlanWrap}>
-              <div
-                title={`${credits} AI credits remaining`}
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: "8px",
-                  padding: "6px 12px",
-                  borderRadius: "20px",
-                  border: "1px solid rgba(139, 115, 85, 0.3)",
-                  background: "rgba(139, 115, 85, 0.05)",
-                }}
-              >
+              <div className={styles.planBadge} title={`${credits} AI credits remaining`}>
                 <div
-                  style={{
-                    width: "8px",
-                    height: "8px",
-                    borderRadius: "50%",
-                    backgroundColor: tier === "pro" ? "#8b7355" : "rgba(139, 115, 85, 0.4)",
-                    boxShadow: tier === "pro" ? "0 0 8px rgba(139, 115, 85, 0.6)" : "none",
-                  }}
+                  className={tier === "pro" ? `${styles.planDot} ${styles.planDotPro}` : styles.planDot}
                 />
-                <span
-                  style={{
-                    fontSize: "13px",
-                    fontWeight: 500,
-                    color: "#8b7355",
-                    textTransform: "capitalize",
-                    fontFamily: "Jost, sans-serif",
-                  }}
-                >
-                  {tier} Plan
-                </span>
-                <span
-                  style={{
-                    fontSize: "11px",
-                    color: "#8b7355",
-                    background: "rgba(139, 115, 85, 0.1)",
-                    padding: "2px 8px",
-                    borderRadius: "12px",
-                    marginLeft: "4px",
-                    fontFamily: "Jost, sans-serif",
-                  }}
-                >
+                <span className={styles.planName}>{tier} Plan</span>
+                <span className={styles.creditsBadge}>
                   {credits.toLocaleString()} Credits
                 </span>
               </div>
               {tier !== "pro" && (
                 <button
+                  type="button"
                   onClick={() => setIsPricingModalOpen(true)}
-                  style={{
-                    background: "linear-gradient(135deg, rgba(139, 115, 85, 0.9), rgba(110, 90, 65, 0.9))",
-                    color: "#fff",
-                    border: "none",
-                    padding: "8px 16px",
-                    borderRadius: "20px",
-                    fontSize: "13px",
-                    fontWeight: 600,
-                    fontFamily: "Jost, sans-serif",
-                    cursor: "pointer",
-                    boxShadow: "0 4px 12px rgba(139, 115, 85, 0.2)",
-                    transition: "all 0.2s ease",
-                    letterSpacing: "0.05em",
-                    textTransform: "uppercase",
-                  }}
-                  onMouseOver={(e) => (e.currentTarget.style.transform = "translateY(-1px)")}
-                  onMouseOut={(e) => (e.currentTarget.style.transform = "translateY(0)")}
+                  className={styles.upgradeBtn}
                 >
                   Upgrade
                 </button>
               )}
             </div>
+            <ThemeToggle />
           </div>
         </div>
 
@@ -1009,29 +958,13 @@ export default function MainPage() {
         )}
 
         {notice && (
-          <div
-            role="status"
-            aria-live="polite"
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: "12px",
-              margin: "0 0 20px",
-              padding: "12px 16px",
-              borderRadius: "8px",
-              background: "rgba(100, 140, 80, 0.1)",
-              border: "1px solid rgba(100, 140, 80, 0.35)",
-              color: "#41632f",
-              fontFamily: "Jost, sans-serif",
-              fontSize: "14px",
-            }}
-          >
+          <div className={styles.noticeBanner} role="status" aria-live="polite">
             <span>{notice}</span>
             <button
+              type="button"
               onClick={() => setNotice(null)}
               aria-label="Dismiss message"
-              style={{ background: "none", border: "none", cursor: "pointer", color: "#41632f", fontSize: "14px" }}
+              className={styles.noticeClose}
             >
               ✕
             </button>

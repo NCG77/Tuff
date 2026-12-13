@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
+import ThemeToggle from "@/app/components/ThemeToggle";
 import { useAuth } from "../../context/AuthContext";
 import { logErrorForDebug } from "../../lib/errorHandler";
 import styles from "./index.module.css";
@@ -74,14 +75,17 @@ export default function SignupPage() {
 
   return (
     <div className={styles.page}>
-      <Link href="/src/landing_page" className={styles.logoLink} aria-label="Back to Tuff">
-        ← Back
-      </Link>
+      <div className={styles.topBar}>
+        <Link href="/src/landing_page" className={styles.logoLink} aria-label="Back to Tuff">
+          ← Back
+        </Link>
+        <ThemeToggle />
+      </div>
       <div className={styles.left}>
         <div className={styles.card}>
           <h1 className={styles.title}>Create Account</h1>
           <p className={styles.subtitle}>Get started with Tuff</p>
-    
+
           {error && (
             <div className={styles.error} role="alert" aria-live="assertive">
               {error}
@@ -119,7 +123,7 @@ export default function SignupPage() {
                 minLength={MIN_PASSWORD_LENGTH}
                 required
               />
-              <p className={styles.subtitle} style={{ margin: "6px 0 0", fontSize: "12px" }}>
+              <p className={styles.hintText}>
                 At least {MIN_PASSWORD_LENGTH} characters, including a letter and a number.
               </p>
             </div>
@@ -189,10 +193,10 @@ export default function SignupPage() {
 
       <div className={styles.right}>
         <div className={styles.brand}>
-          <span>KNOW ABOUT WERE YOU SPEND</span>
+          <span>KNOW ABOUT WHERE YOU SPEND</span>
           <h1>Tuff: Your AI-Powered Cloud Cost Optimizer</h1>
           <p>
-            Tuff analyzes and provides insights into your cloud spending, helping you optimize 
+            Tuff analyzes and provides insights into your cloud spending, helping you optimize
             costs and improve efficiency.
           </p>
         </div>

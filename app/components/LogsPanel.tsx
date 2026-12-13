@@ -12,7 +12,7 @@ export default function LogsPanel({ actionHistory }: LogsPanelProps) {
       <div className={styles.cardHeader}>
         <h3>Action History</h3>
         {actionHistory.length > 0 && (
-          <span style={{ fontSize: "12px", color: "#8b7355" }}>
+          <span className={styles.headerMetaText}>
             {actionHistory.length} record{actionHistory.length === 1 ? "" : "s"} · newest first
           </span>
         )}
