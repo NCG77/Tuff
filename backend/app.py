@@ -1,20 +1,30 @@
+import base64
 import concurrent.futures
+import hashlib
+import html
+import ipaddress
+import json
 import logging
 import os
 import re
+import secrets
+import socket
 import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Optional
+from urllib.parse import urlencode, urlparse
 
+import httpx
 import uvicorn
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import desc, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 logging.basicConfig(level=logging.INFO)
@@ -28,14 +38,23 @@ load_dotenv(os.path.join(_HERE, ".env.local"))
 load_dotenv(os.path.join(_HERE, ".env"))
 load_dotenv(os.path.join(_HERE, os.pardir, ".env"))
 
-from ai_insights import CREDITS_PER_FINDING, ai_configured, explain_finding, humanize_insight
-from aws_engine import AWSEngine
+from ai_insights import (
+    CREDITS_PER_FINDING,
+    ai_configured,
+    deterministic_explain_finding,
+    explain_finding,
+    humanize_insight,
+)
+from aws_engine import AWSEngine, generate_remediation_artifacts
 from db import (
     ActionLog,
     AlertConfig,
+    AwsConnection,
     ExecutionLog,
     InfrastructureLog,
+    NotificationChannel,
     PaymentOrder,
+    PaymentWebhookEvent,
     TriggeredAlert,
     UserSubscription,
     get_db,
@@ -51,6 +70,9 @@ from security import (
     get_current_user,
     is_trusted_sns_url,
     rate_limit,
+    validate_startup_security,
+    verify_dodo_webhook_signature,
+    verify_razorpay_webhook_signature,
     verify_webhook_secret,
 )
 
@@ -78,6 +100,28 @@ PLAN_PRICING_PAISE = {"monthly": 29900, "yearly": 339900}
 # for exactly the same allowance.
 PLAN_CREDIT_GRANT = {"monthly": 10_000, "yearly": 120_000}
 
+PLAN_CATALOG = {
+    "indie": {
+        "monthly": {"usd_cents": 1900, "inr_paise": 99900, "credits": 25_000},
+        "yearly": {"usd_cents": 19000, "inr_paise": 999900, "credits": 300_000},
+    },
+    "startup": {
+        "monthly": {"usd_cents": 4900, "inr_paise": 299900, "credits": 100_000},
+        "yearly": {"usd_cents": 49000, "inr_paise": 2999900, "credits": 1_200_000},
+    },
+    "agency": {
+        "monthly": {"usd_cents": 12900, "inr_paise": 799900, "credits": 500_000},
+        "yearly": {"usd_cents": 129000, "inr_paise": 7999900, "credits": 6_000_000},
+    },
+    "pro": {
+        "monthly": {"usd_cents": 1900, "inr_paise": 29900, "credits": 10_000},
+        "yearly": {"usd_cents": 19000, "inr_paise": 339900, "credits": 120_000},
+    },
+}
+
+TUFF_AWS_ACCOUNT_ID = os.getenv("TUFF_AWS_ACCOUNT_ID", "000000000000").strip() or "000000000000"
+ALLOW_LIVE_DESTRUCTIVE = os.getenv("TUFF_ALLOW_LIVE_DESTRUCTIVE", "false").lower() == "true"
+
 # Ceiling on how much work one scan request may queue, so a very large AWS
 # account cannot tie up the process indefinitely.
 MAX_FINDINGS_PER_SCAN = 250
@@ -85,8 +129,11 @@ MAX_PARALLEL_REGIONS = 6
 MAX_PARALLEL_AI_CALLS = 8
 
 _REGION_PATTERN = re.compile(r"^[a-z]{2}(?:-[a-z]+)+-\d$")
-_RESOURCE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-/]{0,254}$")
+_RESOURCE_ID_PATTERN = re.compile(r"^[A-Za-z0-9/][A-Za-z0-9._\-/]{0,254}$")
 _INSTANCE_TYPE_PATTERN = re.compile(r"^[a-z0-9]+\.[a-z0-9]+$")
+_ROLE_ARN_PATTERN = re.compile(r"^arn:aws:iam::\d{12}:role/[\w+=,.@/-]{1,128}$")
+_GITHUB_REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_GITHUB_BRANCH_PATTERN = re.compile(r"^[A-Za-z0-9_./-]{1,128}$")
 
 SUPPORTED_ACTIONS = {
     "stop_instance",
@@ -97,11 +144,20 @@ SUPPORTED_ACTIONS = {
     "stop_rds",
     "delete_rds",
     "secure_s3",
+    "set_log_retention",
+    "release_eip",
+    "delete_nat_gateway",
 }
 
-# Actions that destroy data. These are logged loudly and, for RDS, forced to
-# take a final snapshot first.
-DESTRUCTIVE_ACTIONS = {"delete_instance", "delete_volume", "delete_vpc", "delete_rds"}
+# Actions that destroy data or network connectivity. Gated behind
+# TUFF_ALLOW_LIVE_DESTRUCTIVE unless dry_run=True.
+DESTRUCTIVE_ACTIONS = {
+    "delete_instance",
+    "delete_volume",
+    "delete_vpc",
+    "delete_rds",
+    "delete_nat_gateway",
+}
 
 
 def format_datetime(dt: Optional[datetime]) -> Optional[str]:
@@ -132,6 +188,7 @@ def finding_uid(resource_id: str, issue: str) -> str:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    validate_startup_security()
     try:
         init_db()
         logger.info("Database initialized successfully (environment=%s)", ENVIRONMENT)
@@ -142,7 +199,7 @@ async def lifespan(_: FastAPI):
             redact_db_credentials(str(e)),
         )
     if not ai_configured():
-        logger.warning("No AI provider configured; /api/analyze will reject requests.")
+        logger.warning("No AI provider configured; /api/analyze will require use_ai=false.")
     yield
 
 
@@ -190,9 +247,11 @@ def _validate_region(value: str, allow_all: bool = False) -> str:
 
 
 class ScanRequest(BaseModel):
-    aws_access_key: str = Field(min_length=1, max_length=4096)
-    aws_secret_key: str = Field(min_length=1, max_length=4096)
+    aws_access_key: str = Field(default="", max_length=4096)
+    aws_secret_key: str = Field(default="", max_length=4096)
+    role_arn: Optional[str] = Field(default=None, max_length=256)
     region: str = "us-east-1"
+    use_ai: bool = True
 
     @field_validator("region")
     @classmethod
@@ -201,8 +260,10 @@ class ScanRequest(BaseModel):
 
 
 class ExecuteRequest(BaseModel):
-    aws_access_key: str = Field(min_length=1, max_length=4096)
-    aws_secret_key: str = Field(min_length=1, max_length=4096)
+    aws_access_key: str = Field(default="", max_length=4096)
+    aws_secret_key: str = Field(default="", max_length=4096)
+    role_arn: Optional[str] = Field(default=None, max_length=256)
+    dry_run: bool = False
     region: str = "us-east-1"
     resource_id: str = Field(min_length=1, max_length=255)
     action_type: str
@@ -275,6 +336,7 @@ class PaymentVerifyRequest(BaseModel):
 
 class BuyCreditsRequest(BaseModel):
     plan: str = "monthly"
+    tier: str = "indie"
 
     @field_validator("plan")
     @classmethod
@@ -283,6 +345,78 @@ class BuyCreditsRequest(BaseModel):
         if value not in PLAN_PRICING_PAISE:
             raise ValueError(f"must be one of: {', '.join(PLAN_PRICING_PAISE)}")
         return value
+
+    @field_validator("tier")
+    @classmethod
+    def check_tier(cls, value: str) -> str:
+        value = (value or "").strip().lower()
+        if value not in PLAN_CATALOG:
+            raise ValueError(f"must be one of: {', '.join(PLAN_CATALOG)}")
+        return value
+
+
+class DodoCheckoutRequest(BaseModel):
+    plan_tier: str = "indie"
+    billing_cycle: str = "monthly"
+
+    @field_validator("plan_tier")
+    @classmethod
+    def check_plan_tier(cls, value: str) -> str:
+        value = (value or "").strip().lower()
+        if value not in PLAN_CATALOG:
+            raise ValueError(f"must be one of: {', '.join(PLAN_CATALOG)}")
+        return value
+
+    @field_validator("billing_cycle")
+    @classmethod
+    def check_billing_cycle(cls, value: str) -> str:
+        value = (value or "").strip().lower()
+        if value not in {"monthly", "yearly"}:
+            raise ValueError("must be either 'monthly' or 'yearly'")
+        return value
+
+
+class AwsConnectionRequest(BaseModel):
+    role_arn: str = Field(default="", max_length=256)
+    region: str = "us-east-1"
+    account_alias: Optional[str] = Field(default=None, max_length=128)
+    verify: bool = False
+
+    @field_validator("region")
+    @classmethod
+    def check_region(cls, value: str) -> str:
+        return _validate_region(value)
+
+
+class LeastPrivilegeRequest(BaseModel):
+    principal_name: str = Field(default="", max_length=256)
+    lookback_days: int = Field(default=30, ge=1, le=90)
+    region: str = "us-east-1"
+    role_arn: Optional[str] = Field(default=None, max_length=256)
+    aws_access_key: str = Field(default="", max_length=4096)
+    aws_secret_key: str = Field(default="", max_length=4096)
+
+    @field_validator("region")
+    @classmethod
+    def check_region(cls, value: str) -> str:
+        return _validate_region(value)
+
+
+class NotificationChannelRequest(BaseModel):
+    channel_type: str = Field(min_length=1, max_length=32)
+    webhook_url: str = Field(min_length=1, max_length=2048)
+    enabled: bool = True
+
+
+class GitHubPRRequest(BaseModel):
+    repo: str = Field(default="", max_length=256)
+    file_path: str = Field(default="", max_length=512)
+    base_branch: str = Field(default="main", max_length=128)
+    terraform_diff: str = Field(default="", max_length=100_000)
+    github_token: str = Field(default="", max_length=512)
+    title: Optional[str] = Field(default=None, max_length=200)
+    branch_name: Optional[str] = Field(default=None, max_length=128)
+    resource_id: Optional[str] = Field(default=None, max_length=255)
 
 
 class HumanizeRequest(BaseModel):
@@ -388,6 +522,242 @@ def _decrypt_aws_credentials(request) -> tuple:
         )
     except CredentialDecryptionError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+def _is_live_destructive_allowed() -> bool:
+    if ALLOW_LIVE_DESTRUCTIVE:
+        return True
+    return os.getenv("TUFF_ALLOW_LIVE_DESTRUCTIVE", "false").strip().lower() == "true"
+
+
+def _resolve_aws_credentials(db: Session, user_id: str, request) -> dict:
+    """Resolve AWS credentials in order: explicit role -> saved default role -> keys.
+
+    Never accepts a client-supplied external_id; external_id is always sourced
+    from the server-side AwsConnection record owned by ``user_id``.
+    """
+    explicit_role = (getattr(request, "role_arn", None) or "").strip()
+    if explicit_role:
+        if not _ROLE_ARN_PATTERN.match(explicit_role):
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid IAM Role ARN. Expected arn:aws:iam::<12-digit-account-id>:role/<role-name>.",
+            )
+        conn = (
+            db.query(AwsConnection)
+            .filter(
+                AwsConnection.user_id == user_id,
+                AwsConnection.role_arn == explicit_role,
+            )
+            .first()
+        )
+        return {
+            "role_arn": explicit_role,
+            "external_id": conn.external_id if conn else "",
+            "aws_access_key": "",
+            "aws_secret_key": "",
+        }
+
+    saved_conn = (
+        db.query(AwsConnection)
+        .filter(
+            AwsConnection.user_id == user_id,
+            AwsConnection.is_default == True,  # noqa: E712
+            AwsConnection.role_arn.isnot(None),
+            AwsConnection.role_arn != "",
+        )
+        .order_by(AwsConnection.updated_at.desc())
+        .first()
+    )
+    if saved_conn and saved_conn.role_arn:
+        return {
+            "role_arn": saved_conn.role_arn,
+            "external_id": saved_conn.external_id or "",
+            "aws_access_key": "",
+            "aws_secret_key": "",
+        }
+
+    raw_ak = (getattr(request, "aws_access_key", "") or "").strip()
+    raw_sk = (getattr(request, "aws_secret_key", "") or "").strip()
+    if raw_ak and raw_sk:
+        access_key, secret_key = _decrypt_aws_credentials(request)
+        return {
+            "role_arn": "",
+            "external_id": "",
+            "aws_access_key": access_key,
+            "aws_secret_key": secret_key,
+        }
+
+    raise HTTPException(
+        status_code=400,
+        detail="AWS credentials are required: connect an IAM Role ARN or provide AWS access and secret keys.",
+    )
+
+
+def _build_aws_engine(creds: dict, region: str) -> AWSEngine:
+    if creds.get("role_arn"):
+        return AWSEngine(
+            region=region,
+            role_arn=creds["role_arn"],
+            external_id=creds.get("external_id", ""),
+        )
+    return AWSEngine(
+        aws_access_key=creds.get("aws_access_key", ""),
+        aws_secret_key=creds.get("aws_secret_key", ""),
+        region_name=region,
+    )
+
+
+def _serialize_aws_connection(conn: AwsConnection) -> dict:
+    return {
+        "id": conn.id,
+        "role_arn": conn.role_arn,
+        "region": conn.region,
+        "account_alias": conn.account_alias,
+        "external_id": conn.external_id,
+        "is_default": bool(conn.is_default),
+        "created_at": format_datetime(conn.created_at),
+        "updated_at": format_datetime(conn.updated_at),
+    }
+
+
+def _build_cloudformation_template(external_id: str, tuff_account_id: str) -> str:
+    return f"""AWSTemplateFormatVersion: '2010-09-09'
+Description: Tuff minimal read-only cross-account IAM audit role
+Parameters:
+  TuffAwsAccountId:
+    Type: String
+    Default: "{tuff_account_id}"
+    Description: Tuff AWS account ID allowed to assume this read-only audit role
+  ExternalId:
+    Type: String
+    Default: "{external_id}"
+    Description: Unique per-user ExternalId generated by Tuff to prevent confused-deputy access
+Resources:
+  TuffReadOnlyRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: TuffReadOnlyAuditRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${{TuffAwsAccountId}}:root"
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Ref ExternalId
+      Policies:
+        - PolicyName: TuffReadOnlyAuditPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: TuffReadOnlyAccess
+                Effect: Allow
+                Action:
+                  - ec2:DescribeInstances
+                  - ec2:DescribeInstanceAttribute
+                  - ec2:DescribeRegions
+                  - ec2:DescribeVolumes
+                  - ec2:DescribeVpcs
+                  - ec2:DescribeSubnets
+                  - ec2:DescribeNetworkInterfaces
+                  - ec2:DescribeNatGateways
+                  - ec2:DescribeInternetGateways
+                  - ec2:DescribeEgressOnlyInternetGateways
+                  - ec2:DescribeRouteTables
+                  - ec2:DescribeSecurityGroups
+                  - ec2:DescribeNetworkAcls
+                  - ec2:DescribeVpcEndpoints
+                  - ec2:DescribeVpcPeeringConnections
+                  - ec2:DescribeVpnGateways
+                  - ec2:DescribeAddresses
+                  - ec2:DescribeSnapshots
+                  - rds:DescribeDBInstances
+                  - s3:ListAllMyBuckets
+                  - s3:GetBucketPublicAccessBlock
+                  - s3:GetBucketLocation
+                  - cloudwatch:GetMetricStatistics
+                  - cloudwatch:ListMetrics
+                  - logs:DescribeLogGroups
+                  - elasticloadbalancing:DescribeLoadBalancers
+                  - autoscaling:DescribeAutoScalingGroups
+                  - autoscaling:DescribeAutoScalingInstances
+                  - cloudtrail:LookupEvents
+                  - access-analyzer:ValidatePolicy
+                Resource: "*"
+Outputs:
+  RoleArn:
+    Description: Copy this Role ARN into Tuff
+    Value: !GetAtt TuffReadOnlyRole.Arn
+"""
+
+
+def _parse_order_plan(raw_plan: Optional[str], fallback_tier: str = "pro") -> tuple[str, str]:
+    raw = (raw_plan or "monthly").strip().lower()
+    if ":" in raw:
+        tier_part, cycle_part = raw.split(":", 1)
+    else:
+        tier_part, cycle_part = fallback_tier, raw
+    tier = tier_part if tier_part in PLAN_CATALOG else "pro"
+    cycle = cycle_part if cycle_part in {"monthly", "yearly"} else "monthly"
+    return tier, cycle
+
+
+def _is_disallowed_ip(ip_obj) -> bool:
+    return (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+def _validate_webhook_url(raw_url: str) -> str:
+    url = (raw_url or "").strip()
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid webhook URL.")
+
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise HTTPException(status_code=400, detail="Webhook URL must use HTTPS.")
+    if parsed.username or parsed.password:
+        raise HTTPException(status_code=400, detail="Webhook URL must not include embedded credentials.")
+
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if (
+        not host
+        or host in {"localhost", "localhost.localdomain", "metadata.google.internal"}
+        or host.endswith((".localhost", ".local", ".internal", ".localdomain"))
+    ):
+        raise HTTPException(status_code=400, detail="Webhook URL cannot target local or internal hosts.")
+
+    try:
+        ip_obj = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        ip_obj = None
+
+    if ip_obj is not None:
+        if _is_disallowed_ip(ip_obj):
+            raise HTTPException(status_code=400, detail="Webhook URL cannot target private or loopback IP addresses.")
+    else:
+        try:
+            addr_info = socket.getaddrinfo(host, None)
+            for info in addr_info:
+                resolved_ip = info[4][0].split("%", 1)[0]
+                if _is_disallowed_ip(ipaddress.ip_address(resolved_ip)):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Webhook URL resolves to a disallowed private or internal IP address.",
+                    )
+        except socket.gaierror:
+            pass
+
+    return url
 
 
 def _parse_metric(raw) -> Optional[float]:
@@ -554,7 +924,10 @@ def create_razorpay_order(
         raise HTTPException(status_code=503, detail="Payments are not configured on this deployment.")
 
     user_id = current_user["uid"]
-    amount = PLAN_PRICING_PAISE[request.plan]
+    tier = request.tier
+    plan_cycle = request.plan
+    amount = PLAN_CATALOG[tier][plan_cycle]["inr_paise"]
+    stored_plan = plan_cycle if tier == "pro" else f"{tier}:{plan_cycle}"
 
     try:
         order = razorpay_client.order.create({
@@ -562,7 +935,7 @@ def create_razorpay_order(
             "currency": "INR",
             "receipt": f"tuff_{uuid.uuid4().hex[:16]}",
             "payment_capture": 1,
-            "notes": {"user_id": user_id, "plan": request.plan},
+            "notes": {"user_id": user_id, "plan": plan_cycle, "tier": tier},
         })
     except Exception:
         logger.exception("Failed to create Razorpay order for %s", user_id)
@@ -576,7 +949,7 @@ def create_razorpay_order(
             PaymentOrder(
                 order_id=order["id"],
                 user_id=user_id,
-                plan=request.plan,
+                plan=stored_plan,
                 amount=amount,
                 currency="INR",
                 status="created",
@@ -588,7 +961,9 @@ def create_razorpay_order(
         _safe_rollback(db)
         raise HTTPException(status_code=500, detail="Could not start checkout. Please try again.")
 
-    return JSONResponse(content={"order_id": order["id"], "amount": amount, "currency": "INR"})
+    return JSONResponse(
+        content={"order_id": order["id"], "amount": amount, "currency": "INR", "tier": tier}
+    )
 
 
 @app.post("/api/user/verify-payment")
@@ -648,11 +1023,13 @@ def verify_payment(
         logger.warning("Could not fetch payment %s for cross-check", req.razorpay_payment_id, exc_info=True)
 
     try:
+        tier, cycle = _parse_order_plan(order.plan, fallback_tier="pro")
+        credits_to_grant = PLAN_CATALOG[tier][cycle]["credits"]
         user_record = _ensure_user(db, user_id)
-        user_record.subscription_tier = "pro"
+        user_record.subscription_tier = tier
         # The plan comes from the order recorded at checkout, never from the
         # request body, so the granted amount cannot be inflated by the client.
-        user_record.credits += PLAN_CREDIT_GRANT.get(order.plan, PLAN_CREDIT_GRANT["monthly"])
+        user_record.credits += credits_to_grant
         user_record.razorpay_customer_id = user_record.razorpay_customer_id or user_id
         user_record.updated_at = utcnow()
 
@@ -665,8 +1042,274 @@ def verify_payment(
         _safe_rollback(db)
         raise HTTPException(status_code=500, detail="Payment captured but the upgrade failed. Please contact support.")
 
-    logger.info("User %s upgraded to pro via order %s", user_id, order.order_id)
-    return {"status": "success", "tier": "pro", "credits": user_record.credits}
+    logger.info("User %s upgraded to %s via order %s", user_id, tier, order.order_id)
+    return {"status": "success", "tier": tier, "credits": user_record.credits}
+
+
+@app.post("/api/payments/dodo/checkout")
+async def create_dodo_checkout(
+    request: DodoCheckoutRequest,
+    current_user: dict = Depends(rate_limit(10, 300, "buy")),
+):
+    """Create a hosted Dodo Payments USD checkout session for the authenticated user."""
+    api_key = os.getenv("DODO_PAYMENTS_API_KEY", "").strip()
+    product_env_key = f"DODO_PRODUCT_ID_{request.plan_tier.upper()}_{request.billing_cycle.upper()}"
+    product_id = os.getenv(product_env_key, "").strip()
+    if not api_key or not product_id:
+        raise HTTPException(
+            status_code=503,
+            detail="Dodo Payments is not configured for this plan on this deployment.",
+        )
+
+    base_url = os.getenv(
+        "DODO_PAYMENTS_BASE_URL",
+        "https://test.dodopayments.com" if not IS_PRODUCTION else "https://live.dodopayments.com",
+    ).strip().rstrip("/")
+    return_url = os.getenv("FRONTEND_URL", "http://localhost:3000").split(",")[0].strip()
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+            resp = await client.post(
+                f"{base_url}/checkouts",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "product_cart": [{"product_id": product_id, "quantity": 1}],
+                    "metadata": {
+                        "user_id": current_user["uid"],
+                        "plan_tier": request.plan_tier,
+                        "billing_cycle": request.billing_cycle,
+                    },
+                    "return_url": return_url,
+                },
+            )
+    except Exception:
+        logger.exception("Failed to reach Dodo Payments API")
+        raise HTTPException(status_code=502, detail="Could not start Dodo checkout session.")
+
+    if resp.status_code >= 400:
+        logger.warning("Dodo checkout returned %s", resp.status_code)
+        raise HTTPException(status_code=502, detail="Could not create Dodo checkout session.")
+
+    data = resp.json()
+    return {
+        "checkout_url": data.get("checkout_url") or data.get("url"),
+        "session_id": data.get("session_id") or data.get("id"),
+    }
+
+
+@app.post("/api/webhooks/dodo")
+async def dodo_payments_webhook(request: Request, db: Session = Depends(get_db)):
+    """Handle Dodo Payments webhooks using Standard Webhooks signature verification."""
+    secret = os.getenv("DODO_PAYMENTS_WEBHOOK_SECRET", "").strip()
+    if not secret:
+        raise HTTPException(status_code=503, detail="Dodo webhook verification is not configured.")
+
+    raw_body = await request.body()
+    webhook_id = request.headers.get("webhook-id", "")
+    webhook_timestamp = request.headers.get("webhook-timestamp", "")
+    webhook_signature = request.headers.get("webhook-signature", "")
+
+    if not verify_dodo_webhook_signature(
+        raw_body, webhook_id, webhook_timestamp, webhook_signature, secret
+    ):
+        raise HTTPException(status_code=401, detail="Invalid Dodo webhook signature.")
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Webhook body must be valid JSON.")
+
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Webhook body must be a JSON object.")
+
+    provider_event_id = webhook_id.strip() or str(payload.get("id") or "").strip()
+    if not provider_event_id:
+        provider_event_id = f"dodo_{hashlib.sha256(raw_body).hexdigest()}"
+
+    event_type = str(payload.get("type") or payload.get("event_type") or "unknown").strip()
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+    if not metadata and isinstance(payload.get("metadata"), dict):
+        metadata = payload.get("metadata")
+
+    user_id = (metadata.get("user_id") or data.get("user_id") or payload.get("user_id") or None)
+    if isinstance(user_id, str):
+        user_id = user_id.strip() or None
+    else:
+        user_id = None
+
+    raw_tier = str(metadata.get("plan_tier") or "indie").strip().lower()
+    plan_tier = raw_tier if raw_tier in PLAN_CATALOG else "indie"
+    raw_cycle = str(metadata.get("billing_cycle") or "monthly").strip().lower()
+    billing_cycle = raw_cycle if raw_cycle in {"monthly", "yearly"} else "monthly"
+
+    existing = (
+        db.query(PaymentWebhookEvent)
+        .filter(PaymentWebhookEvent.provider_event_id == provider_event_id)
+        .first()
+    )
+    if existing is not None:
+        return {"status": "duplicate", "event_id": provider_event_id}
+
+    try:
+        db.add(
+            PaymentWebhookEvent(
+                provider="dodo",
+                provider_event_id=provider_event_id,
+                event_type=event_type,
+                user_id=user_id,
+                payload_hash=hashlib.sha256(raw_body).hexdigest(),
+            )
+        )
+
+        if (
+            event_type in {
+                "payment.succeeded",
+                "subscription.active",
+                "subscription.renewed",
+                "checkout.completed",
+                "checkout.session.completed",
+            }
+            and user_id
+        ):
+            user_record = (
+                db.query(UserSubscription)
+                .filter(UserSubscription.user_id == user_id)
+                .first()
+            )
+            if user_record is None:
+                user_record = UserSubscription(
+                    user_id=user_id,
+                    subscription_tier=plan_tier,
+                    credits=1000 + PLAN_CATALOG[plan_tier][billing_cycle]["credits"],
+                )
+                db.add(user_record)
+            else:
+                user_record.subscription_tier = plan_tier
+                user_record.credits = (
+                    (user_record.credits or 0)
+                    + PLAN_CATALOG[plan_tier][billing_cycle]["credits"]
+                )
+                user_record.updated_at = utcnow()
+
+        db.commit()
+    except IntegrityError:
+        _safe_rollback(db)
+        return {"status": "duplicate", "event_id": provider_event_id}
+    except Exception:
+        logger.exception("Failed processing Dodo webhook event %s", provider_event_id)
+        _safe_rollback(db)
+        raise HTTPException(status_code=500, detail="Could not process Dodo webhook.")
+
+    return {"status": "processed", "event_id": provider_event_id, "event_type": event_type}
+
+
+@app.post("/api/webhooks/razorpay")
+async def razorpay_webhook(request: Request, db: Session = Depends(get_db)):
+    """Handle Razorpay server-to-server webhooks with HMAC-SHA256 verification."""
+    secret = os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip()
+    if not secret:
+        raise HTTPException(status_code=503, detail="Razorpay webhook verification is not configured.")
+
+    raw_body = await request.body()
+    signature = request.headers.get("x-razorpay-signature", "")
+    if not verify_razorpay_webhook_signature(raw_body, signature, secret):
+        raise HTTPException(status_code=401, detail="Invalid Razorpay webhook signature.")
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Webhook body must be valid JSON.")
+
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Webhook body must be a JSON object.")
+
+    event_type = str(payload.get("event") or "unknown").strip()
+    provider_event_id = (
+        request.headers.get("x-razorpay-event-id", "").strip()
+        or str(payload.get("id") or "").strip()
+        or f"rzp_{hashlib.sha256(raw_body).hexdigest()}"
+    )
+
+    payload_obj = payload.get("payload") if isinstance(payload.get("payload"), dict) else {}
+    payment_entity = (payload_obj.get("payment") or {}).get("entity") or {}
+    order_entity = (payload_obj.get("order") or {}).get("entity") or {}
+    order_id = payment_entity.get("order_id") or order_entity.get("id")
+    payment_id = payment_entity.get("id")
+    notes = payment_entity.get("notes") if isinstance(payment_entity.get("notes"), dict) else {}
+    if not notes and isinstance(order_entity.get("notes"), dict):
+        notes = order_entity.get("notes")
+    event_user_id = notes.get("user_id") if isinstance(notes.get("user_id"), str) else None
+
+    existing = (
+        db.query(PaymentWebhookEvent)
+        .filter(PaymentWebhookEvent.provider_event_id == provider_event_id)
+        .first()
+    )
+    if existing is not None:
+        return {"status": "duplicate", "event_id": provider_event_id}
+
+    try:
+        webhook_event = PaymentWebhookEvent(
+            provider="razorpay",
+            provider_event_id=provider_event_id,
+            event_type=event_type,
+            user_id=event_user_id,
+            payload_hash=hashlib.sha256(raw_body).hexdigest(),
+        )
+        db.add(webhook_event)
+
+        if event_type in {"payment.captured", "order.paid"} and order_id:
+            order = (
+                db.query(PaymentOrder)
+                .filter(PaymentOrder.order_id == order_id)
+                .with_for_update()
+                .first()
+            )
+            if order is not None and order.status != "paid":
+                tier, cycle = _parse_order_plan(
+                    order.plan, fallback_tier=str(notes.get("tier") or "pro")
+                )
+                credits_to_grant = PLAN_CATALOG[tier][cycle]["credits"]
+                order.status = "paid"
+                order.payment_id = payment_id or order.payment_id
+                order.updated_at = utcnow()
+                webhook_event.user_id = order.user_id
+
+                user_record = (
+                    db.query(UserSubscription)
+                    .filter(UserSubscription.user_id == order.user_id)
+                    .first()
+                )
+                if user_record is None:
+                    user_record = UserSubscription(
+                        user_id=order.user_id,
+                        subscription_tier=tier,
+                        credits=1000 + credits_to_grant,
+                        razorpay_customer_id=order.user_id,
+                    )
+                    db.add(user_record)
+                else:
+                    user_record.subscription_tier = tier
+                    user_record.credits = (user_record.credits or 0) + credits_to_grant
+                    user_record.razorpay_customer_id = (
+                        user_record.razorpay_customer_id or order.user_id
+                    )
+                    user_record.updated_at = utcnow()
+
+        db.commit()
+    except IntegrityError:
+        _safe_rollback(db)
+        return {"status": "duplicate", "event_id": provider_event_id}
+    except Exception:
+        logger.exception("Failed processing Razorpay webhook event %s", provider_event_id)
+        _safe_rollback(db)
+        raise HTTPException(status_code=500, detail="Could not process Razorpay webhook.")
+
+    return {"status": "processed", "event_id": provider_event_id, "event_type": event_type}
 
 
 # ---------------------------------------------------------------------------
@@ -782,26 +1425,217 @@ async def aws_eventbridge_webhook(
 
 
 # ---------------------------------------------------------------------------
+# AWS Cross-Account Role Onboarding
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/aws/onboarding")
+def get_aws_onboarding(
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Return the user's server-generated ExternalId, CloudFormation Quick-Create URL, and saved IAM connections."""
+    uid = current_user["uid"]
+    tuff_account_id = os.getenv("TUFF_AWS_ACCOUNT_ID", "").strip() or TUFF_AWS_ACCOUNT_ID
+
+    try:
+        connections = (
+            db.query(AwsConnection)
+            .filter(AwsConnection.user_id == uid)
+            .order_by(AwsConnection.is_default.desc(), AwsConnection.created_at.desc())
+            .all()
+        )
+        placeholder = next((c for c in connections if not c.role_arn), None)
+        if placeholder is None:
+            has_configured = any(bool(c.role_arn) for c in connections)
+            placeholder = AwsConnection(
+                user_id=uid,
+                external_id=secrets.token_urlsafe(24),
+                role_arn=None,
+                region="us-east-1",
+                is_default=not has_configured,
+            )
+            db.add(placeholder)
+            db.commit()
+            db.refresh(placeholder)
+
+        external_id = placeholder.external_id
+        template = _build_cloudformation_template(external_id, tuff_account_id)
+        params = {
+            "stackName": "TuffReadOnlyAuditRole",
+            "param_TuffAwsAccountId": tuff_account_id,
+            "param_ExternalId": external_id,
+        }
+        template_url = os.getenv("TUFF_CFN_TEMPLATE_URL", "").strip()
+        if template_url:
+            params["templateURL"] = template_url
+        quick_create_url = (
+            "https://console.aws.amazon.com/cloudformation/home?#/stacks/quickcreate?"
+            + urlencode(params)
+        )
+
+        configured = [_serialize_aws_connection(c) for c in connections if c.role_arn]
+        return JSONResponse(content={
+            "external_id": external_id,
+            "tuff_aws_account_id": tuff_account_id,
+            "cloudformation_template": template,
+            "quick_create_url": quick_create_url,
+            "connections": configured,
+        })
+    except Exception:
+        logger.exception("Failed to prepare AWS onboarding for %s", uid)
+        _safe_rollback(db)
+        raise HTTPException(status_code=500, detail="Could not load AWS onboarding details.")
+
+
+@app.post("/api/aws/connection")
+def save_aws_connection(
+    request: AwsConnectionRequest,
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Save (and optionally STS-verify) a cross-account IAM Role ARN as the user's default AWS connection."""
+    uid = current_user["uid"]
+    role_arn = (request.role_arn or "").strip()
+    if not _ROLE_ARN_PATTERN.match(role_arn):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid IAM Role ARN. Expected arn:aws:iam::<12-digit-account-id>:role/<role-name>.",
+        )
+
+    alias = request.account_alias.strip() if request.account_alias else None
+
+    try:
+        conn = (
+            db.query(AwsConnection)
+            .filter(AwsConnection.user_id == uid, AwsConnection.role_arn == role_arn)
+            .first()
+        )
+        if conn is None:
+            conn = (
+                db.query(AwsConnection)
+                .filter(AwsConnection.user_id == uid, AwsConnection.role_arn.is_(None))
+                .order_by(AwsConnection.created_at.desc())
+                .first()
+            )
+        is_new = conn is None
+        if is_new:
+            conn = AwsConnection(
+                user_id=uid,
+                external_id=secrets.token_urlsafe(24),
+                role_arn=role_arn,
+                region=request.region,
+                account_alias=alias,
+                is_default=True,
+            )
+        else:
+            conn.role_arn = role_arn
+            conn.region = request.region
+            if alias is not None:
+                conn.account_alias = alias
+            conn.is_default = True
+            conn.updated_at = utcnow()
+
+        if request.verify:
+            try:
+                engine = AWSEngine(
+                    region=request.region,
+                    role_arn=role_arn,
+                    external_id=conn.external_id,
+                )
+                engine.client("sts").get_caller_identity()
+            except Exception as exc:
+                _safe_rollback(db)
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Failed to verify IAM role assumption: {exc}",
+                )
+
+        if is_new:
+            db.add(conn)
+            db.flush()
+
+        db.query(AwsConnection).filter(
+            AwsConnection.user_id == uid,
+            AwsConnection.id != conn.id,
+        ).update({"is_default": False}, synchronize_session=False)
+
+        db.commit()
+        db.refresh(conn)
+        return JSONResponse(content={
+            "status": "success",
+            "connection": _serialize_aws_connection(conn),
+        })
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Failed to save AWS connection for %s", uid)
+        _safe_rollback(db)
+        raise HTTPException(status_code=500, detail="Could not save AWS role connection.")
+
+
+@app.delete("/api/aws/connection/{connection_id}")
+def delete_aws_connection(
+    connection_id: int,
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Delete a saved AWS IAM connection owned by the caller and promote a fallback default if needed."""
+    uid = current_user["uid"]
+    try:
+        conn = (
+            db.query(AwsConnection)
+            .filter(AwsConnection.id == connection_id, AwsConnection.user_id == uid)
+            .first()
+        )
+        if conn is None:
+            raise HTTPException(status_code=404, detail="AWS connection not found.")
+
+        was_default = bool(conn.is_default)
+        db.delete(conn)
+        db.flush()
+
+        if was_default:
+            replacement = (
+                db.query(AwsConnection)
+                .filter(
+                    AwsConnection.user_id == uid,
+                    AwsConnection.role_arn.isnot(None),
+                    AwsConnection.role_arn != "",
+                )
+                .order_by(AwsConnection.updated_at.desc())
+                .first()
+            )
+            if replacement is not None:
+                replacement.is_default = True
+
+        db.commit()
+        return JSONResponse(content={"status": "success", "message": "AWS connection deleted."})
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Failed to delete AWS connection %s", connection_id)
+        _safe_rollback(db)
+        raise HTTPException(status_code=500, detail="Could not delete AWS connection.")
+
+
+# ---------------------------------------------------------------------------
 # Analysis
 # ---------------------------------------------------------------------------
 
 
-def _scan_region(access_key: str, secret_key: str, region: str) -> list:
-    engine = AWSEngine(aws_access_key=access_key, aws_secret_key=secret_key, region_name=region)
+def _scan_region(creds: dict, region: str) -> list:
+    engine = _build_aws_engine(creds, region)
     return engine.execute_full_scan(include_global=False)
 
 
-def _scan_global_resources(access_key: str, secret_key: str) -> list:
+def _scan_global_resources(creds: dict) -> list:
     """Account-scoped checks that must run once per analyze, not per region.
 
     S3 listing is global; tying it to us-east-1 previously meant a Mumbai-only
     (or any non-us-east-1) scan silently skipped every bucket.
     """
-    engine = AWSEngine(
-        aws_access_key=access_key,
-        aws_secret_key=secret_key,
-        region_name="us-east-1",
-    )
+    engine = _build_aws_engine(creds, "us-east-1")
     try:
         return engine.scan_public_s3()
     except Exception as e:
@@ -809,7 +1643,7 @@ def _scan_global_resources(access_key: str, secret_key: str) -> list:
         return []
 
 
-def _list_enabled_regions(access_key: str, secret_key: str) -> list:
+def _list_enabled_regions(creds: dict) -> list:
     """Regions to scan for region=all.
 
     Prefer ``ec2:DescribeRegions`` so we only hit regions the account has
@@ -817,17 +1651,12 @@ def _list_enabled_regions(access_key: str, secret_key: str) -> list:
     users), fall back to botocore's built-in commercial region list — individual
     region scans already tolerate AccessDenied / opt-in errors.
     """
-    import boto3
     from botocore.exceptions import BotoCoreError, ClientError
 
-    session = boto3.Session(
-        aws_access_key_id=access_key,
-        aws_secret_access_key=secret_key,
-        region_name="us-east-1",
-    )
+    engine = _build_aws_engine(creds, "us-east-1")
 
     try:
-        ec2_client = session.client("ec2")
+        ec2_client = engine.client("ec2")
         regions = sorted(r["RegionName"] for r in ec2_client.describe_regions()["Regions"])
         if regions:
             return regions
@@ -840,7 +1669,7 @@ def _list_enabled_regions(access_key: str, secret_key: str) -> list:
             code or e,
         )
 
-    fallback = sorted(session.get_available_regions("ec2") or [])
+    fallback = sorted(engine.session.get_available_regions("ec2") or [])
     if not fallback:
         # Last resort hard-coded commercial set if botocore data is missing.
         fallback = [
@@ -861,18 +1690,17 @@ def analyze_infrastructure(
     scan_id = str(uuid.uuid4())
     user_id = current_user["uid"]
 
-    if not ai_configured():
+    if request.use_ai and not ai_configured():
         raise HTTPException(status_code=503, detail="AI analysis is not configured on this deployment.")
 
-    access_key, secret_key = _decrypt_aws_credentials(request)
+    creds = _resolve_aws_credentials(db, user_id, request)
 
     user_record = _ensure_user(db, user_id)
     user_tier = (user_record.subscription_tier or "free").lower().strip()
     available_credits = user_record.credits or 0
 
-    # Free accounts get a hard budget. Working it out before the scan means the
-    # user is told up front instead of the run dying part-way through.
-    if user_tier == "free":
+    # Free accounts get a hard budget in AI mode. Deterministic mode costs 0 credits.
+    if request.use_ai and user_tier == "free":
         affordable = available_credits // CREDITS_PER_FINDING
         if affordable < 1:
             raise HTTPException(
@@ -889,12 +1717,13 @@ def analyze_infrastructure(
         affordable = MAX_FINDINGS_PER_SCAN
 
     logger.info(
-        "Starting cloud audit region=%s scan=%s tier=%s", request.region, scan_id, user_tier
+        "Starting cloud audit region=%s scan=%s tier=%s use_ai=%s",
+        request.region, scan_id, user_tier, request.use_ai,
     )
 
     try:
         if request.region == "all":
-            regions = _list_enabled_regions(access_key, secret_key)
+            regions = _list_enabled_regions(creds)
             logger.info("All-regions scan will cover %s region(s)", len(regions))
         else:
             regions = [request.region]
@@ -907,7 +1736,7 @@ def analyze_infrastructure(
             max_workers=min(MAX_PARALLEL_REGIONS, len(regions))
         ) as executor:
             future_map = {
-                executor.submit(_scan_region, access_key, secret_key, reg): reg for reg in regions
+                executor.submit(_scan_region, creds, reg): reg for reg in regions
             }
             for future in concurrent.futures.as_completed(future_map):
                 reg = future_map[future]
@@ -919,7 +1748,7 @@ def analyze_infrastructure(
 
         # Always run account-global scanners once, regardless of which region
         # the user selected (including ap-south-1 / Mumbai-only scans).
-        global_findings = _scan_global_resources(access_key, secret_key)
+        global_findings = _scan_global_resources(creds)
         if global_findings:
             logger.info("Global scanners added %s finding(s)", len(global_findings))
             raw_findings.extend(global_findings)
@@ -935,15 +1764,18 @@ def analyze_infrastructure(
         deferred = raw_findings[affordable:]
 
         logger.info(
-            "Scan %s produced %s findings; analysing %s under '%s' quota",
-            scan_id, len(raw_findings), len(analyzable), user_tier,
+            "Scan %s produced %s findings; analysing %s under '%s' quota (use_ai=%s)",
+            scan_id, len(raw_findings), len(analyzable), user_tier, request.use_ai,
         )
 
         def process_finding(finding):
             # No database access here: this runs on a worker thread and the
             # request's SQLAlchemy session is not thread-safe.
             try:
-                analysis, cost = explain_finding(finding)
+                if request.use_ai:
+                    analysis, cost = explain_finding(finding)
+                else:
+                    analysis, cost = deterministic_explain_finding(finding)
                 return finding, analysis, cost, None
             except RuntimeError as e:
                 return finding, None, 0, str(e)
@@ -967,15 +1799,7 @@ def analyze_infrastructure(
             ),
             None,
         )
-        upstream_error = next(
-            (
-                err
-                for _, _, _, err in results
-                if err and "ERROR_UPSTREAM_API" in err
-            ),
-            None,
-        )
-        if quota_error and not any(analysis for _, analysis, _, _ in results):
+        if request.use_ai and quota_error and not any(analysis for _, analysis, _, _ in results):
             # Provider rate limit — not a Tuff Pro upsell.
             _log_scan_failure(db, scan_id, user_id, request.region, quota_error)
             if "ERROR_INSUFFICIENT_FUNDS" in quota_error:
@@ -1045,6 +1869,7 @@ def analyze_infrastructure(
             "timestamp": format_datetime(utcnow()),
             "findings_count": len(ai_evaluated_queue),
             "tier_applied": user_tier,
+            "use_ai": request.use_ai,
             "credits_remaining": user_record.credits,
             "deferred_count": len(deferred),
             "degraded_count": degraded,
@@ -1068,6 +1893,7 @@ def _build_finding_payload(finding: dict, analysis: dict, requested_region: str)
     actionable = finding.get("actionable")
     if actionable is None:
         actionable = metrics.get("actionable", True)
+    artifacts = generate_remediation_artifacts(finding)
     return {
         "uid": finding_uid(finding["resource_id"], finding["issue"]),
         "id": finding["resource_id"],
@@ -1086,24 +1912,63 @@ def _build_finding_payload(finding: dict, analysis: dict, requested_region: str)
         "actionable": bool(actionable),
         "blocking_dependencies": metrics.get("blocking_dependencies") or [],
         "remediation_mode": metrics.get("remediation_mode"),
+        "cli_command": artifacts.get("cli_command"),
+        "terraform_diff": artifacts.get("terraform_diff"),
+        "reversible": bool(artifacts.get("reversible", True)),
     }
 
 
 def _build_minimal_finding(finding: dict, analysis: dict) -> dict:
+    artifacts = generate_remediation_artifacts(finding)
     return {
         "id": finding["resource_id"],
         "uid": finding_uid(finding["resource_id"], finding["issue"]),
         "res_type": finding["resource_type"],
         "issue": finding["issue"],
         "severity": finding["severity"],
+        "region": finding.get("region", ""),
         "cost": finding.get("estimated_monthly_cost", 0),
         "save": analysis.get("estimated_savings", 0),
+        "cli_command": artifacts.get("cli_command"),
+        "terraform_diff": artifacts.get("terraform_diff"),
+        "reversible": bool(artifacts.get("reversible", True)),
     }
 
 
 # ---------------------------------------------------------------------------
 # Remediation
 # ---------------------------------------------------------------------------
+
+
+_ACTION_TO_RESOURCE_META = {
+    "stop_instance": ("EC2", "Idle Instance"),
+    "delete_instance": ("EC2", "Stopped Instance"),
+    "scale_instance": ("EC2", "Scaling Candidate"),
+    "delete_volume": ("EBS_Volume", "Unattached Volume"),
+    "delete_vpc": ("VPC", "Unused VPC"),
+    "stop_rds": ("RDS", "Idle Database Instance"),
+    "delete_rds": ("RDS", "Idle Database Instance"),
+    "secure_s3": ("S3_Bucket", "Public Access Block Disabled"),
+    "set_log_retention": ("cloudwatch_log_group", "Unbounded Log Retention"),
+    "release_eip": ("elastic_ip", "Unattached Elastic IP"),
+    "delete_nat_gateway": ("nat_gateway", "Idle NAT Gateway"),
+}
+
+
+def _finding_for_execute_request(request: ExecuteRequest) -> dict:
+    res_type, issue = _ACTION_TO_RESOURCE_META.get(
+        request.action_type, ("AWS_Resource", request.action_type)
+    )
+    metrics = {}
+    if request.action_type == "scale_instance":
+        metrics["suggested_type"] = request.target_type or "t3.micro"
+    return {
+        "resource_id": request.resource_id,
+        "resource_type": res_type,
+        "issue": issue,
+        "region": request.region,
+        "metrics": metrics,
+    }
 
 
 @app.post("/api/execute")
@@ -1113,27 +1978,56 @@ def execute_remediation(
     db: Session = Depends(get_db),
 ):
     user_id = current_user["uid"]
-    # Decrypted here too: previously only /api/analyze decrypted, so every
-    # remediation attempt after a page reload sent ciphertext to AWS and failed.
-    access_key, secret_key = _decrypt_aws_credentials(request)
+    creds = _resolve_aws_credentials(db, user_id, request)
+    artifacts = generate_remediation_artifacts(_finding_for_execute_request(request))
 
     if request.action_type in DESTRUCTIVE_ACTIONS:
         logger.warning(
-            "Destructive action requested: user=%s action=%s resource=%s region=%s",
-            user_id, request.action_type, request.resource_id, request.region,
+            "Destructive action requested: user=%s action=%s resource=%s region=%s dry_run=%s",
+            user_id, request.action_type, request.resource_id, request.region, request.dry_run,
         )
+        if not request.dry_run and not _is_live_destructive_allowed():
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "message": (
+                        "Live destructive remediation is disabled by default. "
+                        "Apply the deterministic CLI/Terraform fix instead."
+                    ),
+                    "artifacts": artifacts,
+                },
+            )
 
     try:
         logger.info(
-            "Execution command %s for %s (user %s)", request.action_type, request.resource_id, user_id
+            "Execution command %s for %s (user %s dry_run=%s)",
+            request.action_type, request.resource_id, user_id, request.dry_run,
         )
-        aws_engine = AWSEngine(
-            aws_access_key=access_key,
-            aws_secret_key=secret_key,
-            region_name=request.region,
-        )
-
+        aws_engine = _build_aws_engine(creds, request.region)
         resource_id = request.resource_id
+
+        if request.dry_run:
+            if request.action_type in {"stop_instance", "scale_instance"}:
+                aws_engine.assert_instance_stoppable(resource_id)
+            elif request.action_type == "delete_instance":
+                aws_engine.assert_instance_terminable(resource_id)
+            elif request.action_type == "delete_volume":
+                aws_engine.assert_volume_deletable(resource_id)
+            elif request.action_type == "stop_rds":
+                aws_engine.assert_rds_stoppable(resource_id)
+
+            return JSONResponse(content={
+                "status": "dry_run",
+                "dry_run": True,
+                "action_type": request.action_type,
+                "resource_id": resource_id,
+                "message": (
+                    f"Dry-run pre-flight passed for {request.action_type} on {resource_id}. "
+                    "No AWS resources were mutated."
+                ),
+                "artifacts": artifacts,
+                "timestamp": format_datetime(utcnow()),
+            })
 
         if request.action_type == "stop_instance":
             aws_engine.assert_instance_stoppable(resource_id)
@@ -1147,8 +2041,12 @@ def execute_remediation(
 
         elif request.action_type == "delete_volume":
             aws_engine.assert_volume_deletable(resource_id)
+            snapshot_id = aws_engine.snapshot_volume_before_delete(resource_id)
             aws_engine.client("ec2").delete_volume(VolumeId=resource_id)
-            msg = f"Deleted unattached EBS volume {resource_id}."
+            msg = (
+                f"Created safety snapshot {snapshot_id} and deleted "
+                f"unattached EBS volume {resource_id}."
+            )
 
         elif request.action_type == "delete_vpc":
             msg = aws_engine.delete_vpc_safely(resource_id)
@@ -1207,6 +2105,15 @@ def execute_remediation(
             ec2.start_instances(InstanceIds=[resource_id])
             msg = f"Resized instance {resource_id} to {target_type} and restarted it."
 
+        elif request.action_type == "set_log_retention":
+            msg = aws_engine.set_log_group_retention(resource_id)
+
+        elif request.action_type == "release_eip":
+            msg = aws_engine.release_elastic_ip(resource_id)
+
+        elif request.action_type == "delete_nat_gateway":
+            msg = aws_engine.delete_nat_gateway(resource_id)
+
         else:  # pragma: no cover - the request model already rejects these
             raise HTTPException(status_code=400, detail="Unsupported action.")
 
@@ -1225,6 +2132,7 @@ def execute_remediation(
         return JSONResponse(content={
             "status": "success",
             "message": msg,
+            "artifacts": artifacts,
             "timestamp": format_datetime(utcnow()),
             "execution_id": exec_log.id,
         })
@@ -1263,6 +2171,31 @@ def execute_remediation(
             _safe_rollback(db)
 
         raise HTTPException(status_code=502, detail=user_message)
+
+
+@app.post("/api/iam/least-privilege")
+def generate_least_privilege_iam_policy(
+    request: LeastPrivilegeRequest,
+    current_user: dict = Depends(rate_limit(10, 300, "iam")),
+    db: Session = Depends(get_db),
+):
+    """Synthesize a CloudTrail-derived least-privilege IAM policy and validate it with AWS Access Analyzer."""
+    creds = _resolve_aws_credentials(db, current_user["uid"], request)
+    try:
+        aws_engine = _build_aws_engine(creds, request.region)
+        policy_result = aws_engine.generate_least_privilege_policy_from_cloudtrail(
+            principal_name=request.principal_name.strip(),
+            lookback_days=request.lookback_days,
+        )
+        return JSONResponse(content={"status": "success", **policy_result})
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Failed to generate least-privilege IAM policy")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Could not generate least-privilege IAM policy: {exc}",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1808,14 +2741,522 @@ def get_action_logs(
         raise HTTPException(status_code=500, detail="Could not load your action history.")
 
 
+# ---------------------------------------------------------------------------
+# Integrations: Slack/Discord Digests, GitHub PRs & White-Label Audit Reports
+# ---------------------------------------------------------------------------
+
+
+def _serialize_notification_channel(channel: NotificationChannel) -> dict:
+    return {
+        "id": channel.id,
+        "channel_type": channel.channel_type,
+        "webhook_url": channel.webhook_url,
+        "enabled": bool(channel.enabled),
+        "created_at": format_datetime(channel.created_at),
+    }
+
+
+def _build_digest_payload(channel_type: str, log: Optional[InfrastructureLog]) -> dict:
+    findings = (log.findings or []) if log and isinstance(log.findings, list) else []
+    total_savings = round(
+        sum(float(f.get("save") or 0) for f in findings if isinstance(f, dict)), 2
+    )
+    region = log.region if log else "N/A"
+    scan_id = log.scan_id if log else "none"
+    top_lines = []
+    for f in findings[:5]:
+        if not isinstance(f, dict):
+            continue
+        top_lines.append(
+            f"• *{f.get('res_type', 'Resource')}* `{f.get('id', '?')}` "
+            f"({f.get('severity', 'medium')}) — {f.get('issue', 'Finding')} "
+            f"[save ${float(f.get('save') or 0):.2f}/mo]"
+        )
+    summary_text = (
+        f"Tuff Drift Digest | Region: {region} | Findings: {len(findings)} | "
+        f"Est. Monthly Savings: ${total_savings:.2f}"
+    )
+
+    if channel_type == "discord":
+        fields = [
+            {
+                "name": f"{f.get('res_type', 'Resource')} ({f.get('severity', 'medium')})",
+                "value": f"`{f.get('id', '?')}` — {f.get('issue', 'Finding')} (${float(f.get('save') or 0):.2f}/mo)",
+                "inline": False,
+            }
+            for f in findings[:5]
+            if isinstance(f, dict)
+        ]
+        return {
+            "content": summary_text,
+            "embeds": [
+                {
+                    "title": "Tuff FinOps Infrastructure Drift Digest",
+                    "description": (
+                        f"Scan `{scan_id}` in **{region}** found **{len(findings)}** "
+                        f"issue(s) totaling **${total_savings:.2f}/mo** in potential savings."
+                    ),
+                    "color": 0x10B981,
+                    "fields": fields,
+                }
+            ],
+        }
+
+    blocks = [
+        {
+            "type": "header",
+            "text": {"type": "plain_text", "text": "Tuff FinOps Drift Digest"},
+        },
+        {
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": (
+                    f"*Scan:* `{scan_id}` | *Region:* `{region}`\n"
+                    f"*Findings:* {len(findings)} | *Est. Savings:* `${total_savings:.2f}/mo`"
+                ),
+            },
+        },
+    ]
+    if top_lines:
+        blocks.append({
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": "\n".join(top_lines)},
+        })
+    return {"text": summary_text, "blocks": blocks}
+
+
+@app.get("/api/integrations/notifications")
+def list_notification_channels(
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """List outbound Slack and Discord notification channels configured by the authenticated user."""
+    channels = (
+        db.query(NotificationChannel)
+        .filter(NotificationChannel.user_id == current_user["uid"])
+        .order_by(NotificationChannel.created_at.desc())
+        .all()
+    )
+    return JSONResponse(content={
+        "status": "success",
+        "channels": [_serialize_notification_channel(c) for c in channels],
+    })
+
+
+@app.post("/api/integrations/notifications")
+def create_notification_channel(
+    request: NotificationChannelRequest,
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Register a validated HTTPS Slack or Discord webhook channel for scan digest alerts."""
+    channel_type = (request.channel_type or "").strip().lower()
+    if channel_type not in {"slack", "discord"}:
+        raise HTTPException(
+            status_code=400,
+            detail="channel_type must be either 'slack' or 'discord'.",
+        )
+
+    validated_url = _validate_webhook_url(request.webhook_url)
+    uid = current_user["uid"]
+
+    try:
+        channel = NotificationChannel(
+            user_id=uid,
+            channel_type=channel_type,
+            webhook_url=validated_url,
+            enabled=request.enabled,
+        )
+        db.add(channel)
+        db.commit()
+        db.refresh(channel)
+        return JSONResponse(content={
+            "status": "success",
+            "channel": _serialize_notification_channel(channel),
+        })
+    except Exception:
+        logger.exception("Failed to create notification channel for %s", uid)
+        _safe_rollback(db)
+        raise HTTPException(status_code=500, detail="Could not save notification channel.")
+
+
+@app.delete("/api/integrations/notifications/{channel_id}")
+def delete_notification_channel(
+    channel_id: int,
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Delete a notification channel owned by the authenticated user."""
+    uid = current_user["uid"]
+    try:
+        channel = (
+            db.query(NotificationChannel)
+            .filter(NotificationChannel.id == channel_id, NotificationChannel.user_id == uid)
+            .first()
+        )
+        if channel is None:
+            raise HTTPException(status_code=404, detail="Notification channel not found.")
+        db.delete(channel)
+        db.commit()
+        return JSONResponse(content={"status": "success", "message": "Notification channel deleted."})
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Failed to delete notification channel %s", channel_id)
+        _safe_rollback(db)
+        raise HTTPException(status_code=500, detail="Could not delete notification channel.")
+
+
+@app.post("/api/integrations/notifications/digest")
+async def send_notification_digest(
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Dispatch a summary digest of the caller's latest infrastructure scan to enabled webhook channels."""
+    uid = current_user["uid"]
+    latest_log = (
+        db.query(InfrastructureLog)
+        .filter(InfrastructureLog.user_id == uid)
+        .order_by(InfrastructureLog.timestamp.desc())
+        .first()
+    )
+    channels = (
+        db.query(NotificationChannel)
+        .filter(NotificationChannel.user_id == uid, NotificationChannel.enabled == True)  # noqa: E712
+        .all()
+    )
+    if not channels:
+        return JSONResponse(content={
+            "status": "skipped",
+            "sent": 0,
+            "failed": 0,
+            "scan_id": latest_log.scan_id if latest_log else None,
+            "message": "No enabled notification channels configured.",
+        })
+
+    sent = 0
+    failed = 0
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+        for channel in channels:
+            try:
+                safe_url = _validate_webhook_url(channel.webhook_url)
+                payload = _build_digest_payload(channel.channel_type, latest_log)
+                resp = await client.post(safe_url, json=payload)
+                if resp.status_code < 400:
+                    sent += 1
+                else:
+                    failed += 1
+                    logger.warning(
+                        "Webhook delivery failed for channel %s (status=%s)",
+                        channel.id, resp.status_code,
+                    )
+            except Exception:
+                failed += 1
+                logger.warning("Webhook delivery errored for channel %s", channel.id, exc_info=True)
+
+    return JSONResponse(content={
+        "status": "success" if sent > 0 or failed == 0 else "partial",
+        "sent": sent,
+        "failed": failed,
+        "scan_id": latest_log.scan_id if latest_log else None,
+    })
+
+
+@app.post("/api/integrations/github/pr")
+async def create_github_remediation_pr(
+    request: GitHubPRRequest,
+    current_user: dict = Depends(rate_limit(10, 300, "github_pr")),
+):
+    """Create a branch, commit a Terraform HCL remediation diff, and open a GitHub Pull Request."""
+    repo = (request.repo or "").strip()
+    if not _GITHUB_REPO_PATTERN.match(repo):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid GitHub repository format. Expected 'owner/repo'.",
+        )
+
+    file_path = (request.file_path or "").strip().lstrip("/")
+    if (
+        not file_path
+        or "\\" in file_path
+        or ".." in file_path.split("/")
+        or any(ch.isspace() for ch in file_path)
+    ):
+        raise HTTPException(status_code=400, detail="Invalid repository file_path.")
+
+    base_branch = (request.base_branch or "main").strip()
+    if not _GITHUB_BRANCH_PATTERN.match(base_branch) or ".." in base_branch:
+        raise HTTPException(status_code=400, detail="Invalid base_branch name.")
+
+    terraform_diff = (request.terraform_diff or "").strip()
+    if not terraform_diff:
+        raise HTTPException(status_code=400, detail="terraform_diff must not be empty.")
+
+    github_token = (request.github_token or "").strip()
+    if not github_token:
+        raise HTTPException(status_code=400, detail="github_token is required.")
+
+    branch = (request.branch_name or f"tuff/remediation-{uuid.uuid4().hex[:8]}").strip()
+    if not _GITHUB_BRANCH_PATTERN.match(branch) or ".." in branch:
+        raise HTTPException(status_code=400, detail="Invalid branch_name.")
+
+    headers = {
+        "Authorization": f"Bearer {github_token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    api_base = "https://api.github.com"
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+            ref_resp = await client.get(
+                f"{api_base}/repos/{repo}/git/ref/heads/{base_branch}",
+                headers=headers,
+            )
+            if ref_resp.status_code >= 400:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"GitHub could not resolve base branch '{base_branch}' ({ref_resp.status_code}).",
+                )
+            base_sha = ref_resp.json()["object"]["sha"]
+
+            create_ref_resp = await client.post(
+                f"{api_base}/repos/{repo}/git/refs",
+                headers=headers,
+                json={"ref": f"refs/heads/{branch}", "sha": base_sha},
+            )
+            if create_ref_resp.status_code >= 400:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"GitHub could not create branch '{branch}' ({create_ref_resp.status_code}).",
+                )
+
+            existing_resp = await client.get(
+                f"{api_base}/repos/{repo}/contents/{file_path}",
+                headers=headers,
+                params={"ref": branch},
+            )
+            existing_sha = None
+            new_content = f"# Tuff FinOps Terraform Remediation\n{terraform_diff}\n"
+            if existing_resp.status_code == 200:
+                existing_data = existing_resp.json()
+                existing_sha = existing_data.get("sha")
+                raw_existing_b64 = existing_data.get("content", "")
+                if raw_existing_b64:
+                    decoded_existing = base64.b64decode(raw_existing_b64).decode(
+                        "utf-8", errors="replace"
+                    )
+                    new_content = (
+                        decoded_existing.rstrip()
+                        + "\n\n# --- Tuff FinOps Remediation ---\n"
+                        + terraform_diff
+                        + "\n"
+                    )
+
+            commit_body: dict = {
+                "message": request.title or f"chore(finops): apply Tuff remediation for {file_path}",
+                "content": base64.b64encode(new_content.encode("utf-8")).decode("ascii"),
+                "branch": branch,
+            }
+            if existing_sha:
+                commit_body["sha"] = existing_sha
+
+            put_resp = await client.put(
+                f"{api_base}/repos/{repo}/contents/{file_path}",
+                headers=headers,
+                json=commit_body,
+            )
+            if put_resp.status_code >= 400:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"GitHub could not commit file '{file_path}' ({put_resp.status_code}).",
+                )
+
+            pr_title = request.title or (
+                f"Tuff FinOps Remediation: {request.resource_id}"
+                if request.resource_id
+                else f"Tuff FinOps Remediation ({file_path})"
+            )
+            pr_body = (
+                "Automated Infrastructure-as-Code remediation proposed by Tuff FinOps.\n\n"
+                f"```hcl\n{terraform_diff}\n```"
+            )
+            pr_resp = await client.post(
+                f"{api_base}/repos/{repo}/pulls",
+                headers=headers,
+                json={
+                    "title": pr_title,
+                    "head": branch,
+                    "base": base_branch,
+                    "body": pr_body,
+                },
+            )
+            if pr_resp.status_code >= 400:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"GitHub could not open pull request ({pr_resp.status_code}).",
+                )
+            pr_data = pr_resp.json()
+            return JSONResponse(content={
+                "status": "success",
+                "pr_url": pr_data.get("html_url"),
+                "pr_number": pr_data.get("number"),
+                "branch": branch,
+            })
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("GitHub PR creation failed for user %s repo %s", current_user["uid"], repo)
+        raise HTTPException(status_code=502, detail="Could not create GitHub pull request.")
+
+
+@app.get("/api/reports/audit")
+def export_audit_report(
+    format: str = Query("json"),
+    brand_name: str = Query("Tuff FinOps", min_length=1, max_length=100),
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Export the caller's latest infrastructure scan as JSON, Markdown, or white-label HTML."""
+    fmt = (format or "json").strip().lower()
+    if fmt not in {"json", "markdown", "html"}:
+        raise HTTPException(
+            status_code=400,
+            detail="format must be one of: json, markdown, html",
+        )
+
+    uid = current_user["uid"]
+    latest_log = (
+        db.query(InfrastructureLog)
+        .filter(InfrastructureLog.user_id == uid)
+        .order_by(InfrastructureLog.timestamp.desc())
+        .first()
+    )
+    findings = (
+        [f for f in (latest_log.findings or []) if isinstance(f, dict)]
+        if latest_log
+        else []
+    )
+    total_cost = round(sum(float(f.get("cost") or 0) for f in findings), 2)
+    total_savings = round(sum(float(f.get("save") or 0) for f in findings), 2)
+    severity_breakdown = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+    for f in findings:
+        sev = str(f.get("severity") or "medium").strip().lower()
+        severity_breakdown[sev] = severity_breakdown.get(sev, 0) + 1
+
+    generated_at = format_datetime(utcnow())
+    scan_id = latest_log.scan_id if latest_log else None
+    region = latest_log.region if latest_log else "N/A"
+
+    if fmt == "json":
+        return JSONResponse(content={
+            "brand_name": brand_name,
+            "generated_at": generated_at,
+            "scan_id": scan_id,
+            "region": region,
+            "total_findings": len(findings),
+            "total_monthly_cost": total_cost,
+            "total_monthly_savings": total_savings,
+            "severity_breakdown": severity_breakdown,
+            "findings": findings,
+        })
+
+    if fmt == "markdown":
+        lines = [
+            f"# {brand_name} — Cloud FinOps Audit Report",
+            "",
+            f"- **Generated:** {generated_at}",
+            f"- **Scan ID:** `{scan_id or 'none'}`",
+            f"- **Region:** `{region}`",
+            f"- **Total Findings:** {len(findings)}",
+            f"- **Total Monthly Cost:** ${total_cost:.2f}/mo",
+            f"- **Estimated Monthly Savings:** ${total_savings:.2f}/mo",
+            "",
+            "## Findings",
+            "",
+        ]
+        if not findings:
+            lines.append("_No findings recorded yet._")
+        else:
+            lines.extend([
+                "| Resource ID | Type | Issue | Severity | Cost/mo | Savings/mo |",
+                "| --- | --- | --- | --- | --- | --- |",
+            ])
+            for f in findings:
+                lines.append(
+                    f"| `{f.get('id', '')}` | {f.get('res_type', '')} | {f.get('issue', '')} "
+                    f"| {f.get('severity', '')} | ${float(f.get('cost') or 0):.2f} "
+                    f"| ${float(f.get('save') or 0):.2f} |"
+                )
+        return PlainTextResponse(content="\n".join(lines), media_type="text/markdown")
+
+    esc = lambda val: html.escape(str(val or ""), quote=True)
+    rows_html = []
+    for f in findings:
+        rows_html.append(
+            "<tr>"
+            f"<td><code>{esc(f.get('id'))}</code></td>"
+            f"<td>{esc(f.get('res_type'))}</td>"
+            f"<td>{esc(f.get('issue'))}</td>"
+            f"<td>{esc(f.get('severity'))}</td>"
+            f"<td>${float(f.get('cost') or 0):.2f}/mo</td>"
+            f"<td>${float(f.get('save') or 0):.2f}/mo</td>"
+            f"<td><code>{esc(f.get('cli_command'))}</code></td>"
+            "</tr>"
+        )
+    table_body = "\n".join(rows_html) if rows_html else (
+        '<tr><td colspan="7">No findings recorded yet.</td></tr>'
+    )
+    html_doc = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>{esc(brand_name)} — Cloud FinOps Audit Report</title>
+  <style>
+    body {{ font-family: system-ui, -apple-system, sans-serif; margin: 2rem; color: #0f172a; }}
+    table {{ width: 100%; border-collapse: collapse; margin-top: 1.5rem; }}
+    th, td {{ border: 1px solid #cbd5e1; padding: 0.6rem; text-align: left; font-size: 0.9rem; }}
+    th {{ background: #f8fafc; }}
+    code {{ background: #f1f5f9; padding: 0.15rem 0.35rem; border-radius: 4px; }}
+  </style>
+</head>
+<body>
+  <h1>{esc(brand_name)} — Cloud FinOps Audit Report</h1>
+  <p><strong>Generated:</strong> {esc(generated_at)} | <strong>Scan ID:</strong> <code>{esc(scan_id or 'none')}</code> | <strong>Region:</strong> {esc(region)}</p>
+  <p><strong>Total Findings:</strong> {len(findings)} | <strong>Current Monthly Cost:</strong> ${total_cost:.2f}/mo | <strong>Estimated Monthly Savings:</strong> ${total_savings:.2f}/mo</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Resource ID</th>
+        <th>Type</th>
+        <th>Issue</th>
+        <th>Severity</th>
+        <th>Cost</th>
+        <th>Savings</th>
+        <th>CLI Remediation</th>
+      </tr>
+    </thead>
+    <tbody>
+      {table_body}
+    </tbody>
+  </table>
+</body>
+</html>"""
+    return HTMLResponse(content=html_doc)
+
+
 @app.get("/api/health")
 def health_check():
+    """Return service health, AI/billing configuration status, and destructive-execution gate state."""
     return {
         "status": "healthy",
         "service": "TUFF Backend",
         "version": "1.0.0",
         "ai_configured": ai_configured(),
         "payments_configured": PAYMENTS_ENABLED,
+        "dodo_configured": bool(os.getenv("DODO_PAYMENTS_API_KEY", "").strip()),
+        "live_destructive_enabled": _is_live_destructive_allowed(),
     }
 
 
