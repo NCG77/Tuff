@@ -26,6 +26,9 @@ export interface Finding {
   /** Human-readable blockers that prevent safe remediation. */
   blocking_dependencies?: string[];
   remediation_mode?: string;
+  cli_command?: string;
+  terraform_diff?: string;
+  reversible?: boolean;
   metrics?: {
     suggested_type?: string;
     instance_type?: string;
@@ -36,6 +39,53 @@ export interface Finding {
     is_default?: boolean;
     [key: string]: unknown;
   };
+}
+
+/** Saved cross-account IAM role connection returned by `/api/aws/onboarding` and `/api/aws/connection`. */
+export interface AwsConnectionItem {
+  id?: number | string;
+  role_arn: string;
+  region: string;
+  account_alias?: string | null;
+  external_id?: string;
+  is_default?: boolean;
+}
+
+/** Server-provisioned AWS onboarding payload including `ExternalId` and CloudFormation Quick-Create metadata. */
+export interface AwsOnboardingData {
+  external_id: string;
+  tuff_aws_account_id: string;
+  cloudformation_template: string;
+  quick_create_url: string;
+  connections: AwsConnectionItem[];
+}
+
+/** Outbound Slack or Discord webhook notification channel registered via `/api/integrations/notifications`. */
+export interface NotificationChannel {
+  id: string | number;
+  channel_type: "slack" | "discord" | "email" | string;
+  webhook_url: string;
+  enabled: boolean;
+  created_at?: string;
+}
+
+/** Single finding returned by AWS IAM Access Analyzer `validate_policy`. */
+export interface AccessAnalyzerValidationFinding {
+  findingType?: string;
+  issueCode?: string;
+  findingDetails?: string;
+  learnMoreLink?: string;
+  [key: string]: unknown;
+}
+
+/** CloudTrail-synthesized least-privilege IAM policy and Access Analyzer validation result from `/api/iam/least-privilege`. */
+export interface LeastPrivilegeResult {
+  principal: string;
+  events_analyzed: number;
+  actions_count: number;
+  policy: Record<string, unknown>;
+  validation_status: string;
+  validation_findings: AccessAnalyzerValidationFinding[];
 }
 
 export interface AlertConfig {

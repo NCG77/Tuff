@@ -1,9 +1,19 @@
 import { useEffect, useMemo, useState } from "react";
 import styles from "@/app/src/main_page/page.module.css";
 import TabFilters from "@/app/components/TabFilters";
+import CodeDrawer from "@/app/components/CodeDrawer";
 import { useAuth } from "@/app/context/AuthContext";
 import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
-import type { DashboardTab, Finding } from "@/app/lib/types";
+import {
+  getDevSessionKeys,
+  getPreferredRegion,
+  loadAwsConnection,
+} from "@/app/lib/credentials";
+import type {
+  DashboardTab,
+  Finding,
+  LeastPrivilegeResult,
+} from "@/app/lib/types";
 
 interface FindingsPanelProps {
   findings: Finding[];
@@ -12,27 +22,60 @@ interface FindingsPanelProps {
   selectedFinding: Finding | null;
   activeTab: DashboardTab;
   onSelectFinding: (finding: Finding | null) => void;
-  onApprove: (uid: string, actionTypeOverride?: string, targetTypeOverride?: string) => void;
+  onApprove: (
+    uid: string,
+    actionTypeOverride?: string,
+    targetTypeOverride?: string,
+    dryRun?: boolean,
+  ) => void;
   onDismiss: (uid: string, finding: Finding) => void;
   setActiveTab: (tab: DashboardTab) => void;
   onScanAgain?: () => void;
   onUpgradeClick?: () => void;
 }
 
-const COST_TYPES = ["EC2", "Volume", "RDS", "Scaling", "VPC"];
-const SECURITY_TYPES = ["S3", "IAM"];
+const COST_TYPE_MARKERS = [
+  "ec2",
+  "volume",
+  "rds",
+  "scaling",
+  "vpc",
+  "nat",
+  "elastic ip",
+  "elastic_ip",
+  "snapshot",
+  "load balancer",
+  "load_balancer",
+  "log",
+  "log_group",
+];
+const SECURITY_TYPE_MARKERS = ["s3", "iam"];
 
 function isCostFinding(finding: Finding): boolean {
-  return COST_TYPES.some((t) => finding.type.includes(t));
+  const lower = finding.type.toLowerCase();
+  return COST_TYPE_MARKERS.some((t) => lower.includes(t));
 }
 
 function isSecurityFinding(finding: Finding): boolean {
-  return SECURITY_TYPES.some((t) => finding.type.includes(t));
+  const lower = finding.type.toLowerCase();
+  return SECURITY_TYPE_MARKERS.some((t) => lower.includes(t));
 }
 
 /** Human-readable description of what approving a finding will actually do. */
 function actionSummary(finding: Finding): string {
   const type = finding.type;
+  const lower = type.toLowerCase();
+  if (lower.includes("nat")) return `delete idle NAT Gateway ${finding.id}`;
+  if (lower.includes("elastic ip") || lower.includes("elastic_ip")) {
+    return `release unattached Elastic IP ${finding.id}`;
+  }
+  if (lower.includes("snapshot")) return `delete aged EBS snapshot ${finding.id}`;
+  if (lower.includes("load balancer") || lower.includes("load_balancer")) {
+    return `decommission idle load balancer ${finding.id}`;
+  }
+  if (lower.includes("log")) {
+    return `apply a 30-day retention policy to log group ${finding.id}`;
+  }
   if (type.includes("Volume")) return `permanently delete volume ${finding.id}`;
   if (type.includes("S3")) return `block all public access on bucket ${finding.id}`;
   if (type.includes("Scaling"))
@@ -51,7 +94,19 @@ function actionSummary(finding: Finding): string {
 }
 
 function isDestructive(finding: Finding): boolean {
-  return ["Volume", "VPC", "Stopped"].some((t) => finding.type.includes(t));
+  if (finding.reversible === false) return true;
+  const lower = finding.type.toLowerCase();
+  return [
+    "volume",
+    "vpc",
+    "stopped",
+    "nat",
+    "snapshot",
+    "elastic ip",
+    "elastic_ip",
+    "load balancer",
+    "load_balancer",
+  ].some((t) => lower.includes(t));
 }
 
 function isActionable(finding: Finding): boolean {
@@ -65,6 +120,31 @@ function blockerLines(finding: Finding): string[] {
   const fromFinding = finding.blocking_dependencies || [];
   const fromMetrics = (finding.metrics?.blocking_dependencies as string[] | undefined) || [];
   return fromFinding.length ? fromFinding : fromMetrics;
+}
+
+function approveButtonLabel(finding: Finding): string {
+  const lower = finding.type.toLowerCase();
+  if (finding.type.includes("Scaling")) {
+    return `Scale to ${finding.metrics?.suggested_type || "t3.micro"}`;
+  }
+  if (finding.type.includes("VPC")) return "Approve cleanup";
+  if (lower.includes("log")) return "Set 30d retention";
+  if (lower.includes("elastic ip") || lower.includes("elastic_ip")) return "Release EIP";
+  if (lower.includes("nat")) return "Delete NAT";
+  return "Approve";
+}
+
+function buildFallbackPrDiff(finding: Finding): string {
+  if (finding.terraform_diff?.trim()) return finding.terraform_diff.trim();
+  const tfName = finding.id.replace(/[^a-zA-Z0-9_]/g, "_").replace(/^_+|_+$/g, "") || "target";
+  const lower = finding.type.toLowerCase();
+  if (lower.includes("log")) {
+    return `resource "aws_cloudwatch_log_group" "${tfName}" {\n  name              = "${finding.id}"\n+ retention_in_days = 30\n}`;
+  }
+  if (lower.includes("s3")) {
+    return `resource "aws_s3_bucket_public_access_block" "${tfName}" {\n  bucket                  = "${finding.id}"\n+ block_public_acls       = true\n+ ignore_public_acls      = true\n+ block_public_policy     = true\n+ restrict_public_buckets = true\n}`;
+  }
+  return `# Tuff remediation for ${finding.type}: ${finding.id}\n# ${finding.recommended_action || "Review and apply change."}`;
 }
 
 export default function FindingsPanel({
@@ -90,19 +170,52 @@ export default function FindingsPanel({
   } | null>(null);
   const [humanizedText, setHumanizedText] = useState<string | null>(null);
   const [isHumanizing, setIsHumanizing] = useState(false);
+  const [toolbarError, setToolbarError] = useState<string | null>(null);
+  const [exportingReport, setExportingReport] = useState(false);
 
-  // Close the confirmation dialog with Escape, which users expect of any modal.
+  // GitHub Fix-as-a-PR drawer state
+  const [showPrDrawer, setShowPrDrawer] = useState(false);
+  const [prRepo, setPrRepo] = useState("");
+  const [prBaseBranch, setPrBaseBranch] = useState("main");
+  const [prFilePath, setPrFilePath] = useState("infra/main.tf");
+  const [prTitle, setPrTitle] = useState("");
+  const [prToken, setPrToken] = useState("");
+  const [submittingPr, setSubmittingPr] = useState(false);
+  const [prError, setPrError] = useState<string | null>(null);
+  const [prSuccessUrl, setPrSuccessUrl] = useState<string | null>(null);
+  const [prSuccessMsg, setPrSuccessMsg] = useState<string | null>(null);
+
+  // CloudTrail Least-Privilege IAM modal state
+  const [showIamModal, setShowIamModal] = useState(false);
+  const [iamPrincipal, setIamPrincipal] = useState("");
+  const [iamLookbackDays, setIamLookbackDays] = useState(30);
+  const [generatingIam, setGeneratingIam] = useState(false);
+  const [iamError, setIamError] = useState<string | null>(null);
+  const [iamResult, setIamResult] = useState<LeastPrivilegeResult | null>(null);
+  const [iamCopied, setIamCopied] = useState(false);
+
+  // Close confirmation or CloudTrail IAM modal with Escape.
   useEffect(() => {
-    if (!confirmation) return;
+    if (!confirmation && !showIamModal) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setConfirmation(null);
+      if (e.key === "Escape") {
+        setConfirmation(null);
+        setShowIamModal(false);
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [confirmation]);
+  }, [confirmation, showIamModal]);
 
   const handleSelectFinding = (finding: Finding | null) => {
     setHumanizedText(null);
+    setShowPrDrawer(false);
+    setPrError(null);
+    setPrSuccessUrl(null);
+    setPrSuccessMsg(null);
+    if (finding) {
+      setPrTitle(`chore(tuff): remediate ${finding.type} on ${finding.id}`);
+    }
     onSelectFinding(finding);
   };
 
@@ -130,6 +243,160 @@ export default function FindingsPanel({
       setHumanizedText(networkErrorMessage());
     } finally {
       setIsHumanizing(false);
+    }
+  };
+
+  const handleExportAuditReport = async () => {
+    if (!user) return;
+    setExportingReport(true);
+    setToolbarError(null);
+    try {
+      const token = await user.getIdToken();
+      const url = `${api.endpoints.auditReport}?format=html&brand_name=${encodeURIComponent("Tuff")}`;
+      const res = await fetch(url, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      if (!res.ok) {
+        setToolbarError(await extractErrorMessage(res, "Could not export audit report."));
+        return;
+      }
+      const html = await res.text();
+      const blob = new Blob([html], { type: "text/html;charset=utf-8" });
+      const blobUrl = URL.createObjectURL(blob);
+
+      const link = document.createElement("a");
+      link.href = blobUrl;
+      link.download = `tuff-audit-report-${new Date().toISOString().slice(0, 10)}.html`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+
+      window.open(blobUrl, "_blank", "noopener,noreferrer");
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+    } catch {
+      setToolbarError(networkErrorMessage());
+    } finally {
+      setExportingReport(false);
+    }
+  };
+
+  const handleCreateGithubPr = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !selectedFinding) return;
+
+    if (!prRepo.trim() || !prFilePath.trim() || !prToken.trim()) {
+      setPrError("Repository, file path, and GitHub token are required.");
+      return;
+    }
+
+    setSubmittingPr(true);
+    setPrError(null);
+    setPrSuccessUrl(null);
+    setPrSuccessMsg(null);
+
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch(api.endpoints.githubPr, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          repo: prRepo.trim(),
+          base_branch: prBaseBranch.trim() || "main",
+          file_path: prFilePath.trim(),
+          terraform_diff: buildFallbackPrDiff(selectedFinding),
+          title: prTitle.trim() || `chore(tuff): remediate ${selectedFinding.id}`,
+          github_token: prToken.trim(),
+        }),
+      });
+
+      if (!res.ok) {
+        setPrError(await extractErrorMessage(res, "Could not create GitHub Pull Request."));
+        return;
+      }
+
+      const data = await res.json();
+      const prLink = data.pr_url || data.html_url || data.url || null;
+      setPrSuccessUrl(typeof prLink === "string" ? prLink : null);
+      setPrSuccessMsg(data.message || "Pull Request created successfully.");
+      setPrToken("");
+    } catch {
+      setPrError(networkErrorMessage());
+    } finally {
+      setSubmittingPr(false);
+    }
+  };
+
+  const handleGenerateLeastPrivilege = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    if (!iamPrincipal.trim()) {
+      setIamError("Enter an IAM user or role name to analyze CloudTrail events.");
+      return;
+    }
+
+    const conn = loadAwsConnection(user.uid);
+    const devKeys = getDevSessionKeys();
+    if (!conn && !devKeys) {
+      setIamError("Connect an AWS account (IAM Role ARN or local dev keys) first.");
+      return;
+    }
+
+    setGeneratingIam(true);
+    setIamError(null);
+    setIamResult(null);
+
+    try {
+      const token = await user.getIdToken();
+      const payload: Record<string, unknown> = {
+        principal_name: iamPrincipal.trim(),
+        lookback_days: Math.max(1, Math.min(90, Number(iamLookbackDays) || 30)),
+        region: conn?.region || devKeys?.region || getPreferredRegion(),
+      };
+      if (conn?.roleArn) {
+        payload.role_arn = conn.roleArn;
+      } else if (devKeys) {
+        payload.aws_access_key = devKeys.accessKey;
+        payload.aws_secret_key = devKeys.secretKey;
+      }
+
+      const res = await fetch(api.endpoints.iamLeastPrivilege, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+
+      if (!res.ok) {
+        setIamError(
+          await extractErrorMessage(res, "Could not synthesize least-privilege IAM policy."),
+        );
+        return;
+      }
+
+      const data = (await res.json()) as LeastPrivilegeResult;
+      setIamResult(data);
+    } catch {
+      setIamError(networkErrorMessage());
+    } finally {
+      setGeneratingIam(false);
+    }
+  };
+
+  const handleCopyIamPolicy = async () => {
+    if (!iamResult?.policy) return;
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(iamResult.policy, null, 2));
+      setIamCopied(true);
+      setTimeout(() => setIamCopied(false), 2000);
+    } catch {
+      setIamError("Clipboard permission denied.");
     }
   };
 
@@ -167,7 +434,7 @@ export default function FindingsPanel({
       : `Tuff will ${actionSummary(finding)}. Continue?`;
 
     // Anything irreversible is confirmed first. Reversible actions (stopping an
-    // instance, blocking public access) run straight away.
+    // instance, blocking public access, setting log retention) run straight away.
     if (actionType === "delete_instance" || isDestructive(finding)) {
       setConfirmation({ finding, actionType, targetType, message });
       return;
@@ -196,6 +463,24 @@ export default function FindingsPanel({
                 ))}
               </select>
             )}
+            <button
+              type="button"
+              onClick={() => {
+                setIamError(null);
+                setShowIamModal(true);
+              }}
+              className={styles.secondaryActionBtn}
+            >
+              CloudTrail Least-Privilege IAM
+            </button>
+            <button
+              type="button"
+              onClick={handleExportAuditReport}
+              disabled={exportingReport}
+              className={styles.secondaryActionBtn}
+            >
+              {exportingReport ? "Exporting…" : "Export Audit Report"}
+            </button>
             {activeTab === "cost" && onScanAgain && (
               <button
                 type="button"
@@ -207,6 +492,11 @@ export default function FindingsPanel({
             )}
           </div>
         </div>
+        {toolbarError && (
+          <p role="alert" className={styles.awsError}>
+            {toolbarError}
+          </p>
+        )}
         <TabFilters
           activeTab={activeTab}
           setActiveTab={setActiveTab}
@@ -237,9 +527,6 @@ export default function FindingsPanel({
           </div>
         ) : (
           filteredFindings.map((f) => (
-            // Keyed by `uid`: one resource can raise several findings, so the
-            // resource id alone produced duplicate React keys and made
-            // approving one row mark its sibling as executing too.
             <div
               key={f.uid}
               className={styles.findingRow}
@@ -272,15 +559,12 @@ export default function FindingsPanel({
                   <>
                     {isActionable(f) ? (
                       <button
+                        type="button"
                         className={styles.approveBtn}
                         onClick={() => requestApproval(f)}
                         title={`Tuff will ${actionSummary(f)}`}
                       >
-                        {f.type.includes("Scaling")
-                          ? `Scale to ${f.metrics?.suggested_type || "t3.micro"}`
-                          : f.type.includes("VPC")
-                            ? "Approve cleanup"
-                            : "Approve"}
+                        {approveButtonLabel(f)}
                       </button>
                     ) : (
                       <span
@@ -322,6 +606,7 @@ export default function FindingsPanel({
                       </select>
                     )}
                     <button
+                      type="button"
                       className={styles.dismissBtn}
                       onClick={() => onDismiss(f.uid, f)}
                       aria-label={`Dismiss finding for ${f.id}`}
@@ -345,6 +630,7 @@ export default function FindingsPanel({
               <p className={styles.detailType}>{selectedFinding.type}</p>
             </div>
             <button
+              type="button"
               className={styles.closeBtn}
               onClick={() => handleSelectFinding(null)}
               aria-label="Close detail panel"
@@ -380,7 +666,7 @@ export default function FindingsPanel({
                   <span className={styles.detailValue}>{selectedFinding.region}</span>
                 </div>
                 <div className={styles.detailItem}>
-                  <span className={styles.detailLabel}>Instance Type</span>
+                  <span className={styles.detailLabel}>Instance / Resource Type</span>
                   <span className={styles.detailValue}>{selectedFinding.inst}</span>
                 </div>
                 <div className={styles.detailItem}>
@@ -395,7 +681,7 @@ export default function FindingsPanel({
             </div>
 
             <div className={styles.detailSection}>
-              <h3 className={styles.sectionTitle}>Cost & Impact</h3>
+              <h3 className={styles.sectionTitle}>Cost &amp; Impact</h3>
               <div className={styles.detailGrid}>
                 <div className={styles.detailItem}>
                   <span className={styles.detailLabel}>Estimated Monthly Cost</span>
@@ -421,7 +707,7 @@ export default function FindingsPanel({
             <div className={styles.detailSection}>
               <div className={styles.detailSectionHeader}>
                 <h3 className={styles.sectionTitle} style={{ margin: 0, borderBottom: "none", paddingBottom: 0 }}>
-                  AI Analysis & Insights
+                  Analysis &amp; Insights
                 </h3>
                 <button
                   type="button"
@@ -500,29 +786,158 @@ export default function FindingsPanel({
               )}
             </div>
 
+            <div className={styles.detailSection}>
+              <CodeDrawer selectedFinding={selectedFinding} embedded />
+            </div>
+
+            <div className={styles.detailSection}>
+              <button
+                type="button"
+                onClick={() => setShowPrDrawer((prev) => !prev)}
+                aria-expanded={showPrDrawer}
+                className={styles.prDrawerToggle}
+              >
+                <span>Create GitHub Fix PR</span>
+                <span>{showPrDrawer ? "▲ Hide" : "▼ Open"}</span>
+              </button>
+
+              {showPrDrawer && (
+                <form onSubmit={handleCreateGithubPr} className={styles.prDrawerCard}>
+                  <p className={styles.prDrawerHint}>
+                    Open a Pull Request in your IaC repo with the Terraform diff above. Your
+                    GitHub token is used only for this request and never stored.
+                  </p>
+
+                  {prError && (
+                    <p role="alert" className={styles.awsError}>
+                      {prError}
+                    </p>
+                  )}
+                  {prSuccessMsg && (
+                    <p role="status" className={styles.awsSuccess}>
+                      ✓ {prSuccessMsg}{" "}
+                      {prSuccessUrl && (
+                        <a
+                          href={prSuccessUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className={styles.prSuccessLink}
+                        >
+                          View PR ↗
+                        </a>
+                      )}
+                    </p>
+                  )}
+
+                  <div className={styles.prFormGrid}>
+                    <div className={styles.formGroup}>
+                      <label htmlFor="pr-repo">Repository (owner/repo)</label>
+                      <input
+                        id="pr-repo"
+                        type="text"
+                        placeholder="acme/infrastructure"
+                        value={prRepo}
+                        onChange={(e) => setPrRepo(e.target.value)}
+                        required
+                        className={styles.formInput}
+                      />
+                    </div>
+                    <div className={styles.formGroup}>
+                      <label htmlFor="pr-base-branch">Base Branch</label>
+                      <input
+                        id="pr-base-branch"
+                        type="text"
+                        placeholder="main"
+                        value={prBaseBranch}
+                        onChange={(e) => setPrBaseBranch(e.target.value)}
+                        required
+                        className={styles.formInput}
+                      />
+                    </div>
+                    <div className={styles.formGroup}>
+                      <label htmlFor="pr-file-path">Terraform File Path</label>
+                      <input
+                        id="pr-file-path"
+                        type="text"
+                        placeholder="infra/main.tf"
+                        value={prFilePath}
+                        onChange={(e) => setPrFilePath(e.target.value)}
+                        required
+                        className={styles.formInput}
+                      />
+                    </div>
+                    <div className={styles.formGroup}>
+                      <label htmlFor="pr-title">PR Title</label>
+                      <input
+                        id="pr-title"
+                        type="text"
+                        value={prTitle}
+                        onChange={(e) => setPrTitle(e.target.value)}
+                        required
+                        className={styles.formInput}
+                      />
+                    </div>
+                    <div className={styles.formGroup}>
+                      <label htmlFor="pr-github-token">GitHub Personal Access Token</label>
+                      <input
+                        id="pr-github-token"
+                        type="password"
+                        autoComplete="off"
+                        placeholder="ghp_..."
+                        value={prToken}
+                        onChange={(e) => setPrToken(e.target.value)}
+                        required
+                        className={styles.formInput}
+                      />
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={submittingPr}
+                    className={styles.awsPolicyBtn}
+                  >
+                    {submittingPr ? "Creating Pull Request…" : "Submit Fix Pull Request"}
+                  </button>
+                </form>
+              )}
+            </div>
+
             <div className={styles.detailActions}>
               {approved.has(selectedFinding.uid) ? (
                 <span className={styles.executingStatus}>⚙ EXECUTING...</span>
               ) : (
                 <>
                   {isActionable(selectedFinding) ? (
-                    <button
-                      className={styles.detailApproveBtn}
-                      onClick={() => requestApproval(selectedFinding)}
-                      title={`Tuff will ${actionSummary(selectedFinding)}`}
-                    >
-                      {selectedFinding.type.includes("Scaling")
-                        ? `Approve Rightsizing (${selectedFinding.metrics?.suggested_type || "t3.micro"})`
-                        : selectedFinding.type.includes("VPC")
-                          ? "Approve Cleanup & Delete"
-                          : "Approve & Execute"}
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className={styles.detailDryRunBtn}
+                        onClick={() => onApprove(selectedFinding.uid, undefined, undefined, true)}
+                        title="Preview changes without modifying AWS resources"
+                      >
+                        Dry Run
+                      </button>
+                      <button
+                        type="button"
+                        className={styles.detailApproveBtn}
+                        onClick={() => requestApproval(selectedFinding)}
+                        title={`Tuff will ${actionSummary(selectedFinding)}`}
+                      >
+                        {selectedFinding.type.includes("Scaling")
+                          ? `Resize (${selectedFinding.metrics?.suggested_type || "t3.micro"})`
+                          : selectedFinding.type.includes("VPC")
+                            ? "Cleanup & Delete"
+                            : "Approve & Execute"}
+                      </button>
+                    </>
                   ) : (
                     <span className={styles.statusLabel}>
                       No automated action available
                     </span>
                   )}
                   <button
+                    type="button"
                     className={styles.detailDismissBtn}
                     onClick={() => onDismiss(selectedFinding.uid, selectedFinding)}
                   >
@@ -577,6 +992,128 @@ export default function FindingsPanel({
                 Yes, continue
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {showIamModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="iam-modal-title"
+          className={styles.confirmOverlay}
+          onClick={() => setShowIamModal(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={styles.iamModalDialog}
+          >
+            <div className={styles.iamModalHeader}>
+              <div>
+                <h3 id="iam-modal-title" className={styles.iamModalTitle}>
+                  CloudTrail Least-Privilege IAM Generator
+                </h3>
+                <p className={styles.iamModalSubtitle}>
+                  Synthesize a scoped IAM policy from observed CloudTrail API events and
+                  validate it with AWS IAM Access Analyzer.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowIamModal(false)}
+                aria-label="Close CloudTrail IAM modal"
+                className={styles.closeBtn}
+              >
+                ✕
+              </button>
+            </div>
+
+            <form onSubmit={handleGenerateLeastPrivilege} className={styles.iamForm}>
+              <div className={styles.formGroup}>
+                <label htmlFor="iam-principal-name">IAM Principal Name</label>
+                <input
+                  id="iam-principal-name"
+                  type="text"
+                  placeholder="e.g. tuff-scanner or deploy-bot"
+                  value={iamPrincipal}
+                  onChange={(e) => setIamPrincipal(e.target.value)}
+                  required
+                  className={styles.formInput}
+                />
+              </div>
+
+              <div className={styles.formGroup}>
+                <label htmlFor="iam-lookback-days">Lookback Days</label>
+                <input
+                  id="iam-lookback-days"
+                  type="number"
+                  min={1}
+                  max={90}
+                  value={iamLookbackDays}
+                  onChange={(e) => setIamLookbackDays(Number(e.target.value) || 30)}
+                  className={styles.formInput}
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={generatingIam}
+                className={styles.awsSubmitBtn}
+              >
+                {generatingIam ? "Analyzing CloudTrail…" : "Synthesize Policy"}
+              </button>
+            </form>
+
+            {iamError && (
+              <p role="alert" className={styles.awsError}>
+                {iamError}
+              </p>
+            )}
+
+            {iamResult && (
+              <div className={styles.iamResultWrap}>
+                <div className={styles.iamMetaRow}>
+                  <span className={styles.badge}>
+                    Events: {iamResult.events_analyzed}
+                  </span>
+                  <span className={styles.badge}>
+                    Actions: {iamResult.actions_count}
+                  </span>
+                  <span className={styles.badge}>
+                    Access Analyzer: {iamResult.validation_status}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleCopyIamPolicy}
+                    className={styles.copyChipBtn}
+                  >
+                    {iamCopied ? "Copied ✓" : "Copy Policy JSON"}
+                  </button>
+                </div>
+
+                <pre className={styles.codePre}>
+                  {JSON.stringify(iamResult.policy, null, 2)}
+                </pre>
+
+                {Array.isArray(iamResult.validation_findings) &&
+                  iamResult.validation_findings.length > 0 && (
+                    <div className={styles.iamValidationWrap}>
+                      <div className={styles.insightLabel}>
+                        Access Analyzer Findings ({iamResult.validation_findings.length})
+                      </div>
+                      <ul className={styles.iamValidationList}>
+                        {iamResult.validation_findings.map((vf, idx) => (
+                          <li key={`${vf.issueCode || "finding"}-${idx}`} className={styles.iamValidationItem}>
+                            <strong>{vf.findingType || "NOTICE"}</strong>
+                            {vf.issueCode ? ` (${vf.issueCode})` : ""}:{" "}
+                            {vf.findingDetails || "Review IAM policy statement."}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+              </div>
+            )}
           </div>
         </div>
       )}

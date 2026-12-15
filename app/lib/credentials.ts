@@ -1,143 +1,101 @@
-import CryptoJS from "crypto-js";
-
 /**
- * Browser-side store for the AWS keys used to scan and remediate.
+ * Browser-side store for non-secret AWS connection metadata (`sts:AssumeRole`).
  *
- * Design notes, because the trade-offs here are not obvious:
- *
- * - Keys live in `sessionStorage`, not `localStorage`, so they are discarded
- *   when the tab closes instead of persisting on the device indefinitely.
- * - The entry is namespaced by Firebase UID and wiped on sign-out, so a second
- *   person using the same browser cannot inherit the previous user's keys.
- * - Values are encrypted with a random IV per operation. The key is shared with
- *   the bundle, so this protects against casual inspection of browser storage,
- *   accidental logging and passive capture -- it is NOT a defence against an
- *   attacker who can run script in the page. The durable fix is cross-account
- *   role assumption instead of long-lived keys.
+ * Security model:
+ * - Only non-secret connection metadata (`{ roleArn, region, accountAlias }`)
+ *   is stored in `sessionStorage` (`tuff.aws.${userId}`) and the preferred
+ *   region in `localStorage` (`tuff.region`).
+ * - Long-lived IAM access keys are never persisted to browser storage; when
+ *   used for local development testing, they live strictly in module memory for
+ *   the current page session and are wiped on sign-out or disconnect.
  */
 
 const STORAGE_PREFIX = "tuff.aws.";
 const LEGACY_STORAGE_KEY = "aws_credentials";
 const REGION_PREFERENCE_KEY = "tuff.region";
-const CIPHER_VERSION = "v2";
 
-const rawKey = process.env.NEXT_PUBLIC_ENCRYPTION_KEY ?? "";
-const encryptionKey =
-  rawKey.length >= 16 ? CryptoJS.enc.Utf8.parse(rawKey.padEnd(32, "0").substring(0, 32)) : null;
+export interface AwsConnectionMeta {
+  roleArn: string;
+  region: string;
+  accountAlias?: string;
+}
 
-export const isEncryptionConfigured = encryptionKey !== null;
-
-export interface AwsCredentials {
+export interface DevSessionKeys {
   accessKey: string;
   secretKey: string;
   region: string;
 }
 
-/** Ciphertext envelope: `v2.<base64 iv>.<base64 ciphertext>`. */
-export function encryptValue(plaintext: string): string {
-  if (!encryptionKey) {
-    // The backend accepts plaintext outside production so local development
-    // works without extra setup; it rejects it in production.
-    return plaintext;
-  }
-  // A fresh IV per call: the previous implementation reused a constant IV,
-  // which makes AES-CBC deterministic and leaks whether two values are equal.
-  const iv = CryptoJS.lib.WordArray.random(16);
-  const encrypted = CryptoJS.AES.encrypt(plaintext, encryptionKey, {
-    iv,
-    mode: CryptoJS.mode.CBC,
-    padding: CryptoJS.pad.Pkcs7,
-  });
-  const ivB64 = CryptoJS.enc.Base64.stringify(iv);
-  const ctB64 = encrypted.ciphertext.toString(CryptoJS.enc.Base64);
-  return `${CIPHER_VERSION}.${ivB64}.${ctB64}`;
-}
-
-export function decryptValue(value: string): string | null {
-  if (!value.startsWith(`${CIPHER_VERSION}.`)) {
-    return value;
-  }
-  if (!encryptionKey) return null;
-
-  const parts = value.split(".");
-  if (parts.length !== 3) return null;
-
-  try {
-    const iv = CryptoJS.enc.Base64.parse(parts[1]);
-    const ciphertext = CryptoJS.enc.Base64.parse(parts[2]);
-    const decrypted = CryptoJS.AES.decrypt(
-      CryptoJS.lib.CipherParams.create({ ciphertext }),
-      encryptionKey,
-      { iv, mode: CryptoJS.mode.CBC, padding: CryptoJS.pad.Pkcs7 },
-    );
-    const text = decrypted.toString(CryptoJS.enc.Utf8);
-    return text.length > 0 ? text : null;
-  } catch {
-    return null;
-  }
-}
+let devSessionKeysInMemory: DevSessionKeys | null = null;
 
 function storageKey(userId: string): string {
   return `${STORAGE_PREFIX}${userId}`;
 }
 
-/** Encrypted credentials, ready to send to the API as-is. */
-export interface EncryptedCredentials {
-  accessKey: string;
-  secretKey: string;
-  region: string;
-}
-
-export function saveCredentials(userId: string, credentials: AwsCredentials): EncryptedCredentials {
-  const payload: EncryptedCredentials = {
-    accessKey: encryptValue(credentials.accessKey),
-    secretKey: encryptValue(credentials.secretKey),
-    region: credentials.region,
+/** Save non-secret AWS role connection metadata for the current tab session. */
+export function saveAwsConnection(
+  userId: string,
+  connection: AwsConnectionMeta,
+): AwsConnectionMeta {
+  const normalized: AwsConnectionMeta = {
+    roleArn: connection.roleArn.trim(),
+    region: connection.region || getPreferredRegion(),
+    accountAlias: connection.accountAlias?.trim() || undefined,
   };
+
   if (typeof window !== "undefined") {
     try {
-      window.sessionStorage.setItem(storageKey(userId), JSON.stringify(payload));
-      window.localStorage.setItem(REGION_PREFERENCE_KEY, credentials.region);
+      window.sessionStorage.setItem(storageKey(userId), JSON.stringify(normalized));
+      window.localStorage.setItem(REGION_PREFERENCE_KEY, normalized.region);
     } catch {
-      // Storage can be unavailable (private mode, quota). Scanning still works
-      // for the current page because the caller keeps the values in memory.
+      // Storage may be unavailable in private browsing or restricted contexts.
     }
   }
-  return payload;
+  return normalized;
 }
 
-export function loadEncryptedCredentials(userId: string): EncryptedCredentials | null {
+/** Load non-secret AWS role connection metadata for the given user, if present. */
+export function loadAwsConnection(userId: string): AwsConnectionMeta | null {
   if (typeof window === "undefined") return null;
   try {
     const raw = window.sessionStorage.getItem(storageKey(userId));
     if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (!parsed?.accessKey || !parsed?.secretKey) return null;
+    const parsed = JSON.parse(raw) as Partial<AwsConnectionMeta> | null;
+    if (!parsed?.roleArn || typeof parsed.roleArn !== "string") return null;
     return {
-      accessKey: parsed.accessKey,
-      secretKey: parsed.secretKey,
+      roleArn: parsed.roleArn,
       region: parsed.region || getPreferredRegion(),
+      accountAlias: parsed.accountAlias || undefined,
     };
   } catch {
     return null;
   }
 }
 
-export function loadCredentials(userId: string): AwsCredentials | null {
-  const stored = loadEncryptedCredentials(userId);
-  if (!stored) return null;
-  const accessKey = decryptValue(stored.accessKey);
-  const secretKey = decryptValue(stored.secretKey);
-  if (!accessKey || !secretKey) return null;
-  return { accessKey, secretKey, region: stored.region };
+/**
+ * Store temporary AWS keys strictly in process memory for local dev testing.
+ * Never written to `sessionStorage` or `localStorage`.
+ */
+export function setDevSessionKeys(keys: DevSessionKeys | null): void {
+  if (!keys) {
+    devSessionKeysInMemory = null;
+    return;
+  }
+  devSessionKeysInMemory = {
+    accessKey: keys.accessKey.trim(),
+    secretKey: keys.secretKey.trim(),
+    region: keys.region || getPreferredRegion(),
+  };
 }
 
-export function hasCredentials(userId: string): boolean {
-  return loadEncryptedCredentials(userId) !== null;
+/** Retrieve in-memory-only local dev AWS keys, if configured for this page load. */
+export function getDevSessionKeys(): DevSessionKeys | null {
+  return devSessionKeysInMemory;
 }
 
-/** Remove every stored credential. Called on sign-out and on "disconnect". */
+/** Remove every stored AWS connection and wipe in-memory dev keys. */
 export function clearCredentials(): void {
+  devSessionKeysInMemory = null;
   if (typeof window === "undefined") return;
   try {
     const keys: string[] = [];
@@ -152,12 +110,7 @@ export function clearCredentials(): void {
   }
 }
 
-/**
- * Delete credentials written by earlier versions.
- *
- * Those were kept in `localStorage` under a fixed key, encrypted with a
- * constant IV, and survived both sign-out and tab close.
- */
+/** Delete credentials written by earlier versions in `localStorage`. */
 export function purgeLegacyCredentials(): void {
   if (typeof window === "undefined") return;
   try {
@@ -185,10 +138,23 @@ export function setPreferredRegion(region: string): void {
   }
 }
 
+const ROLE_ARN_PATTERN = /^arn:aws(?:-[a-z]+)*:iam::\d{12}:role\/[\w+=,.@/-]+$/;
 const ACCESS_KEY_PATTERN = /^[A-Z0-9]{16,128}$/;
 
-/** Catch obvious paste mistakes before spending a scan on them. */
-export function validateCredentialInput(accessKey: string, secretKey: string): string | null {
+/** Validate an AWS IAM Role ARN (`arn:aws:iam::123456789012:role/...`). */
+export function validateRoleArn(roleArn: string): string | null {
+  const trimmed = roleArn.trim();
+  if (!trimmed) {
+    return "IAM Role ARN is required.";
+  }
+  if (!ROLE_ARN_PATTERN.test(trimmed)) {
+    return "Enter a valid IAM Role ARN, e.g. arn:aws:iam::123456789012:role/TuffAuditRole.";
+  }
+  return null;
+}
+
+/** Validate local dev temporary IAM key inputs before running a scan. */
+export function validateDevKeysInput(accessKey: string, secretKey: string): string | null {
   const trimmedAccess = accessKey.trim();
   const trimmedSecret = secretKey.trim();
 
@@ -196,7 +162,7 @@ export function validateCredentialInput(accessKey: string, secretKey: string): s
     return "Both the Access Key ID and the Secret Access Key are required.";
   }
   if (!ACCESS_KEY_PATTERN.test(trimmedAccess)) {
-    return "That doesn't look like an AWS Access Key ID. It should be uppercase letters and digits, e.g. AKIA...";
+    return "That doesn't look like an AWS Access Key ID. It should start with AKIA or ASIA.";
   }
   if (trimmedSecret.length < 20) {
     return "That doesn't look like an AWS Secret Access Key — they are at least 20 characters long.";

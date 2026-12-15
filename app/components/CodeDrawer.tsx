@@ -1,169 +1,230 @@
 "use client";
 
+import { useState } from "react";
+import styles from "@/app/src/main_page/page.module.css";
 import type { Finding } from "@/app/lib/types";
 
 interface CodeDrawerProps {
   selectedFinding: Finding | null;
-  onClose: () => void;
+  onClose?: () => void;
+  embedded?: boolean;
 }
 
+type CodeTab = "cli" | "terraform";
+
+function sanitizeTfName(resourceId: string): string {
+  return resourceId.replace(/[^a-zA-Z0-9_]/g, "_").replace(/^_+|_+$/g, "") || "target";
+}
+
+function generateCliFallback(item: Finding): string {
+  const lower = item.type.toLowerCase();
+  const region = item.region || "us-east-1";
+
+  if (lower.includes("nat")) {
+    return `aws ec2 delete-nat-gateway \\\n  --nat-gateway-id ${item.id} \\\n  --region ${region}`;
+  }
+  if (lower.includes("elastic ip") || lower.includes("elastic_ip")) {
+    return `aws ec2 release-address \\\n  --allocation-id ${item.id} \\\n  --region ${region}`;
+  }
+  if (lower.includes("snapshot")) {
+    return `aws ec2 delete-snapshot \\\n  --snapshot-id ${item.id} \\\n  --region ${region}`;
+  }
+  if (lower.includes("load balancer") || lower.includes("load_balancer")) {
+    return `aws elbv2 delete-load-balancer \\\n  --load-balancer-arn ${item.id} \\\n  --region ${region}`;
+  }
+  if (lower.includes("log")) {
+    return `aws logs put-retention-policy \\\n  --log-group-name "${item.id}" \\\n  --retention-in-days 30 \\\n  --region ${region}`;
+  }
+  if (lower.includes("volume")) {
+    return (
+      `aws ec2 create-snapshot --volume-id ${item.id} --description "tuff-pre-delete-${item.id}" --region ${region} && \\\n` +
+      `aws ec2 delete-volume --volume-id ${item.id} --region ${region}`
+    );
+  }
+  if (lower.includes("rds")) {
+    return `aws rds stop-db-instance \\\n  --db-instance-identifier ${item.id} \\\n  --region ${region}`;
+  }
+  if (lower.includes("vpc")) {
+    if (item.actionable === false || item.metrics?.actionable === false) {
+      return `# Informational / blocked — do not delete from Tuff\n# ${item.recommended_action || "Review dependencies in the AWS console."}`;
+    }
+    return (
+      `# Ordered cleanup then delete (Tuff performs these steps)\n` +
+      `aws ec2 describe-internet-gateways --filters Name=attachment.vpc-id,Values=${item.id} --region ${region}\n` +
+      `aws ec2 delete-vpc --vpc-id ${item.id} --region ${region}`
+    );
+  }
+  if (lower.includes("scaling")) {
+    const suggested = item.metrics?.suggested_type || "t3.micro";
+    return (
+      `aws ec2 stop-instances --instance-ids ${item.id} --region ${region} && \\\n` +
+      `aws ec2 modify-instance-attribute --instance-id ${item.id} --instance-type '{"Value": "${suggested}"}' --region ${region} && \\\n` +
+      `aws ec2 start-instances --instance-ids ${item.id} --region ${region}`
+    );
+  }
+  if (lower.includes("stopped")) {
+    return `aws ec2 terminate-instances \\\n  --instance-ids ${item.id} \\\n  --region ${region}`;
+  }
+  if (lower.includes("ec2")) {
+    return `aws ec2 stop-instances \\\n  --instance-ids ${item.id} \\\n  --region ${region}`;
+  }
+  return `aws s3api put-public-access-block \\\n  --bucket ${item.id} \\\n  --public-access-block-configuration \\\n  "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"`;
+}
+
+function generateTerraformFallback(item: Finding): string {
+  const lower = item.type.toLowerCase();
+  const tfName = sanitizeTfName(item.id);
+
+  if (lower.includes("nat")) {
+    return `- resource "aws_nat_gateway" "${tfName}" {\n-   id = "${item.id}"\n- }`;
+  }
+  if (lower.includes("elastic ip") || lower.includes("elastic_ip")) {
+    return `- resource "aws_eip" "${tfName}" {\n-   allocation_id = "${item.id}"\n- }`;
+  }
+  if (lower.includes("snapshot")) {
+    return `- resource "aws_ebs_snapshot" "${tfName}" {\n-   id = "${item.id}"\n- }`;
+  }
+  if (lower.includes("load balancer") || lower.includes("load_balancer")) {
+    return `- resource "aws_lb" "${tfName}" {\n-   arn = "${item.id}"\n- }`;
+  }
+  if (lower.includes("log")) {
+    return (
+      `resource "aws_cloudwatch_log_group" "${tfName}" {\n` +
+      `  name              = "${item.id}"\n` +
+      `+ retention_in_days = 30\n` +
+      `}`
+    );
+  }
+  if (lower.includes("volume")) {
+    return `- resource "aws_ebs_volume" "${tfName}" {\n-   id = "${item.id}"\n- }`;
+  }
+  if (lower.includes("s3")) {
+    return (
+      `resource "aws_s3_bucket_public_access_block" "${tfName}" {\n` +
+      `  bucket                  = "${item.id}"\n` +
+      `+ block_public_acls       = true\n` +
+      `+ ignore_public_acls      = true\n` +
+      `+ block_public_policy     = true\n` +
+      `+ restrict_public_buckets = true\n` +
+      `}`
+    );
+  }
+  if (lower.includes("scaling")) {
+    const curType = item.metrics?.instance_type || item.inst || "<current_type>";
+    const suggested = item.metrics?.suggested_type || "t3.micro";
+    return (
+      `resource "aws_instance" "${tfName}" {\n` +
+      `- instance_type = "${curType}"\n` +
+      `+ instance_type = "${suggested}"\n` +
+      `}`
+    );
+  }
+  if (lower.includes("rds")) {
+    return (
+      `# Stop idle RDS instance or remove unused database\n` +
+      `resource "aws_db_instance" "${tfName}" {\n` +
+      `  identifier = "${item.id}"\n` +
+      `}`
+    );
+  }
+  if (lower.includes("vpc")) {
+    return `- resource "aws_vpc" "${tfName}" {\n-   id = "${item.id}"\n- }`;
+  }
+  return `- resource "aws_instance" "${tfName}" {\n-   id = "${item.id}"\n- }`;
+}
+
+/**
+ * Displays deterministic AWS CLI commands and Terraform HCL diffs for a finding,
+ * preferring server-provided `cli_command` / `terraform_diff` with local fallback.
+ */
 export default function CodeDrawer({
   selectedFinding,
   onClose,
+  embedded = false,
 }: CodeDrawerProps) {
+  const [activeTab, setActiveTab] = useState<CodeTab>("cli");
+  const [copiedTab, setCopiedTab] = useState<CodeTab | null>(null);
+
   if (!selectedFinding) return null;
 
-  const generateBashCommand = (item: Finding) => {
-    if (item.type.includes("Volume"))
-      return `aws ec2 delete-volume \\\n  --volume-id ${item.id} \\\n  --region ${item.region}`;
-    if (item.type.includes("RDS"))
-      return `aws rds stop-db-instance \\\n  --db-instance-identifier ${item.id} \\\n  --region ${item.region}`;
-    if (item.type.includes("VPC")) {
-      if (item.actionable === false || item.metrics?.actionable === false) {
-        return `# Informational / blocked — do not delete from Tuff\n# ${item.recommended_action || "Review dependencies in the AWS console."}`;
-      }
-      return (
-        `# Ordered cleanup then delete (Tuff performs these steps)\n` +
-        `aws ec2 describe-internet-gateways --filters Name=attachment.vpc-id,Values=${item.id} --region ${item.region}\n` +
-        `aws ec2 delete-subnet --subnet-id <subnet-id> --region ${item.region}\n` +
-        `aws ec2 delete-vpc --vpc-id ${item.id} --region ${item.region}`
-      );
+  const cliPayload = selectedFinding.cli_command?.trim() || generateCliFallback(selectedFinding);
+  const terraformPayload =
+    selectedFinding.terraform_diff?.trim() || generateTerraformFallback(selectedFinding);
+  const activePayload = activeTab === "cli" ? cliPayload : terraformPayload;
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(activePayload);
+      setCopiedTab(activeTab);
+      setTimeout(() => {
+        setCopiedTab((curr) => (curr === activeTab ? null : curr));
+      }, 2000);
+    } catch {
+      // Clipboard API may be blocked in insecure contexts.
     }
-    if (item.type.includes("Stopped"))
-      return `aws ec2 terminate-instances \\\n  --instance-ids ${item.id} \\\n  --region ${item.region}`;
-    // Checked after the more specific types, because "Scaling Candidate (EC2)"
-    // also contains "EC2".
-    if (item.type.includes("EC2"))
-      return `aws ec2 stop-instances \\\n  --instance-ids ${item.id} \\\n  --region ${item.region}`;
-    return `aws s3api put-public-access-block \\\n  --bucket ${item.id} \\\n  --public-access-block-configuration \\\n  "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"`;
   };
 
   return (
     <div
-      style={{
-        background: "var(--bg-surface-elevated)",
-        border: "1px solid var(--border-default)",
-        borderRadius: "8px",
-        padding: "20px",
-        position: "sticky",
-        top: "140px",
-      }}
+      className={
+        embedded
+          ? `${styles.codeDrawerCard} ${styles.codeDrawerEmbedded}`
+          : styles.codeDrawerCard
+      }
     >
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          marginBottom: "16px",
-        }}
-      >
-        <span
-          style={{
-            fontSize: "10px",
-            textTransform: "uppercase",
-            letterSpacing: ".1em",
-            color: "var(--text-primary)",
-            fontWeight: "bold",
-          }}
-        >
-          Agent Script Context
+      <div className={styles.codeDrawerHeader}>
+        <span className={styles.codeDrawerTitle}>
+          Deterministic Remediation Code
         </span>
+        {!embedded && onClose && (
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close script context"
+            className={styles.codeDrawerCloseBtn}
+          >
+            ✕
+          </button>
+        )}
+      </div>
+
+      <div className={styles.codeTabsRow} role="tablist" aria-label="Remediation format">
         <button
           type="button"
-          onClick={onClose}
-          aria-label="Close script context"
-          style={{
-            background: "transparent",
-            border: "none",
-            color: "var(--text-muted)",
-            cursor: "pointer",
-            fontSize: "14px",
-          }}
+          role="tab"
+          aria-selected={activeTab === "cli"}
+          onClick={() => setActiveTab("cli")}
+          className={
+            activeTab === "cli"
+              ? `${styles.codeTabBtn} ${styles.codeTabBtnActive}`
+              : styles.codeTabBtn
+          }
         >
-          ✕
+          AWS CLI
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "terraform"}
+          onClick={() => setActiveTab("terraform")}
+          className={
+            activeTab === "terraform"
+              ? `${styles.codeTabBtn} ${styles.codeTabBtnActive}`
+              : styles.codeTabBtn
+          }
+        >
+          Terraform HCL
+        </button>
+        <button
+          type="button"
+          onClick={handleCopy}
+          className={styles.codeCopyBtn}
+        >
+          {copiedTab === activeTab ? "Copied ✓" : "Copy"}
         </button>
       </div>
 
-      <div
-        style={{
-          fontSize: "12px",
-          color: "var(--text-primary)",
-          fontFamily: "monospace",
-          marginBottom: "6px",
-          wordBreak: "break-all",
-        }}
-      >
-        {selectedFinding.id}
-      </div>
-      <p
-        style={{
-          fontSize: "12px",
-          color: "var(--text-secondary)",
-          lineHeight: "1.45",
-          marginBottom: "16px",
-        }}
-      >
-        {selectedFinding.explanation}
-      </p>
-
-      <div
-        style={{
-          fontSize: "10px",
-          textTransform: "uppercase",
-          color: "var(--text-muted)",
-          marginBottom: "6px",
-          fontFamily: "monospace",
-        }}
-      >
-        Target Action Script CLI Payload
-      </div>
-      <pre
-        style={{
-          background: "var(--term-bg)",
-          border: "1px solid var(--border-default)",
-          padding: "12px",
-          borderRadius: "6px",
-          color: "var(--term-green)",
-          fontSize: "11px",
-          fontFamily: "monospace",
-          overflowX: "auto",
-          whiteSpace: "pre-wrap",
-          lineHeight: "1.5",
-        }}
-      >
-        {generateBashCommand(selectedFinding)}
-      </pre>
-
-      <div
-        style={{
-          marginTop: "20px",
-          padding: "12px",
-          background: "var(--bg-subtle)",
-          borderRadius: "6px",
-          borderLeft: "2px solid var(--accent)",
-        }}
-      >
-        <div
-          style={{
-            fontSize: "10px",
-            color: "var(--text-primary)",
-            textTransform: "uppercase",
-            fontWeight: 600,
-            marginBottom: "4px",
-          }}
-        >
-          Business System Impact Summary
-        </div>
-        <div
-          style={{
-            fontSize: "12px",
-            color: "var(--text-secondary)",
-            lineHeight: "1.45",
-          }}
-        >
-          {selectedFinding.business_impact}
-        </div>
-      </div>
+      <pre className={styles.codePre}>{activePayload}</pre>
     </div>
   );
 }

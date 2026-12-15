@@ -20,6 +20,14 @@ export const api = {
     humanize: `${API_URL}/api/humanize`,
     buyCredits: `${API_URL}/api/user/credits/buy`,
     verifyPayment: `${API_URL}/api/user/verify-payment`,
+    awsOnboarding: `${API_URL}/api/aws/onboarding`,
+    awsConnection: `${API_URL}/api/aws/connection`,
+    dodoCheckout: `${API_URL}/api/payments/dodo/checkout`,
+    iamLeastPrivilege: `${API_URL}/api/iam/least-privilege`,
+    notifications: `${API_URL}/api/integrations/notifications`,
+    notificationsDigest: `${API_URL}/api/integrations/notifications/digest`,
+    githubPr: `${API_URL}/api/integrations/github/pr`,
+    auditReport: `${API_URL}/api/reports/audit`,
   },
 };
 

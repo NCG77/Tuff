@@ -16,7 +16,7 @@
   --bg-subtle: rgba(110, 82, 54, 0.08);
   --bg-subtle-strong: rgba(110, 82, 54, 0.15);
   --bg-input: #ffffff;
-  --bg-nav-scrolled: rgba(248, 244, 239, 0.97);
+  --bg-nav-scrolled: #f8f4ef;
   --bg-sidebar: rgba(249, 245, 240, 0.94);
   --bg-sidebar-mobile: rgba(250, 247, 243, 0.98);
   --bg-overlay: rgba(24, 18, 12, 0.5);
@@ -76,7 +76,7 @@
     --bg-subtle: rgba(214, 188, 154, 0.08);
     --bg-subtle-strong: rgba(214, 188, 154, 0.16);
     --bg-input: #1b140f;
-    --bg-nav-scrolled: rgba(14, 10, 7, 0.96);
+    --bg-nav-scrolled: #0e0a07;
     --bg-sidebar: rgba(18, 13, 10, 0.94);
     --bg-sidebar-mobile: rgba(18, 13, 10, 0.98);
     --bg-overlay: rgba(0, 0, 0, 0.68);
@@ -136,7 +136,7 @@
   --bg-subtle: rgba(214, 188, 154, 0.08);
   --bg-subtle-strong: rgba(214, 188, 154, 0.16);
   --bg-input: #1b140f;
-  --bg-nav-scrolled: rgba(14, 10, 7, 0.96);
+  --bg-nav-scrolled: #0e0a07;
   --bg-sidebar: rgba(18, 13, 10, 0.94);
   --bg-sidebar-mobile: rgba(18, 13, 10, 0.98);
   --bg-overlay: rgba(0, 0, 0, 0.68);

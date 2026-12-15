@@ -352,6 +352,14 @@ nav.nav-bar.nav-scrolled .hamburger span {
   color: var(--text-muted);
 }
 
+.metric-sub {
+  margin-top: 8px;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
 /* Phases */
 .phases-section {
   padding: 90px 0;
@@ -445,6 +453,15 @@ nav.nav-bar.nav-scrolled .hamburger span {
   font-weight: 400;
   color: var(--text-secondary);
   line-height: 1.7;
+}
+
+.phase-desc code {
+  font-family: var(--font-geist-mono), "Courier New", monospace;
+  font-size: 12px;
+  background: var(--bg-subtle);
+  color: var(--accent-strong);
+  padding: 1px 5px;
+  border-radius: 4px;
 }
 
 /* Terminal Demo */
@@ -872,6 +889,29 @@ footer {
   font-size: 20px;
   font-weight: 400;
   color: var(--text-secondary);
+}
+
+.f-links {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.f-link {
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--accent-strong);
+  text-decoration: none;
+  transition: color 0.2s ease;
+}
+
+.f-link:hover {
+  color: var(--text-primary);
+  text-decoration: underline;
 }
 
 .f-stack,

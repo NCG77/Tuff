@@ -1,7 +1,7 @@
-"use client";
+'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { X, Check, ShieldCheck } from 'lucide-react';
+import { Check, Globe, IndianRupee, ShieldCheck, Sparkles, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api, devError, extractErrorMessage, networkErrorMessage } from '../lib/config';
 
@@ -11,188 +11,136 @@ interface PricingModalProps {
   onSuccess: (credits: number, tier: string) => void;
 }
 
+type BillingCycle = 'monthly' | 'yearly';
+type Currency = 'USD' | 'INR';
+type TierId = 'free' | 'indie' | 'startup' | 'agency';
+type PaidTierId = Exclude<TierId, 'free'>;
+
+interface RazorpayPaymentResponse {
+  razorpay_order_id: string;
+  razorpay_payment_id: string;
+  razorpay_signature: string;
+}
+
+interface RazorpayCheckoutOptions {
+  key: string;
+  amount: number;
+  currency: string;
+  name: string;
+  description: string;
+  order_id: string;
+  prefill?: { email?: string };
+  theme?: { color?: string };
+  modal?: { ondismiss?: () => void };
+  handler: (response: RazorpayPaymentResponse) => Promise<void> | void;
+}
+
+interface RazorpayOrderResponse {
+  amount: number;
+  currency: string;
+  order_id: string;
+}
+
+interface RazorpayVerifyResponse {
+  credits?: number;
+  tier?: string;
+}
+
+interface DodoCheckoutResponse {
+  checkout_url?: string;
+}
+
+interface TierConfig {
+  id: TierId;
+  name: string;
+  tagline: string;
+  recommended?: boolean;
+  prices: {
+    USD: Record<BillingCycle, string>;
+    INR: Record<BillingCycle, string>;
+  };
+  features: string[];
+  ctaLabel: string;
+}
+
 declare global {
   interface Window {
-    Razorpay: new (options: Record<string, unknown>) => { open: () => void };
+    Razorpay: new (options: RazorpayCheckoutOptions) => { open: () => void };
   }
 }
 
 const RAZORPAY_SDK = 'https://checkout.razorpay.com/v1/checkout.js';
 
-const PLAN_PRICE_LABEL: Record<'monthly' | 'yearly', string> = {
-  monthly: '299',
-  yearly: '3,399',
-};
-
-// Must stay in step with PLAN_CREDIT_GRANT in backend/app.py.
-const PLAN_CREDIT_LABEL: Record<'monthly' | 'yearly', string> = {
-  monthly: '10,000',
-  yearly: '120,000',
-};
-
-function featuresFor(cycle: 'monthly' | 'yearly'): string[] {
-  return [
-    `${PLAN_CREDIT_LABEL[cycle]} premium AI credits`,
-    'AI analysis on every finding, with no free-tier cap',
-    'Higher scan rate limits',
-    'Priority support',
-  ];
-}
-
-const styles = {
-  overlay: {
-    position: 'fixed' as const,
-    top: 0, right: 0, bottom: 0, left: 0,
-    zIndex: 1200,
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: '1rem',
-    backgroundColor: 'var(--bg-overlay)',
-    backdropFilter: 'blur(12px)',
-    WebkitBackdropFilter: 'blur(12px)',
-    fontFamily: 'Jost, sans-serif',
-    animation: 'tuffFadeIn 300ms ease-out forwards',
+const TIERS: TierConfig[] = [
+  {
+    id: 'free',
+    name: 'Free / Local MCP',
+    tagline: 'Solo builders & local IDE audits',
+    prices: {
+      USD: { monthly: '$0', yearly: '$0' },
+      INR: { monthly: '₹0', yearly: '₹0' },
+    },
+    features: [
+      '1 AWS account',
+      'Manual scans across 10 AWS services',
+      '15 AI explanations / mo',
+      'CLI & Terraform Fix-as-a-PR diffs',
+      'Unlimited local uvx tuff-mcp',
+    ],
+    ctaLabel: 'Continue on Free',
   },
-  modalContainer: {
-    position: 'relative' as const,
-    width: '100%',
-    maxWidth: '640px',
-    maxHeight: '90vh',
-    overflowY: 'auto' as const,
-    borderRadius: '24px',
-    boxShadow: 'var(--shadow-lg)',
-    background: 'var(--bg-surface-elevated)',
-    border: '1px solid var(--border-default)',
+  {
+    id: 'indie',
+    name: 'Indie / Builder',
+    tagline: 'Automated savings for solo founders',
+    recommended: true,
+    prices: {
+      USD: { monthly: '$19', yearly: '$190' },
+      INR: { monthly: '₹999', yearly: '₹9,999' },
+    },
+    features: [
+      'Up to 3 AWS accounts',
+      'Daily automated scans',
+      'Slack & Discord waste alerts',
+      'Unlimited ZDR AI analysis',
+      '90-day scan & savings history',
+    ],
+    ctaLabel: 'Choose Indie',
   },
-  closeBtn: {
-    position: 'absolute' as const,
-    top: '16px',
-    right: '16px',
-    padding: '8px',
-    borderRadius: '50%',
-    cursor: 'pointer',
-    background: 'transparent',
-    border: 'none',
-    color: 'var(--text-secondary)',
-    transition: 'transform 200ms',
+  {
+    id: 'startup',
+    name: 'Startup / Team',
+    tagline: 'Collaboration, PRs & IAM hardening',
+    prices: {
+      USD: { monthly: '$49', yearly: '$490' },
+      INR: { monthly: '₹2,999', yearly: '₹29,999' },
+    },
+    features: [
+      'Up to 10 AWS accounts',
+      '5 team seats',
+      'GitHub Fix-as-a-PR automation',
+      'CloudTrail least-privilege IAM + Access Analyzer',
+      '1-year compliance audit trail',
+    ],
+    ctaLabel: 'Choose Startup',
   },
-  content: {
-    padding: 'clamp(24px, 5vw, 40px) clamp(20px, 5vw, 32px) clamp(24px, 5vw, 32px)',
-    display: 'flex',
-    flexDirection: 'column' as const,
-    alignItems: 'center',
+  {
+    id: 'agency',
+    name: 'Agency / Consultant',
+    tagline: 'Multi-client FinOps & white-label audits',
+    prices: {
+      USD: { monthly: '$129', yearly: '$1,290' },
+      INR: { monthly: '₹7,999', yearly: '₹79,999' },
+    },
+    features: [
+      'Up to 25 client AWS accounts',
+      'Client-isolated workspaces (RLS)',
+      'White-label Agency PDF audit reports',
+      'Everything in Startup / Team',
+    ],
+    ctaLabel: 'Choose Agency',
   },
-  title: {
-    fontSize: '30px',
-    fontWeight: 'bold',
-    marginBottom: '8px',
-    textAlign: 'center' as const,
-    color: 'var(--text-primary)',
-    fontFamily: 'Cormorant Garamond, serif',
-  },
-  subtitle: {
-    fontSize: '14px',
-    textAlign: 'center' as const,
-    marginBottom: '28px',
-    color: 'var(--text-secondary)',
-  },
-  toggleContainer: {
-    display: 'flex',
-    backgroundColor: 'var(--bg-subtle)',
-    padding: '4px',
-    borderRadius: '9999px',
-    marginBottom: '28px',
-    width: '100%',
-    maxWidth: '320px',
-    border: '1px solid var(--border-subtle)',
-  },
-  toggleBtn: {
-    flex: 1,
-    padding: '8px 0',
-    fontSize: '14px',
-    fontWeight: 600,
-    borderRadius: '9999px',
-    transition: 'all 250ms',
-    border: 'none',
-    cursor: 'pointer',
-  },
-  priceContainer: {
-    display: 'flex',
-    alignItems: 'flex-end',
-    gap: '4px',
-    marginBottom: '28px',
-  },
-  priceAmount: {
-    fontSize: '48px',
-    fontWeight: 600,
-    letterSpacing: '-0.025em',
-    color: 'var(--text-primary)',
-    lineHeight: 1,
-  },
-  pricePeriod: {
-    fontSize: '14px',
-    fontWeight: 500,
-    color: 'var(--text-muted)',
-    paddingBottom: '6px',
-  },
-  featuresList: {
-    width: '100%',
-    display: 'flex',
-    flexDirection: 'column' as const,
-    gap: '14px',
-    marginBottom: '28px',
-  },
-  featureItem: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: '12px',
-  },
-  featureText: {
-    fontSize: '14px',
-    fontWeight: 500,
-    color: 'var(--text-primary)',
-  },
-  upgradeBtn: {
-    width: '100%',
-    padding: '15px',
-    color: 'var(--accent-contrast)',
-    fontSize: '14px',
-    fontWeight: 600,
-    borderRadius: '14px',
-    border: 'none',
-    transition: 'all 250ms',
-    background: 'var(--accent-gradient)',
-    letterSpacing: '0.05em',
-    textTransform: 'uppercase' as const,
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: '8px',
-  },
-  errorBox: {
-    width: '100%',
-    marginBottom: '16px',
-    padding: '12px 16px',
-    borderRadius: '12px',
-    background: 'var(--danger-bg)',
-    border: '1px solid var(--danger-border)',
-    color: 'var(--danger)',
-    fontSize: '13px',
-    lineHeight: 1.5,
-  },
-  footerText: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: '6px',
-    marginTop: '18px',
-    fontSize: '11.5px',
-    fontWeight: 500,
-    color: 'var(--text-muted)',
-    textAlign: 'center' as const,
-  },
-};
+];
 
 function loadScript(src: string): Promise<boolean> {
   return new Promise((resolve) => {
@@ -210,18 +158,20 @@ function loadScript(src: string): Promise<boolean> {
 
 export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModalProps) {
   const { user } = useAuth();
-  const [loading, setLoading] = useState(false);
+  const [loadingTier, setLoadingTier] = useState<PaidTierId | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [billingCycle, setBillingCycle] = useState<'monthly' | 'yearly'>('monthly');
+  const [billingCycle, setBillingCycle] = useState<BillingCycle>('monthly');
+  const [currency, setCurrency] = useState<Currency>('USD');
+  const [selectedTier, setSelectedTier] = useState<PaidTierId>('indie');
+
+  const isLoading = loadingTier !== null;
 
   const handleClose = useCallback(() => {
-    if (loading) return;
+    if (isLoading) return;
     setError(null);
     onClose();
-  }, [loading, onClose]);
+  }, [isLoading, onClose]);
 
-  // Escape closes the modal, and background scrolling is locked while it is
-  // open -- both were missing, so the dialog felt like a dead end.
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -240,203 +190,629 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
 
   const razorpayKey = process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID;
 
-  const handleUpgrade = async () => {
+  const handleDodoCheckout = async (tierId: PaidTierId, token: string) => {
+    const res = await fetch(`${api.baseURL}/api/payments/dodo/checkout`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        plan_tier: tierId,
+        billing_cycle: billingCycle,
+      }),
+    });
+
+    if (!res.ok) {
+      setError(await extractErrorMessage(res, 'Could not start global checkout. Please try again.'));
+      setLoadingTier(null);
+      return;
+    }
+
+    const data = (await res.json()) as DodoCheckoutResponse;
+    if (!data?.checkout_url) {
+      setError('Checkout URL missing from server response. Please try again.');
+      setLoadingTier(null);
+      return;
+    }
+
+    window.location.assign(data.checkout_url);
+  };
+
+  const handleRazorpayCheckout = async (tierId: PaidTierId, token: string) => {
+    if (!user) return;
+    if (!razorpayKey) {
+      setError('Razorpay checkout is not configured for this deployment. Please contact support.');
+      setLoadingTier(null);
+      return;
+    }
+
+    const sdkLoaded = await loadScript(RAZORPAY_SDK);
+    if (!sdkLoaded) {
+      setError('Could not load the payment provider. Check your connection or any ad blockers.');
+      setLoadingTier(null);
+      return;
+    }
+
+    const headers = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    };
+
+    const orderRes = await fetch(`${api.baseURL}/api/user/credits/buy`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ plan: billingCycle, tier: tierId }),
+    });
+
+    if (!orderRes.ok) {
+      setError(await extractErrorMessage(orderRes, 'Could not start checkout. Please try again.'));
+      setLoadingTier(null);
+      return;
+    }
+
+    const orderData = (await orderRes.json()) as RazorpayOrderResponse;
+    const tierMeta = TIERS.find((t) => t.id === tierId);
+
+    const paymentObject = new window.Razorpay({
+      key: razorpayKey,
+      amount: orderData.amount,
+      currency: orderData.currency,
+      name: 'Tuff',
+      description: `Tuff ${tierMeta?.name ?? tierId} (${billingCycle})`,
+      order_id: orderData.order_id,
+      prefill: { email: user.email || '' },
+      theme: { color: '#745638' },
+      modal: {
+        ondismiss: () => setLoadingTier(null),
+      },
+      handler: async (response: RazorpayPaymentResponse) => {
+        try {
+          const verifyRes = await fetch(api.endpoints.verifyPayment, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              razorpay_order_id: response.razorpay_order_id,
+              razorpay_payment_id: response.razorpay_payment_id,
+              razorpay_signature: response.razorpay_signature,
+            }),
+          });
+
+          if (!verifyRes.ok) {
+            setError(
+              await extractErrorMessage(
+                verifyRes,
+                'We could not confirm your payment. If you were charged, contact support and we will sort it out.',
+              ),
+            );
+            return;
+          }
+
+          const verifyData = (await verifyRes.json()) as RazorpayVerifyResponse;
+          onSuccess(verifyData.credits ?? 0, verifyData.tier ?? tierId);
+          onClose();
+        } catch (e) {
+          devError('Payment verification failed', e);
+          setError('Payment went through but confirmation failed. Please contact support.');
+        } finally {
+          setLoadingTier(null);
+        }
+      },
+    });
+
+    paymentObject.open();
+  };
+
+  const handleSelectTier = async (tierId: TierId) => {
+    if (tierId === 'free') {
+      handleClose();
+      return;
+    }
+
+    setSelectedTier(tierId);
+
     if (!user) {
       setError('Please sign in again before upgrading.');
       return;
     }
-    if (!razorpayKey) {
-      setError('Checkout is not configured for this deployment. Please contact support.');
-      return;
-    }
 
-    setLoading(true);
+    setLoadingTier(tierId);
     setError(null);
 
     try {
-      const sdkLoaded = await loadScript(RAZORPAY_SDK);
-      if (!sdkLoaded) {
-        setError('Could not load the payment provider. Check your connection or any ad blockers.');
-        return;
-      }
-
       const token = await user.getIdToken();
-      const headers = {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      };
-
-      const orderRes = await fetch(api.endpoints.buyCredits, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ plan: billingCycle }),
-      });
-
-      if (!orderRes.ok) {
-        setError(await extractErrorMessage(orderRes, 'Could not start checkout. Please try again.'));
-        return;
+      if (currency === 'USD') {
+        await handleDodoCheckout(tierId, token);
+      } else {
+        await handleRazorpayCheckout(tierId, token);
       }
-      const orderData = await orderRes.json();
-
-      const paymentObject = new window.Razorpay({
-        key: razorpayKey,
-        amount: orderData.amount,
-        currency: orderData.currency,
-        name: 'Tuff',
-        description: `Tuff Pro (${billingCycle})`,
-        order_id: orderData.order_id,
-        prefill: { email: user.email || '' },
-        theme: { color: '#8b7355' },
-        modal: {
-          // Without this the button stayed in "Processing…" forever when the
-          // user closed the Razorpay overlay instead of paying.
-          ondismiss: () => setLoading(false),
-        },
-        handler: async (response: Record<string, string>) => {
-          try {
-            const verifyRes = await fetch(api.endpoints.verifyPayment, {
-              method: 'POST',
-              headers,
-              body: JSON.stringify({
-                razorpay_order_id: response.razorpay_order_id,
-                razorpay_payment_id: response.razorpay_payment_id,
-                razorpay_signature: response.razorpay_signature,
-              }),
-            });
-
-            if (!verifyRes.ok) {
-              setError(
-                await extractErrorMessage(
-                  verifyRes,
-                  'We could not confirm your payment. If you were charged, contact support and we will sort it out.',
-                ),
-              );
-              return;
-            }
-
-            const verifyData = await verifyRes.json();
-            onSuccess(verifyData.credits, verifyData.tier);
-            onClose();
-          } catch (e) {
-            devError('Payment verification failed', e);
-            setError('Payment went through but confirmation failed. Please contact support.');
-          } finally {
-            setLoading(false);
-          }
-        },
-      });
-      paymentObject.open();
     } catch (e) {
       devError('Payment initialisation failed', e);
       setError(networkErrorMessage());
-      setLoading(false);
+      setLoadingTier(null);
     }
   };
 
+  const periodSuffix = billingCycle === 'monthly' ? '/mo' : '/yr';
+
   return (
-    <div style={styles.overlay} onClick={handleClose} role="presentation">
+    <div
+      className="tuff-pricing-overlay"
+      onClick={handleClose}
+      role="presentation"
+    >
       <div
-        style={styles.modalContainer}
+        className="tuff-pricing-modal"
         onClick={(e) => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
         aria-labelledby="pricing-title"
       >
         <button
+          type="button"
           onClick={handleClose}
-          style={styles.closeBtn}
-          aria-label="Close upgrade dialog"
-          onMouseOver={(e) => (e.currentTarget.style.transform = 'scale(1.1)')}
-          onMouseOut={(e) => (e.currentTarget.style.transform = 'scale(1)')}
+          className="tuff-pricing-close"
+          aria-label="Close pricing dialog"
+          disabled={isLoading}
         >
           <X size={20} />
         </button>
 
-        <div style={styles.content}>
-          <h2 id="pricing-title" style={styles.title}>Tuff Pro</h2>
-          <p style={styles.subtitle}>
-            Unlimited AI analysis on every finding Tuff surfaces.
+        <div className="tuff-pricing-header">
+          <h2 id="pricing-title" className="tuff-pricing-title">
+            Value-Anchored Plans
+          </h2>
+          <p className="tuff-pricing-subtitle">
+            Start free with local <code>uvx tuff-mcp</code>, or automate AWS waste detection across
+            accounts, Slack/Discord, and GitHub Fix-as-a-PR.
           </p>
 
-          <div style={styles.toggleContainer} role="group" aria-label="Billing cycle">
-            {(['monthly', 'yearly'] as const).map((cycle) => (
-              <button
-                key={cycle}
-                onClick={() => setBillingCycle(cycle)}
-                aria-pressed={billingCycle === cycle}
-                style={{
-                  ...styles.toggleBtn,
-                  backgroundColor: billingCycle === cycle ? 'var(--bg-surface)' : 'transparent',
-                  color: billingCycle === cycle ? 'var(--text-primary)' : 'var(--text-muted)',
-                  boxShadow: billingCycle === cycle ? 'var(--shadow-sm)' : 'none',
-                  textTransform: 'capitalize',
-                }}
-              >
-                {cycle}
-                {cycle === 'yearly' && (
-                  <span
-                    style={{
-                      marginLeft: '4px',
-                      fontSize: '10px',
-                      textTransform: 'uppercase',
-                      fontWeight: 'bold',
-                      color: 'var(--success)',
-                      backgroundColor: 'var(--success-bg)',
-                      padding: '2px 6px',
-                      borderRadius: '4px',
-                    }}
+          <div className="tuff-pricing-controls">
+            {/* Billing cycle toggle */}
+            <div className="tuff-pill-toggle" role="group" aria-label="Billing cycle">
+              {(['monthly', 'yearly'] as const).map((cycle) => {
+                const active = billingCycle === cycle;
+                return (
+                  <button
+                    key={cycle}
+                    type="button"
+                    onClick={() => setBillingCycle(cycle)}
+                    aria-pressed={active}
+                    className={`tuff-pill-btn ${active ? 'is-active' : ''}`}
                   >
-                    Save 5%
-                  </span>
-                )}
-              </button>
-            ))}
-          </div>
-
-          <div style={styles.priceContainer}>
-            <span style={styles.priceAmount}>₹{PLAN_PRICE_LABEL[billingCycle]}</span>
-            <span style={styles.pricePeriod}>/{billingCycle === 'monthly' ? 'mo' : 'yr'}</span>
-          </div>
-
-          <div style={styles.featuresList}>
-            {featuresFor(billingCycle).map((feature) => (
-              <div key={feature} style={styles.featureItem}>
-                <Check size={20} color="var(--accent-strong)" strokeWidth={2.5} />
-                <span style={styles.featureText}>{feature}</span>
-              </div>
-            ))}
-          </div>
-
-          {error && (
-            <div style={styles.errorBox} role="alert">
-              {error}
+                    <span>{cycle === 'monthly' ? 'Monthly' : 'Yearly'}</span>
+                    {cycle === 'yearly' && (
+                      <span className="tuff-save-badge">Save ~17%</span>
+                    )}
+                  </button>
+                );
+              })}
             </div>
-          )}
 
-          <button
-            onClick={handleUpgrade}
-            disabled={loading}
-            style={{
-              ...styles.upgradeBtn,
-              cursor: loading ? 'wait' : 'pointer',
-              opacity: loading ? 0.75 : 1,
-            }}
-          >
-            {loading ? 'Processing…' : 'Upgrade Now'}
-          </button>
-
-          <div style={styles.footerText}>
-            <ShieldCheck size={14} />
-            <span>Payments handled by Razorpay. Tuff never sees your card details.</span>
+            {/* Currency toggle */}
+            <div className="tuff-pill-toggle" role="group" aria-label="Currency and payment region">
+              <button
+                type="button"
+                onClick={() => setCurrency('USD')}
+                aria-pressed={currency === 'USD'}
+                className={`tuff-pill-btn ${currency === 'USD' ? 'is-active' : ''}`}
+              >
+                <Globe size={13} aria-hidden="true" />
+                <span>USD (Global — Dodo MoR)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setCurrency('INR')}
+                aria-pressed={currency === 'INR'}
+                className={`tuff-pill-btn ${currency === 'INR' ? 'is-active' : ''}`}
+              >
+                <IndianRupee size={13} aria-hidden="true" />
+                <span>INR (India — UPI/Cards)</span>
+              </button>
+            </div>
           </div>
         </div>
+
+        {error && (
+          <div className="tuff-pricing-error" role="alert">
+            {error}
+          </div>
+        )}
+
+        <div className="tuff-pricing-grid">
+          {TIERS.map((tier) => {
+            const isPaid = tier.id !== 'free';
+            const isSelected = isPaid && selectedTier === tier.id;
+            const isBusy = loadingTier === tier.id;
+            const price = tier.prices[currency][billingCycle];
+
+            return (
+              <div
+                key={tier.id}
+                onClick={() => {
+                  if (isPaid) setSelectedTier(tier.id as PaidTierId);
+                }}
+                className={`tuff-tier-card ${tier.recommended ? 'is-recommended' : ''} ${
+                  isSelected ? 'is-selected' : ''
+                }`}
+              >
+                {tier.recommended && (
+                  <div className="tuff-tier-badge">
+                    <Sparkles size={11} aria-hidden="true" />
+                    Recommended
+                  </div>
+                )}
+
+                <div className="tuff-tier-top">
+                  <h3 className="tuff-tier-name">{tier.name}</h3>
+                  <p className="tuff-tier-tagline">{tier.tagline}</p>
+
+                  <div className="tuff-tier-price-row">
+                    <span className="tuff-tier-price">{price}</span>
+                    <span className="tuff-tier-period">
+                      {tier.id === 'free' ? '/forever' : periodSuffix}
+                    </span>
+                  </div>
+                </div>
+
+                <ul className="tuff-tier-features">
+                  {tier.features.map((feat) => (
+                    <li key={feat} className="tuff-tier-feature">
+                      <Check
+                        size={15}
+                        strokeWidth={2.5}
+                        style={{ color: 'var(--accent-strong)', flexShrink: 0, marginTop: '2px' }}
+                        aria-hidden="true"
+                      />
+                      <span>{feat}</span>
+                    </li>
+                  ))}
+                </ul>
+
+                <button
+                  type="button"
+                  disabled={isLoading}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleSelectTier(tier.id);
+                  }}
+                  className={`tuff-tier-cta ${
+                    tier.recommended ? 'is-primary' : isPaid ? 'is-secondary' : 'is-ghost'
+                  }`}
+                >
+                  {isBusy ? 'Starting Checkout…' : tier.ctaLabel}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="tuff-pricing-footer">
+          <ShieldCheck size={14} aria-hidden="true" />
+          <span>
+            {currency === 'USD'
+              ? 'Global tax & checkout handled by Dodo Payments (Merchant of Record). Zero static AWS keys stored.'
+              : 'Domestic UPI, cards & netbanking handled by Razorpay. Tuff never sees your card details.'}
+          </span>
+        </div>
       </div>
+
       <style
         dangerouslySetInnerHTML={{
           __html: `
         @keyframes tuffFadeIn {
           from { opacity: 0; }
           to { opacity: 1; }
+        }
+        .tuff-pricing-overlay {
+          position: fixed;
+          inset: 0;
+          z-index: 1200;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          padding: 12px;
+          background-color: var(--bg-overlay);
+          backdrop-filter: blur(12px);
+          -webkit-backdrop-filter: blur(12px);
+          font-family: "Jost", sans-serif;
+          animation: tuffFadeIn 240ms ease-out forwards;
+        }
+        .tuff-pricing-modal {
+          position: relative;
+          width: 100%;
+          max-width: 1080px;
+          max-height: 92vh;
+          overflow-y: auto;
+          border-radius: 20px;
+          box-shadow: var(--shadow-lg);
+          background: var(--bg-surface-elevated);
+          border: 1px solid var(--border-default);
+          padding: clamp(20px, 3.5vw, 34px) clamp(14px, 3vw, 30px);
+          color: var(--text-primary);
+        }
+        .tuff-pricing-close {
+          position: absolute;
+          top: 14px;
+          right: 14px;
+          width: 36px;
+          height: 36px;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          border-radius: 9999px;
+          border: 1px solid var(--border-subtle);
+          background: var(--bg-surface);
+          color: var(--text-secondary);
+          cursor: pointer;
+          transition: transform 180ms ease, background-color 180ms ease;
+        }
+        .tuff-pricing-close:hover {
+          transform: scale(1.06);
+          background: var(--bg-surface-hover);
+        }
+        .tuff-pricing-header {
+          text-align: center;
+          max-width: 680px;
+          margin: 0 auto 22px;
+          padding-right: 28px;
+          padding-left: 28px;
+        }
+        .tuff-pricing-title {
+          font-family: "Cormorant Garamond", serif;
+          font-size: clamp(26px, 4vw, 34px);
+          font-weight: 600;
+          margin: 0 0 8px;
+          color: var(--text-primary);
+        }
+        .tuff-pricing-subtitle {
+          font-size: 13.5px;
+          line-height: 1.55;
+          color: var(--text-secondary);
+          margin: 0 0 18px;
+        }
+        .tuff-pricing-subtitle code {
+          background: var(--bg-subtle);
+          color: var(--accent-strong);
+          padding: 1px 5px;
+          border-radius: 4px;
+          font-size: 12px;
+        }
+        .tuff-pricing-controls {
+          display: flex;
+          flex-wrap: wrap;
+          justify-content: center;
+          gap: 10px;
+        }
+        .tuff-pill-toggle {
+          display: inline-flex;
+          flex-wrap: wrap;
+          align-items: center;
+          gap: 4px;
+          padding: 4px;
+          border-radius: 9999px;
+          background: var(--bg-subtle);
+          border: 1px solid var(--border-subtle);
+          max-width: 100%;
+        }
+        .tuff-pill-btn {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          gap: 6px;
+          padding: 7px 13px;
+          font-size: 12.5px;
+          font-weight: 600;
+          border-radius: 9999px;
+          border: none;
+          cursor: pointer;
+          background: transparent;
+          color: var(--text-muted);
+          transition: all 200ms ease;
+          white-space: nowrap;
+        }
+        .tuff-pill-btn.is-active {
+          background: var(--bg-surface-elevated);
+          color: var(--text-primary);
+          box-shadow: var(--shadow-sm);
+        }
+        .tuff-save-badge {
+          font-size: 10px;
+          text-transform: uppercase;
+          font-weight: 700;
+          color: var(--success);
+          background: var(--success-bg);
+          padding: 2px 6px;
+          border-radius: 9999px;
+        }
+        .tuff-pricing-error {
+          margin: 0 auto 16px;
+          max-width: 680px;
+          padding: 12px 16px;
+          border-radius: 12px;
+          background: var(--danger-bg);
+          border: 1px solid var(--danger-border);
+          color: var(--danger);
+          font-size: 13px;
+          line-height: 1.5;
+          text-align: center;
+        }
+        .tuff-pricing-grid {
+          display: grid;
+          grid-template-columns: repeat(4, minmax(0, 1fr));
+          gap: 14px;
+          align-items: stretch;
+        }
+        .tuff-tier-card {
+          position: relative;
+          display: flex;
+          flex-direction: column;
+          justify-content: space-between;
+          border-radius: 16px;
+          padding: 20px 16px 16px;
+          background: var(--bg-surface);
+          border: 1px solid var(--border-subtle);
+          transition: border-color 180ms ease, box-shadow 180ms ease, transform 180ms ease;
+        }
+        .tuff-tier-card:hover {
+          border-color: var(--border-default);
+          box-shadow: var(--shadow-sm);
+        }
+        .tuff-tier-card.is-recommended {
+          border-color: var(--accent);
+          background: var(--bg-surface-elevated);
+          box-shadow: var(--shadow-md);
+        }
+        .tuff-tier-card.is-selected {
+          border-color: var(--accent-strong);
+        }
+        .tuff-tier-badge {
+          position: absolute;
+          top: -11px;
+          left: 16px;
+          display: inline-flex;
+          align-items: center;
+          gap: 4px;
+          padding: 3px 10px;
+          border-radius: 9999px;
+          font-size: 10px;
+          font-weight: 700;
+          letter-spacing: 0.08em;
+          text-transform: uppercase;
+          background: var(--accent-gradient);
+          color: var(--accent-contrast);
+          box-shadow: var(--shadow-sm);
+        }
+        .tuff-tier-top {
+          margin-bottom: 14px;
+        }
+        .tuff-tier-name {
+          font-family: "Cormorant Garamond", serif;
+          font-size: 22px;
+          font-weight: 600;
+          margin: 0 0 4px;
+          color: var(--text-primary);
+        }
+        .tuff-tier-tagline {
+          font-size: 12px;
+          color: var(--text-muted);
+          margin: 0 0 14px;
+          min-height: 32px;
+          line-height: 1.4;
+        }
+        .tuff-tier-price-row {
+          display: flex;
+          align-items: baseline;
+          gap: 4px;
+        }
+        .tuff-tier-price {
+          font-size: 32px;
+          font-weight: 600;
+          letter-spacing: -0.02em;
+          color: var(--text-primary);
+          line-height: 1;
+        }
+        .tuff-tier-period {
+          font-size: 12.5px;
+          color: var(--text-muted);
+        }
+        .tuff-tier-features {
+          list-style: none;
+          padding: 0;
+          margin: 0 0 18px;
+          display: flex;
+          flex-direction: column;
+          gap: 9px;
+          flex: 1;
+        }
+        .tuff-tier-feature {
+          display: flex;
+          align-items: flex-start;
+          gap: 8px;
+          font-size: 12.5px;
+          line-height: 1.45;
+          color: var(--text-secondary);
+        }
+        .tuff-tier-cta {
+          width: 100%;
+          min-height: 42px;
+          padding: 10px 14px;
+          border-radius: 10px;
+          font-size: 12.5px;
+          font-weight: 600;
+          letter-spacing: 0.06em;
+          text-transform: uppercase;
+          cursor: pointer;
+          transition: opacity 180ms ease, transform 180ms ease, background-color 180ms ease;
+          border: none;
+        }
+        .tuff-tier-cta:disabled {
+          opacity: 0.65;
+          cursor: wait;
+        }
+        .tuff-tier-cta.is-primary {
+          background: var(--accent-gradient);
+          color: var(--accent-contrast);
+        }
+        .tuff-tier-cta.is-primary:hover:not(:disabled) {
+          background: var(--accent-gradient-hover);
+        }
+        .tuff-tier-cta.is-secondary {
+          background: var(--bg-subtle-strong);
+          color: var(--text-primary);
+          border: 1px solid var(--border-default);
+        }
+        .tuff-tier-cta.is-secondary:hover:not(:disabled) {
+          background: var(--bg-surface-hover);
+        }
+        .tuff-tier-cta.is-ghost {
+          background: transparent;
+          color: var(--text-secondary);
+          border: 1px solid var(--border-subtle);
+        }
+        .tuff-tier-cta.is-ghost:hover:not(:disabled) {
+          background: var(--bg-subtle);
+          color: var(--text-primary);
+        }
+        .tuff-pricing-footer {
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          gap: 7px;
+          margin-top: 20px;
+          font-size: 12px;
+          color: var(--text-muted);
+          text-align: center;
+          line-height: 1.45;
+        }
+        @media (max-width: 960px) {
+          .tuff-pricing-grid {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+          }
+        }
+        @media (max-width: 560px) {
+          .tuff-pricing-header {
+            padding-left: 4px;
+            padding-right: 32px;
+          }
+          .tuff-pricing-grid {
+            grid-template-columns: 1fr;
+            gap: 16px;
+          }
+          .tuff-pill-toggle {
+            border-radius: 14px;
+            width: 100%;
+            justify-content: center;
+          }
+          .tuff-pill-btn {
+            flex: 1 1 auto;
+            font-size: 11.5px;
+            padding: 7px 10px;
+            white-space: normal;
+          }
+          .tuff-tier-tagline {
+            min-height: 0;
+          }
         }
       `,
         }}

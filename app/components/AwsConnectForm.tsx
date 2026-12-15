@@ -1,22 +1,31 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import styles from "@/app/src/main_page/page.module.css";
-import { api, devLog, extractErrorMessage, networkErrorMessage, isTuffCreditsExhausted, parseErrorDetail } from "@/app/lib/config";
+import {
+  api,
+  devLog,
+  extractErrorMessage,
+  isTuffCreditsExhausted,
+  networkErrorMessage,
+  parseErrorDetail,
+} from "@/app/lib/config";
 import { useAuth } from "@/app/context/AuthContext";
 import {
   clearCredentials,
+  getDevSessionKeys,
   getPreferredRegion,
-  isEncryptionConfigured,
-  loadCredentials,
-  saveCredentials,
+  loadAwsConnection,
+  saveAwsConnection,
+  setDevSessionKeys,
   setPreferredRegion,
-  validateCredentialInput,
+  validateDevKeysInput,
+  validateRoleArn,
 } from "@/app/lib/credentials";
-import type { Finding } from "@/app/lib/types";
+import type { AwsOnboardingData, Finding } from "@/app/lib/types";
 
 interface AwsConnectFormProps {
   onScanComplete: (
     findings: Finding[],
-    credentials: { accessKey: string; secretKey: string; region: string },
+    meta?: { region: string; roleArn?: string; useAi?: boolean },
   ) => void;
   onTokenLimit?: () => void;
   onCreditsChange?: (credits: number) => void;
@@ -44,30 +53,134 @@ export default function AwsConnectForm({
 }: AwsConnectFormProps) {
   const { user } = useAuth();
 
-  // Decrypt the stored credentials once, during the first render, and seed the
-  // form fields from them. This component only mounts after authentication has
-  // resolved on the client, so touching browser storage here is safe and
-  // avoids an extra render pass.
   const initial = useMemo(() => {
-    const stored = user ? loadCredentials(user.uid) : null;
+    const stored = user ? loadAwsConnection(user.uid) : null;
+    const devKeys = getDevSessionKeys();
     return {
-      accessKey: stored?.accessKey ?? "",
-      secretKey: stored?.secretKey ?? "",
-      region: stored?.region ?? getPreferredRegion(),
+      roleArn: stored?.roleArn ?? "",
+      accountAlias: stored?.accountAlias ?? "",
+      region: stored?.region ?? devKeys?.region ?? getPreferredRegion(),
+      devAccessKey: devKeys?.accessKey ?? "",
+      devSecretKey: devKeys?.secretKey ?? "",
     };
   }, [user]);
 
-  const [accessKey, setAccessKey] = useState(initial.accessKey);
-  const [secretKey, setSecretKey] = useState(initial.secretKey);
+  const [onboarding, setOnboarding] = useState<AwsOnboardingData | null>(null);
+  const [loadingOnboarding, setLoadingOnboarding] = useState(false);
+  const [roleArn, setRoleArn] = useState(initial.roleArn);
+  const [accountAlias, setAccountAlias] = useState(initial.accountAlias);
   const [region, setRegion] = useState(initial.region);
+  const [zeroAiMode, setZeroAiMode] = useState(false);
+
+  const [devAccessKey, setDevAccessKey] = useState(initial.devAccessKey);
+  const [devSecretKey, setDevSecretKey] = useState(initial.devSecretKey);
+  const [showDevFallback, setShowDevFallback] = useState(
+    Boolean(initial.devAccessKey),
+  );
+
   const [scanning, setScanning] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
-  const [generatingPolicy, setGeneratingPolicy] = useState(false);
-  const [policyJson, setPolicyJson] = useState<string | null>(null);
+  const [copiedField, setCopiedField] = useState<string | null>(null);
   const [showSlowNotice, setShowSlowNotice] = useState(false);
-  const [hasStoredCredentials, setHasStoredCredentials] = useState(Boolean(initial.accessKey));
+  const [hasStoredConnection, setHasStoredConnection] = useState(
+    Boolean(initial.roleArn || initial.devAccessKey),
+  );
   const abortRef = useRef<AbortController | null>(null);
+
+  const applyOnboardingData = useCallback(
+    (data: AwsOnboardingData) => {
+      setOnboarding(data);
+      if (!user) return;
+      const savedConn =
+        data.connections?.find((c) => c.is_default && c.role_arn) ||
+        data.connections?.find((c) => Boolean(c.role_arn));
+      if (savedConn?.role_arn && !loadAwsConnection(user.uid)) {
+        setRoleArn((prev) => prev || savedConn.role_arn);
+        setRegion(savedConn.region || getPreferredRegion());
+        if (savedConn.account_alias) {
+          setAccountAlias((prev) => prev || savedConn.account_alias || "");
+        }
+        saveAwsConnection(user.uid, {
+          roleArn: savedConn.role_arn,
+          region: savedConn.region || getPreferredRegion(),
+          accountAlias: savedConn.account_alias || undefined,
+        });
+        setHasStoredConnection(true);
+      }
+    },
+    [user],
+  );
+
+  const fetchOnboarding = useCallback(async () => {
+    if (!user) return;
+    setLoadingOnboarding(true);
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch(api.endpoints.awsOnboarding, {
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      if (!res.ok) {
+        setError(
+          await extractErrorMessage(
+            res,
+            "Could not load Cross-Account IAM Role onboarding details.",
+          ),
+        );
+        return;
+      }
+      const data = (await res.json()) as AwsOnboardingData;
+      applyOnboardingData(data);
+    } catch (err) {
+      devLog("Failed to load AWS onboarding data", err);
+      setError(networkErrorMessage());
+    } finally {
+      setLoadingOnboarding(false);
+    }
+  }, [user, applyOnboardingData]);
+
+  useEffect(() => {
+    if (!user) return;
+    let cancelled = false;
+
+    const loadInitialOnboarding = async () => {
+      try {
+        const token = await user.getIdToken();
+        if (cancelled) return;
+        const res = await fetch(api.endpoints.awsOnboarding, {
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+        });
+        if (cancelled) return;
+        if (!res.ok) {
+          setError(
+            await extractErrorMessage(
+              res,
+              "Could not load Cross-Account IAM Role onboarding details.",
+            ),
+          );
+          return;
+        }
+        const data = (await res.json()) as AwsOnboardingData;
+        if (!cancelled) applyOnboardingData(data);
+      } catch (err) {
+        if (!cancelled) {
+          devLog("Failed to load AWS onboarding data", err);
+          setError(networkErrorMessage());
+        }
+      }
+    };
+
+    void loadInitialOnboarding();
+    return () => {
+      cancelled = true;
+    };
+  }, [user, applyOnboardingData]);
 
   useEffect(() => {
     if (!scanning) return;
@@ -79,17 +192,79 @@ export default function AwsConnectForm({
   // applied to a dashboard the user has already navigated away from.
   useEffect(() => () => abortRef.current?.abort(), []);
 
-  const runScan = async () => {
+  const handleCopy = async (label: string, text: string) => {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedField(label);
+      setTimeout(() => {
+        setCopiedField((curr) => (curr === label ? null : curr));
+      }, 2200);
+    } catch {
+      setError("Clipboard permission denied. Copy the value manually.");
+    }
+  };
+
+  const handleAnalyzeResponse = async (
+    response: Response,
+    meta: { region: string; roleArn?: string; useAi: boolean },
+  ) => {
+    if (!response.ok) {
+      const bodyText = await response.text();
+      const detail = parseErrorDetail(bodyText);
+      // Only Tuff credit exhaustion opens Upgrade — never AI provider failures.
+      if (isTuffCreditsExhausted(response.status, detail) && onTokenLimit) {
+        onTokenLimit();
+        return;
+      }
+      let message = "Tuff could not analyse your AWS account.";
+      if (typeof detail === "string" && detail.trim()) {
+        message = detail;
+      } else if (detail && typeof detail === "object" && !Array.isArray(detail)) {
+        const nested = (detail as { message?: unknown }).message;
+        if (typeof nested === "string" && nested.trim()) message = nested;
+      } else if (bodyText.trim()) {
+        message = bodyText.slice(0, 300);
+      }
+      setError(message);
+      return;
+    }
+
+    const result = await response.json();
+    const findings: Finding[] = Array.isArray(result?.data) ? result.data : [];
+
+    if (typeof result?.credits_remaining === "number") {
+      onCreditsChange?.(result.credits_remaining);
+    }
+
+    const notes: string[] = [`Connected. ${findings.length} finding(s) returned.`];
+    if (result?.failed_regions?.length) {
+      notes.push(`Could not read: ${result.failed_regions.join(", ")}.`);
+    }
+    if (result?.deferred_count) {
+      notes.push(`${result.deferred_count} finding(s) need Pro for AI analysis.`);
+    }
+    setSuccess(notes.join(" "));
+
+    onScanComplete(findings, meta);
+  };
+
+  const runRoleScan = async (e: React.FormEvent) => {
+    e.preventDefault();
     if (!user) {
       setError("Please sign in again before connecting an AWS account.");
       return;
     }
 
-    const validationError = validateCredentialInput(accessKey, secretKey);
-    if (validationError) {
-      setError(validationError);
+    const roleError = validateRoleArn(roleArn);
+    if (roleError) {
+      setError(roleError);
       return;
     }
+
+    const trimmedArn = roleArn.trim();
+    const trimmedAlias = accountAlias.trim();
+    const useAi = !zeroAiMode;
 
     setShowSlowNotice(false);
     setScanning(true);
@@ -101,15 +276,96 @@ export default function AwsConnectForm({
 
     try {
       const token = await user.getIdToken();
-      // Encrypt once and reuse the same envelope for storage and for the
-      // request, so the browser never holds or transmits the raw secret.
-      const stored = saveCredentials(user.uid, {
-        accessKey: accessKey.trim(),
-        secretKey: secretKey.trim(),
+      const headers = {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      };
+
+      const connRes = await fetch(api.endpoints.awsConnection, {
+        method: "POST",
+        signal: controller.signal,
+        headers,
+        body: JSON.stringify({
+          role_arn: trimmedArn,
+          region,
+          account_alias: trimmedAlias || undefined,
+        }),
+      });
+
+      if (!connRes.ok) {
+        setError(
+          await extractErrorMessage(connRes, "Could not save AWS IAM Role connection."),
+        );
+        return;
+      }
+
+      saveAwsConnection(user.uid, {
+        roleArn: trimmedArn,
+        region,
+        accountAlias: trimmedAlias || undefined,
+      });
+      setPreferredRegion(region);
+      setHasStoredConnection(true);
+
+      const analyzeRes = await fetch(api.endpoints.analyze, {
+        method: "POST",
+        signal: controller.signal,
+        headers,
+        body: JSON.stringify({
+          role_arn: trimmedArn,
+          region,
+          use_ai: useAi,
+        }),
+      });
+
+      await handleAnalyzeResponse(analyzeRes, {
+        region,
+        roleArn: trimmedArn,
+        useAi,
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      devLog("AWS role scan failed", err);
+      setError(networkErrorMessage());
+    } finally {
+      setScanning(false);
+      abortRef.current = null;
+    }
+  };
+
+  const runDevKeysScan = async () => {
+    if (!user) {
+      setError("Please sign in again before connecting an AWS account.");
+      return;
+    }
+
+    const validationError = validateDevKeysInput(devAccessKey, devSecretKey);
+    if (validationError) {
+      setError(validationError);
+      return;
+    }
+
+    const trimmedAccess = devAccessKey.trim();
+    const trimmedSecret = devSecretKey.trim();
+    const useAi = !zeroAiMode;
+
+    setShowSlowNotice(false);
+    setScanning(true);
+    setError("");
+    setSuccess("");
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    try {
+      const token = await user.getIdToken();
+      setDevSessionKeys({
+        accessKey: trimmedAccess,
+        secretKey: trimmedSecret,
         region,
       });
-      setHasStoredCredentials(true);
       setPreferredRegion(region);
+      setHasStoredConnection(true);
 
       const response = await fetch(api.endpoints.analyze, {
         method: "POST",
@@ -119,57 +375,17 @@ export default function AwsConnectForm({
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          aws_access_key: stored.accessKey,
-          aws_secret_key: stored.secretKey,
+          aws_access_key: trimmedAccess,
+          aws_secret_key: trimmedSecret,
           region,
+          use_ai: useAi,
         }),
       });
 
-      if (!response.ok) {
-        const bodyText = await response.text();
-        const detail = parseErrorDetail(bodyText);
-        // Only Tuff credit exhaustion opens Upgrade — never AI provider failures.
-        if (isTuffCreditsExhausted(response.status, detail) && onTokenLimit) {
-          onTokenLimit();
-          return;
-        }
-        let message = "Tuff could not analyse your AWS account.";
-        if (typeof detail === "string" && detail.trim()) {
-          message = detail;
-        } else if (detail && typeof detail === "object" && !Array.isArray(detail)) {
-          const nested = (detail as { message?: unknown }).message;
-          if (typeof nested === "string" && nested.trim()) message = nested;
-        } else if (bodyText.trim()) {
-          message = bodyText.slice(0, 300);
-        }
-        setError(message);
-        return;
-      }
-
-      const result = await response.json();
-      const findings: Finding[] = Array.isArray(result?.data) ? result.data : [];
-
-      if (typeof result?.credits_remaining === "number") {
-        onCreditsChange?.(result.credits_remaining);
-      }
-
-      const notes: string[] = [`Connected. ${findings.length} finding(s) returned.`];
-      if (result?.failed_regions?.length) {
-        notes.push(`Could not read: ${result.failed_regions.join(", ")}.`);
-      }
-      if (result?.deferred_count) {
-        notes.push(`${result.deferred_count} finding(s) need Pro for AI analysis.`);
-      }
-      setSuccess(notes.join(" "));
-
-      onScanComplete(findings, {
-        accessKey: accessKey.trim(),
-        secretKey: secretKey.trim(),
-        region,
-      });
+      await handleAnalyzeResponse(response, { region, useAi });
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
-      devLog("AWS scan failed", err);
+      devLog("AWS dev keys scan failed", err);
       setError(networkErrorMessage());
     } finally {
       setScanning(false);
@@ -177,72 +393,25 @@ export default function AwsConnectForm({
     }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    await runScan();
-  };
-
   const handleDisconnect = () => {
     clearCredentials();
-    setAccessKey("");
-    setSecretKey("");
-    setHasStoredCredentials(false);
-    setSuccess("AWS credentials removed from this browser.");
+    setRoleArn("");
+    setAccountAlias("");
+    setDevAccessKey("");
+    setDevSecretKey("");
+    setHasStoredConnection(false);
+    setSuccess("AWS connection metadata and in-memory keys cleared.");
     setError("");
   };
 
-  const fetchIamPolicyJson = async (): Promise<string> => {
-    if (!user) {
-      throw new Error("Please sign in again to get the IAM policy.");
-    }
-    const token = await user.getIdToken();
-    const response = await fetch(api.endpoints.generateIAMPolicy, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-    });
-    if (!response.ok) {
-      throw new Error(await extractErrorMessage(response, "Could not generate the IAM policy."));
-    }
-    const result = await response.json();
-    return JSON.stringify(result.policy, null, 2);
-  };
-
-  const handleCopyIAMPolicy = async () => {
-    setGeneratingPolicy(true);
-    setError("");
-    setSuccess("");
-    try {
-      const json = policyJson || (await fetchIamPolicyJson());
-      setPolicyJson(json);
-      await navigator.clipboard.writeText(json);
-      setSuccess(
-        "IAM policy JSON copied. In AWS IAM → Users → your Tuff user → Add permissions → Create inline policy → JSON → paste → Next → Create.",
-      );
-    } catch (err) {
-      if (err instanceof Error && err.message) {
-        setError(err.message);
-      } else {
-        devLog("IAM policy copy failed", err);
-        setError(networkErrorMessage());
-      }
-    } finally {
-      setGeneratingPolicy(false);
-    }
-  };
-
-  const canScan = !scanning && accessKey.trim().length > 0 && secretKey.trim().length > 0;
+  const canRoleScan = !scanning && roleArn.trim().length > 0;
+  const canDevScan =
+    !scanning && devAccessKey.trim().length > 0 && devSecretKey.trim().length > 0;
 
   return (
     <div className={styles.awsCard}>
       {scanning && (
-        <div
-          role="status"
-          aria-live="polite"
-          className={styles.awsScanToast}
-        >
+        <div role="status" aria-live="polite" className={styles.awsScanToast}>
           <div className={styles.awsScanToastIcon}>{showSlowNotice ? "⚠️" : "⏳"}</div>
           <div>
             <p className={styles.awsScanToastTitle}>
@@ -253,7 +422,7 @@ export default function AwsConnectForm({
                 ? "Large accounts and all-region scans can take several minutes."
                 : region === "all"
                   ? "Reading every region — this usually takes 1-3 minutes."
-                  : "Reading CloudWatch metrics and resource configuration."}
+                  : "Assuming IAM role and reading CloudWatch metrics."}
             </p>
             <button
               type="button"
@@ -267,7 +436,7 @@ export default function AwsConnectForm({
       )}
 
       <h3 className={styles.awsTitle}>
-        Connect Target Cloud Environment
+        Cross-Account IAM Role Onboarding (sts:AssumeRole)
       </h3>
 
       {error && (
@@ -281,110 +450,240 @@ export default function AwsConnectForm({
         </p>
       )}
 
-      <form onSubmit={handleSubmit} className={styles.awsForm}>
-        <label htmlFor="aws-access-key" className={styles.awsLabel}>
-          AWS Access Key ID
+      <div className={styles.onboardingCard}>
+        <div className={styles.onboardingHeader}>
+          <div>
+            <p className={styles.onboardingStepTitle}>
+              1. Deploy the Read-Only Cross-Account IAM Role
+            </p>
+            <p className={styles.onboardingStepDesc}>
+              Tuff never stores long-lived AWS keys. Use the server-generated ExternalId
+              below to grant ephemeral <code>sts:AssumeRole</code> access.
+            </p>
+          </div>
+          {onboarding?.tuff_aws_account_id && (
+            <span className={styles.accountIdBadge}>
+              Tuff Account: {onboarding.tuff_aws_account_id}
+            </span>
+          )}
+        </div>
+
+        <div className={styles.externalIdGroup}>
+          <label htmlFor="tuff-external-id" className={styles.awsLabel}>
+            Server-Generated ExternalId (Read-Only)
+          </label>
+          <div className={styles.externalIdRow}>
+            <input
+              id="tuff-external-id"
+              type="text"
+              readOnly
+              value={
+                loadingOnboarding
+                  ? "Loading ExternalId…"
+                  : onboarding?.external_id || "Unavailable — retry loading"
+              }
+              onFocus={(e) => e.currentTarget.select()}
+              className={`${styles.awsInput} ${styles.externalIdInput}`}
+            />
+            <button
+              type="button"
+              disabled={!onboarding?.external_id}
+              onClick={() =>
+                handleCopy("external_id", onboarding?.external_id || "")
+              }
+              className={styles.copyChipBtn}
+            >
+              {copiedField === "external_id" ? "Copied ✓" : "Copy ExternalId"}
+            </button>
+          </div>
+        </div>
+
+        <div className={styles.onboardingLinksRow}>
+          {onboarding?.quick_create_url ? (
+            <a
+              href={onboarding.quick_create_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={styles.cfLinkBtn}
+            >
+              Launch CloudFormation Stack ↗
+            </a>
+          ) : (
+            <button
+              type="button"
+              onClick={fetchOnboarding}
+              disabled={loadingOnboarding}
+              className={styles.copyChipBtn}
+            >
+              {loadingOnboarding ? "Loading…" : "Reload Onboarding Stack"}
+            </button>
+          )}
+
+          <button
+            type="button"
+            disabled={!onboarding?.cloudformation_template}
+            onClick={() =>
+              handleCopy("cf_yaml", onboarding?.cloudformation_template || "")
+            }
+            className={styles.awsPolicyBtn}
+          >
+            {copiedField === "cf_yaml"
+              ? "CloudFormation YAML Copied ✓"
+              : "Copy CloudFormation YAML"}
+          </button>
+        </div>
+      </div>
+
+      <form onSubmit={runRoleScan} className={styles.awsForm}>
+        <label htmlFor="aws-role-arn" className={styles.awsLabel}>
+          2. IAM Role ARN
         </label>
         <input
-          id="aws-access-key"
+          id="aws-role-arn"
           type="text"
           autoComplete="off"
           spellCheck={false}
-          placeholder="AKIA..."
-          value={accessKey}
-          onChange={(e) => setAccessKey(e.target.value)}
+          placeholder="arn:aws:iam::123456789012:role/TuffAuditRole"
+          value={roleArn}
+          onChange={(e) => setRoleArn(e.target.value)}
           required
           className={styles.awsInput}
         />
 
-        <label htmlFor="aws-secret-key" className={styles.awsLabel}>
-          AWS Secret Access Key
-        </label>
-        <input
-          id="aws-secret-key"
-          type="password"
-          autoComplete="off"
-          spellCheck={false}
-          placeholder="••••••••••••••••••••"
-          value={secretKey}
-          onChange={(e) => setSecretKey(e.target.value)}
-          required
-          className={styles.awsInput}
-        />
+        <div className={styles.awsInlineFields}>
+          <div className={styles.awsFieldCol}>
+            <label htmlFor="aws-account-alias" className={styles.awsLabel}>
+              Account Alias (optional)
+            </label>
+            <input
+              id="aws-account-alias"
+              type="text"
+              autoComplete="off"
+              placeholder="e.g. prod-aws"
+              value={accountAlias}
+              onChange={(e) => setAccountAlias(e.target.value)}
+              className={styles.awsInput}
+            />
+          </div>
 
-        <label htmlFor="aws-region" className={styles.awsLabel}>
-          Region
+          <div className={styles.awsFieldCol}>
+            <label htmlFor="aws-region" className={styles.awsLabel}>
+              Region
+            </label>
+            <select
+              id="aws-region"
+              value={region}
+              onChange={(e) => {
+                setRegion(e.target.value);
+                setPreferredRegion(e.target.value);
+              }}
+              className={styles.awsInput}
+            >
+              {REGIONS.map((r) => (
+                <option key={r.value} value={r.value}>
+                  {r.label}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        <label className={styles.checkboxRow}>
+          <input
+            type="checkbox"
+            checked={zeroAiMode}
+            onChange={(e) => setZeroAiMode(e.target.checked)}
+            className={styles.checkboxInput}
+          />
+          <span>
+            Zero-AI Deterministic Mode (No external LLM calls — uses rule-based CLI &amp;
+            Terraform explanations only)
+          </span>
         </label>
-        <select
-          id="aws-region"
-          value={region}
-          onChange={(e) => setRegion(e.target.value)}
-          className={styles.awsInput}
-        >
-          {REGIONS.map((r) => (
-            <option key={r.value} value={r.value}>
-              {r.label}
-            </option>
-          ))}
-        </select>
 
         <button
           type="submit"
-          disabled={!canScan}
+          disabled={!canRoleScan}
           className={styles.awsSubmitBtn}
         >
-          {scanning ? "SCANNING..." : "CONNECT & SCAN →"}
+          {scanning ? "SCANNING..." : "Save Role & Run Scan →"}
         </button>
 
-        <button
-          type="button"
-          onClick={handleCopyIAMPolicy}
-          disabled={generatingPolicy}
-          className={styles.awsPolicyBtn}
-        >
-          {generatingPolicy ? "⟳ PREPARING…" : "COPY IAM POLICY JSON"}
-        </button>
-
-        {policyJson && (
-          <div className={styles.awsPolicyWrap}>
-            <div className={styles.awsPolicyHeader}>
-              <span className={styles.awsPolicyTitle}>
-                IAM policy JSON
-              </span>
-              <button
-                type="button"
-                onClick={() => setPolicyJson(null)}
-                aria-label="Close IAM policy preview"
-                className={styles.awsPolicyCloseBtn}
-              >
-                Close ✕
-              </button>
-            </div>
-            <textarea
-              readOnly
-              aria-label="IAM policy JSON"
-              value={policyJson}
-              onFocus={(e) => e.currentTarget.select()}
-              className={styles.awsPolicyTextarea}
-            />
-          </div>
-        )}
-
-        {hasStoredCredentials && (
+        {hasStoredConnection && (
           <button
             type="button"
             onClick={handleDisconnect}
             className={styles.awsDisconnectBtn}
           >
-            Disconnect & forget keys
+            Disconnect &amp; clear session connection
           </button>
         )}
       </form>
 
+      <div className={styles.devFallbackSection}>
+        <button
+          type="button"
+          onClick={() => setShowDevFallback((prev) => !prev)}
+          aria-expanded={showDevFallback}
+          className={styles.devFallbackToggle}
+        >
+          <span>Local Dev Fallback (In-Memory Temporary Keys)</span>
+          <span>{showDevFallback ? "▲ Hide" : "▼ Expand"}</span>
+        </button>
+
+        {showDevFallback && (
+          <div className={styles.devFallbackBody}>
+            <p className={styles.devFallbackNote}>
+              For local development without an IAM Role ARN only. Keys stay strictly in
+              process memory for this tab (never written to <code>sessionStorage</code> or{" "}
+              <code>localStorage</code>) and no client-side encryption key is used.
+            </p>
+
+            <div className={styles.awsForm}>
+              <label htmlFor="aws-dev-access-key" className={styles.awsLabel}>
+                Temporary AWS Access Key ID
+              </label>
+              <input
+                id="aws-dev-access-key"
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="AKIA... or ASIA..."
+                value={devAccessKey}
+                onChange={(e) => setDevAccessKey(e.target.value)}
+                className={styles.awsInput}
+              />
+
+              <label htmlFor="aws-dev-secret-key" className={styles.awsLabel}>
+                Temporary AWS Secret Access Key
+              </label>
+              <input
+                id="aws-dev-secret-key"
+                type="password"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="••••••••••••••••••••"
+                value={devSecretKey}
+                onChange={(e) => setDevSecretKey(e.target.value)}
+                className={styles.awsInput}
+              />
+
+              <button
+                type="button"
+                onClick={runDevKeysScan}
+                disabled={!canDevScan}
+                className={styles.copyChipBtn}
+              >
+                {scanning ? "SCANNING..." : "Scan with In-Memory Keys →"}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
       <p className={styles.awsFootnote}>
-        Keys are held only for this browser tab and are cleared when you sign out or close it.
-        {!isEncryptionConfigured && " Set NEXT_PUBLIC_ENCRYPTION_KEY to encrypt them at rest."} Use a
-        dedicated IAM user with the policy JSON above rather than your root credentials.
+        Non-secret connection metadata (Role ARN, region, alias) is scoped to your
+        browser tab and cleared automatically on sign-out.
       </p>
     </div>
   );

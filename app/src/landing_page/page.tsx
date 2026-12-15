@@ -156,8 +156,8 @@ export default function LandingPage() {
   useEffect(() => {
     if (!savingsCountRef.current) return;
     const el = savingsCountRef.current;
-    // EC2, EBS, S3, VPC and RDS.
-    const target = 5;
+    // EC2, EBS, S3, VPC, RDS, NAT Gateways, Elastic IPs, Snapshots, ELB, CloudWatch Logs.
+    const target = 10;
     let rafId = 0;
     const obs = new IntersectionObserver(
       ([e]) => {
@@ -184,9 +184,10 @@ export default function LandingPage() {
   useEffect(() => {
     if (!terminalRef.current) return;
     const lines = [
-      { t: 'dim', s: '# Tuff · Analysis Engine' },
+      { t: 'dim', s: '# Tuff · Zero-Custody FinOps Engine (uvx tuff-mcp · 7 tools)' },
       { t: '', s: '' },
-      { t: 'dim', s: '> Scanning EC2, EBS, S3, VPC and RDS...' },
+      { t: 'dim', s: '> sts:AssumeRole + ExternalId → ephemeral read-only session' },
+      { t: 'dim', s: '> Auditing EC2, EBS, S3, VPC, RDS, NAT GW, EIP, Snapshots, ELB & Logs...' },
       { t: '', s: '' },
       { t: 'green', s: '[SCAN]  CloudWatch — 14d CPU + NetworkIn window' },
       { t: 'green', s: '[COST]  c5.2xlarge  →  $0.340 / hr' },
@@ -197,16 +198,12 @@ export default function LandingPage() {
       { t: 'muted', s: '  Avg CPU  : 3.2%  over 14 days' },
       { t: 'sand', s: '  Status   : OVER-PROVISIONED  ⚠' },
       { t: '', s: '' },
-      { t: 'green', s: '[RECOMMENDATION]' },
-      { t: 'muted', s: '  Downsize    →  t3.large' },
-      { t: 'green', s: '  Savings     →  $174.24 / mo' },
+      { t: 'green', s: '[FIX-AS-A-PR · TERRAFORM & CLI DIFF]' },
+      { t: 'muted', s: '  - instance_type = "c5.2xlarge"' },
+      { t: 'green', s: '  + instance_type = "t3.large"   # saves $174.24/mo' },
+      { t: 'muted', s: '  aws ec2 modify-instance-attribute --instance-id i-0a1b2c3d4e' },
       { t: '', s: '' },
-      { t: 'green', s: '[ACTION GENERATED]' },
-      { t: 'muted', s: '  aws ec2 modify-instance-attribute \\' },
-      { t: 'muted', s: '    --instance-id i-0a1b2c3d4e \\' },
-      { t: 'muted', s: '    --instance-type {"Value":"t3.large"}' },
-      { t: '', s: '' },
-      { t: 'sand', s: '[STATUS] Awaiting your approval →' },
+      { t: 'sand', s: '[STATUS] Read-only default · Awaiting your approval →' },
     ];
 
     const colorMap: { [key: string]: string } = {
@@ -295,14 +292,15 @@ export default function LandingPage() {
 
       <div className="frame">
         <nav ref={navRef} className={`nav-bar ${isScrolled ? 'nav-scrolled' : ''}`}>
-          <Link href="/src/landing_page" className="logo fade-up d1">Tuff</Link>
-          <div className="nav-center fade-up d2">
+          <Link href="/src/landing_page" className="logo">Tuff</Link>
+          <div className="nav-center">
             <a href="#architecture">Architecture</a>
             <a href="#demo">Demo</a>
             <a href="#queue">Queue</a>
             <a href="#cta">Access</a>
+            <Link href="/security">Security</Link>
           </div>
-          <div className="nav-right fade-up d2">
+          <div className="nav-right">
             <ThemeToggle variant={isScrolled ? 'default' : 'overlay'} />
             <Link href="/src/login_page" className="pill">Request Access</Link>
             <button
@@ -324,6 +322,7 @@ export default function LandingPage() {
             <a href="#demo" onClick={() => setMobileMenuOpen(false)}>Demo</a>
             <a href="#queue" onClick={() => setMobileMenuOpen(false)}>Queue</a>
             <a href="#cta" onClick={() => setMobileMenuOpen(false)}>Access</a>
+            <Link href="/security" onClick={() => setMobileMenuOpen(false)}>Security</Link>
             <Link href="/src/login_page" className="mobile-nav-cta" onClick={() => setMobileMenuOpen(false)}>
               Request Access →
             </Link>
@@ -341,19 +340,19 @@ export default function LandingPage() {
               <em>idle</em> cloud.
             </h1>
             <p className="subtitle fade-up d4">
-              An agentic system that surfaces waste, reasons over real pricing, and hands you the
-              exact fix.
+              Zero-custody FinOps via sts:AssumeRole + ExternalId, a lean 7-tool local MCP
+              (uvx tuff-mcp), and Fix-as-a-PR Terraform &amp; CLI diffs.
             </p>
           </div>
 
           <div className="hero-bottom fade-up d5">
             <div className="hero-footnote">
-              Ingestion · Analysis<br />
-              Action · Interface
+              sts:AssumeRole · ExternalId<br />
+              uvx tuff-mcp · Fix-as-a-PR
             </div>
             <div className="hero-corner">
-              Human approval<br />
-              required on every action
+              Read-only by default<br />
+              Human approval on every mutation
             </div>
           </div>
         </section>
@@ -364,17 +363,22 @@ export default function LandingPage() {
         <div className="metrics">
           <div className="metric">
             <div className="metric-num" ref={savingsCountRef}>
-              5
+              10
             </div>
-            <div className="metric-label">Services audited</div>
+            <div className="metric-label">Services &amp; resources audited</div>
+            <div className="metric-sub">
+              EC2 · EBS · S3 · VPC · RDS · NAT Gateways · Elastic IPs · Snapshots · ELB · CloudWatch Logs
+            </div>
           </div>
           <div className="metric">
             <div className="metric-num">14d</div>
             <div className="metric-label">CloudWatch window</div>
+            <div className="metric-sub">Zero static IAM keys · sts:AssumeRole + ExternalId</div>
           </div>
           <div className="metric">
             <div className="metric-num">100%</div>
             <div className="metric-label">Actions need your approval</div>
+            <div className="metric-sub">Read-only uvx tuff-mcp default · Terraform/CLI PR diffs</div>
           </div>
         </div>
 
@@ -389,8 +393,9 @@ export default function LandingPage() {
               <div className="phase-n">01</div>
               <div className="phase-title">Ingestion</div>
               <div className="phase-desc">
-                Read-only boto3 calls pull resource configuration and 14 days of CloudWatch CPU and
-                network telemetry, in one region or across all of them.
+                Zero-custody sts:AssumeRole with per-tenant ExternalId runs read-only boto3 calls
+                across 10 AWS services &amp; resources (EC2, EBS, S3, VPC, RDS, NAT Gateways,
+                Elastic IPs, Snapshots, ELB, CloudWatch Logs).
               </div>
             </div>
             <div className="phase">
@@ -398,8 +403,8 @@ export default function LandingPage() {
               <div className="phase-n">02</div>
               <div className="phase-title">Analysis</div>
               <div className="phase-desc">
-                Deterministic rules decide what counts as idle, unattached or publicly exposed. A
-                language model then explains each finding in business terms.
+                Deterministic waste rules price idle capacity while Zero Data Retention (ZDR) LLM
+                routing pseudonymizes IDs, ARNs, and IPs—or runs in deterministic No-AI mode.
               </div>
             </div>
             <div className="phase">
@@ -407,8 +412,8 @@ export default function LandingPage() {
               <div className="phase-n">03</div>
               <div className="phase-title">Action</div>
               <div className="phase-desc">
-                Every fix — stop, resize, delete, block public access — is queued and never
-                auto-executed. Nothing changes until you approve it.
+                Generates Fix-as-a-PR Terraform HCL diffs and AWS CLI commands. Destructive fixes
+                are queued and never executed without explicit approval.
               </div>
             </div>
             <div className="phase">
@@ -416,8 +421,9 @@ export default function LandingPage() {
               <div className="phase-n">04</div>
               <div className="phase-title">Interface</div>
               <div className="phase-desc">
-                Next.js dashboard surfaces findings with wasted spend and reasoning. FastAPI
-                executes only on your approval.
+                Explore findings in the Next.js console or locally via the lean 7-tool{' '}
+                <code>uvx tuff-mcp</code> server (read-only by default; <code>--allow-write</code>{' '}
+                opt-in).
               </div>
             </div>
           </div>
@@ -539,7 +545,10 @@ export default function LandingPage() {
 
         <footer>
           <span className="f-logo">tuff</span>
-          <span className="f-stack">Made with ❤️ in India</span>
+          <div className="f-links">
+            <Link href="/security" className="f-link">Security</Link>
+            <span className="f-stack">Made with ❤️ in India</span>
+          </div>
           <span className="f-copy">© 2026 Tuff FinOps</span>
         </footer>
       </div>

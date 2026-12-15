@@ -7,6 +7,20 @@ interface ResourceScannerProps {
   onScanResourceType: (resourceType: string, regionOverride?: string) => void;
 }
 
+const RESOURCE_TYPES = [
+  { id: "ec2", title: "EC2 Instances", desc: "Find idle or underutilized instances" },
+  { id: "volume", title: "EBS Volumes", desc: "Detect unattached or unused volumes" },
+  { id: "s3", title: "S3 Buckets", desc: "Identify misconfigured or public buckets" },
+  { id: "vpc", title: "VPCs", desc: "Find unused VPCs and resources" },
+  { id: "rds", title: "RDS Databases", desc: "Detect idle database instances" },
+  { id: "nat", title: "NAT Gateways", desc: "Spot idle or zero-traffic NAT Gateways" },
+  { id: "eip", title: "Elastic IPs", desc: "Release unattached Elastic IP addresses" },
+  { id: "snapshot", title: "Aged Snapshots", desc: "Flag EBS snapshots older than 90 days" },
+  { id: "load_balancer", title: "Load Balancers", desc: "Detect idle ALB/NLB endpoints" },
+  { id: "log_group", title: "CloudWatch Logs", desc: "Find log groups with unbounded retention" },
+  { id: "all", title: "All Resources", desc: "Comprehensive infrastructure scan" },
+];
+
 export default function ResourceScanner({
   scanningResource,
   onScanResourceType,
@@ -15,15 +29,6 @@ export default function ResourceScanner({
   // renders after authentication resolves on the client, so reading browser
   // storage here cannot cause a hydration mismatch.
   const [selectedRegion, setSelectedRegion] = useState(getPreferredRegion);
-
-  const resourceTypes = [
-    { id: "ec2", title: "EC2 Instances", desc: "Find idle or underutilized instances" },
-    { id: "volume", title: "EBS Volumes", desc: "Detect unattached or unused volumes" },
-    { id: "s3", title: "S3 Buckets", desc: "Identify misconfigured or public buckets" },
-    { id: "vpc", title: "VPCs", desc: "Find unused VPCs and resources" },
-    { id: "rds", title: "RDS Databases", desc: "Detect idle database instances" },
-    { id: "all", title: "All Resources", desc: "Comprehensive infrastructure scan" },
-  ];
 
   return (
     <div className={styles.resourceCardsPanel}>
@@ -43,27 +48,23 @@ export default function ResourceScanner({
         >
           <option value="all">All Regions</option>
           <option value="us-east-1">US East (N. Virginia)</option>
+          <option value="us-east-2">US East (Ohio)</option>
           <option value="us-west-2">US West (Oregon)</option>
           <option value="eu-west-1">Europe (Ireland)</option>
+          <option value="eu-central-1">Europe (Frankfurt)</option>
           <option value="ap-southeast-1">Asia Pacific (Singapore)</option>
           <option value="ap-south-1">Asia Pacific (Mumbai)</option>
         </select>
       </div>
       <div className={styles.resourceCardsGrid}>
-        {resourceTypes.map((resource) => (
+        {RESOURCE_TYPES.map((resource) => (
           <button
             key={resource.id}
+            type="button"
             className={`${styles.resourceCard} ${
               scanningResource === resource.id ? styles.scanning : ""
             }`}
-            onClick={() =>
-              onScanResourceType(
-                resource.id === "all"
-                  ? "all"
-                  : resource.id.charAt(0).toUpperCase() + resource.id.slice(1),
-                selectedRegion
-              )
-            }
+            onClick={() => onScanResourceType(resource.id, selectedRegion)}
             disabled={scanningResource !== null}
           >
             <div className={styles.cardTitle}>{resource.title}</div>

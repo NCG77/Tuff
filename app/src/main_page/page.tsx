@@ -26,8 +26,9 @@ import {
 } from "lucide-react";
 import { api, devLog, devError, extractErrorMessage, networkErrorMessage, isTuffCreditsExhausted, parseErrorDetail } from "@/app/lib/config";
 import {
+  getDevSessionKeys,
   getPreferredRegion,
-  loadEncryptedCredentials,
+  loadAwsConnection,
   setPreferredRegion,
 } from "@/app/lib/credentials";
 import { sumSavings } from "@/app/lib/format";
@@ -103,6 +104,11 @@ function mapAlertConfigs(configs: Array<Record<string, unknown>> | undefined): A
  */
 function defaultActionFor(finding: Finding): string {
   const type = finding.type || "";
+  const lower = type.toLowerCase();
+  if (lower.includes("log")) return "set_log_retention";
+  if (lower.includes("elastic ip") || lower.includes("elastic_ip")) return "release_eip";
+  if (lower.includes("nat")) return "delete_nat_gateway";
+  if (lower.includes("snapshot")) return "delete_snapshot";
   if (type.includes("Volume")) return "delete_volume";
   if (type.includes("S3")) return "secure_s3";
   if (type.includes("Scaling")) return "scale_instance";
@@ -112,6 +118,29 @@ function defaultActionFor(finding: Finding): string {
   // Already stopped — terminate (after user confirms) rather than stop again.
   if (type.includes("Stopped")) return "delete_instance";
   return "stop_instance";
+}
+
+function matchesResourceCategory(findingType: string, category: string): boolean {
+  const lowerType = findingType.toLowerCase();
+  const lowerCat = category.toLowerCase();
+  if (lowerCat === "eip") {
+    return (
+      lowerType.includes("elastic ip") ||
+      lowerType.includes("elastic_ip") ||
+      lowerType.includes("eip")
+    );
+  }
+  if (lowerCat === "log_group") {
+    return (
+      lowerType.includes("log_group") ||
+      lowerType.includes("log retention") ||
+      lowerType.includes("cloudwatch")
+    );
+  }
+  if (lowerCat === "load_balancer") {
+    return lowerType.includes("load_balancer") || lowerType.includes("load balancer");
+  }
+  return lowerType.includes(lowerCat);
 }
 
 export default function MainPage() {
@@ -129,6 +158,7 @@ export default function MainPage() {
   const [scanningResource, setScanningResource] = useState<string | null>(null);
   const [actionHistory, setActionHistory] = useState<ActionRecord[]>([]);
   const [costTabScanned, setCostTabScanned] = useState(false);
+  const [useAi, setUseAi] = useState(true);
 
   const [tier, setTier] = useState<string>("free");
   const [credits, setCredits] = useState<number>(0);
@@ -442,9 +472,10 @@ export default function MainPage() {
   }, [notice]);
 
   const handleScanSuccess = useCallback(
-    (liveData: Finding[], credentials?: { region: string }) => {
+    (liveData: Finding[], meta?: { region: string; roleArn?: string; useAi?: boolean }) => {
       setFindings(liveData);
-      if (credentials?.region) setPreferredRegion(credentials.region);
+      if (meta?.region) setPreferredRegion(meta.region);
+      if (typeof meta?.useAi === "boolean") setUseAi(meta.useAi);
       setApproved(new Set());
       setDismissed(new Set());
       setSelectedFinding(liveData.length > 0 ? liveData[0] : null);
@@ -463,6 +494,7 @@ export default function MainPage() {
     uid: string,
     actionTypeOverride?: string,
     targetTypeOverride?: string,
+    dryRun?: boolean,
   ) => {
     const targetFinding = findings.find((f) => f.uid === uid);
     if (!targetFinding) return;
@@ -483,15 +515,21 @@ export default function MainPage() {
       return;
     }
 
-    // Credentials are read from the encrypted session store rather than from
-    // component state, so remediation keeps working after a page reload
-    // instead of silently sending placeholder keys to AWS.
-    const stored = loadEncryptedCredentials(user.uid);
-    if (!stored) {
+    const conn = loadAwsConnection(user.uid);
+    const devKeys = getDevSessionKeys();
+    if (!conn?.roleArn && !devKeys) {
       setError("Connect your AWS account before approving an action.");
       setShowAwsForm(true);
       return;
     }
+
+    const awsAuthPayload = conn?.roleArn
+      ? { role_arn: conn.roleArn }
+      : {
+          aws_access_key: devKeys!.accessKey,
+          aws_secret_key: devKeys!.secretKey,
+        };
+    const defaultRegion = conn?.region || devKeys?.region || getPreferredRegion();
 
     const actionType = actionTypeOverride || defaultActionFor(targetFinding);
     setError(null);
@@ -509,18 +547,18 @@ export default function MainPage() {
         method: "POST",
         headers,
         body: JSON.stringify({
-          aws_access_key: stored.accessKey,
-          aws_secret_key: stored.secretKey,
+          ...awsAuthPayload,
           region:
             targetFinding.region && targetFinding.region !== "global"
               ? targetFinding.region
-              : stored.region || getPreferredRegion(),
+              : defaultRegion,
           resource_id: targetFinding.id,
           action_type: actionType,
           target_type:
             actionType === "scale_instance"
               ? targetTypeOverride || targetFinding.metrics?.suggested_type || "t3.micro"
               : undefined,
+          dry_run: Boolean(dryRun),
         }),
       });
 
@@ -531,6 +569,16 @@ export default function MainPage() {
       }
 
       const result = await response.json();
+      if (dryRun) {
+        revertApproval();
+        setNotice(
+          result.message
+            ? `Dry-run preview: ${result.message}`
+            : "Dry-run preview succeeded (no AWS changes applied).",
+        );
+        return;
+      }
+
       setNotice(result.message || "Action completed.");
 
       try {
@@ -576,26 +624,35 @@ export default function MainPage() {
       return;
     }
 
-    const stored = loadEncryptedCredentials(user.uid);
-    if (!stored) {
+    const conn = loadAwsConnection(user.uid);
+    const devKeys = getDevSessionKeys();
+    if (!conn?.roleArn && !devKeys) {
       setError("Connect your AWS account first, then run a scan.");
       setShowAwsForm(true);
       return;
     }
 
+    const awsAuthPayload = conn?.roleArn
+      ? { role_arn: conn.roleArn }
+      : {
+          aws_access_key: devKeys!.accessKey,
+          aws_secret_key: devKeys!.secretKey,
+        };
+
     setScanningResource(resourceType);
     setError(null);
 
-    const targetRegion = regionOverride || stored.region || getPreferredRegion();
+    const targetRegion =
+      regionOverride || conn?.region || devKeys?.region || getPreferredRegion();
 
     try {
       const response = await fetch(api.endpoints.analyze, {
         method: "POST",
         headers,
         body: JSON.stringify({
-          aws_access_key: stored.accessKey,
-          aws_secret_key: stored.secretKey,
+          ...awsAuthPayload,
           region: targetRegion,
+          use_ai: useAi,
         }),
       });
 
@@ -637,14 +694,12 @@ export default function MainPage() {
 
       const all: Finding[] = data.data;
       if (resourceType === "all") {
-        handleScanSuccess(all, { region: targetRegion });
+        handleScanSuccess(all, { region: targetRegion, useAi });
         return;
       }
 
-      const filtered = all.filter((f) =>
-        f.type.toLowerCase().includes(resourceType.toLowerCase()),
-      );
-      handleScanSuccess(filtered, { region: targetRegion });
+      const filtered = all.filter((f) => matchesResourceCategory(f.type, resourceType));
+      handleScanSuccess(filtered, { region: targetRegion, useAi });
       if (filtered.length === 0 && all.length > 0) {
         // Previously the full result set was substituted here, which silently
         // showed unrelated resources under a specific resource filter.
@@ -769,8 +824,8 @@ export default function MainPage() {
   };
 
   const handleStartScan = () => {
-    if (!user || !loadEncryptedCredentials(user.uid)) {
-      setError("AWS credentials are not configured for this session. Connect your account first.");
+    if (!user || (!loadAwsConnection(user.uid)?.roleArn && !getDevSessionKeys())) {
+      setError("AWS connection is not configured for this session. Connect your account first.");
       setShowAwsForm(true);
       return;
     }
