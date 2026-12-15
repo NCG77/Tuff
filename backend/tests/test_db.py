@@ -2,10 +2,12 @@
 
 import os
 import sys
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
-from sqlalchemy.exc import OperationalError
+from sqlalchemy import create_engine
+from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.orm import sessionmaker
 
 _BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _BACKEND_DIR not in sys.path:
@@ -101,3 +103,103 @@ class TestInitDbRetries:
         redacted = db_module.redact_db_credentials(msg)
         assert "s3cr3tPass" not in redacted
         assert "postgresql://***:***@ep-1.neon.tech/db" in redacted
+
+
+class TestNewModelsAndRlsContext:
+    """Test AwsConnection, PaymentWebhookEvent, NotificationChannel models and RLS helper."""
+
+    @pytest.fixture
+    def memory_session(self):
+        eng = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+        db_module.Base.metadata.create_all(bind=eng)
+        SessionCls = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+        db = SessionCls()
+        try:
+            yield db
+        finally:
+            db.close()
+            eng.dispose()
+
+    def test_aws_connection_model_and_unique_external_id(self, memory_session):
+        conn = db_module.AwsConnection(
+            user_id="user-1",
+            external_id="ext-unique-1",
+            role_arn="arn:aws:iam::123456789012:role/TuffAuditRole",
+            region="us-west-2",
+            account_alias="prod",
+        )
+        memory_session.add(conn)
+        memory_session.commit()
+        memory_session.refresh(conn)
+
+        assert conn.id is not None
+        assert conn.is_default is True
+        assert conn.region == "us-west-2"
+
+        dup = db_module.AwsConnection(
+            user_id="user-2",
+            external_id="ext-unique-1",
+        )
+        memory_session.add(dup)
+        with pytest.raises(IntegrityError):
+            memory_session.commit()
+        memory_session.rollback()
+
+    def test_payment_webhook_event_model_and_idempotency_key(self, memory_session):
+        ev = db_module.PaymentWebhookEvent(
+            provider="dodo",
+            provider_event_id="evt_abc_123",
+            event_type="payment.succeeded",
+            user_id="user-1",
+            payload_hash="sha256hex",
+        )
+        memory_session.add(ev)
+        memory_session.commit()
+
+        fetched = (
+            memory_session.query(db_module.PaymentWebhookEvent)
+            .filter_by(provider_event_id="evt_abc_123")
+            .first()
+        )
+        assert fetched is not None
+        assert fetched.provider == "dodo"
+
+        dup = db_module.PaymentWebhookEvent(
+            provider="dodo",
+            provider_event_id="evt_abc_123",
+            event_type="payment.succeeded",
+            payload_hash="sha256hex",
+        )
+        memory_session.add(dup)
+        with pytest.raises(IntegrityError):
+            memory_session.commit()
+        memory_session.rollback()
+
+    def test_notification_channel_model(self, memory_session):
+        ch = db_module.NotificationChannel(
+            user_id="user-1",
+            channel_type="slack",
+            webhook_url="https://hooks.slack.com/services/T00/B00/XXX",
+        )
+        memory_session.add(ch)
+        memory_session.commit()
+        memory_session.refresh(ch)
+
+        assert ch.id is not None
+        assert ch.enabled is True
+        assert ch.channel_type == "slack"
+
+    def test_set_rls_user_context_noop_on_sqlite(self, memory_session):
+        # Should be a safe no-op on SQLite without raising
+        db_module.set_rls_user_context(memory_session, "user-sqlite-1")
+
+    def test_set_rls_user_context_executes_set_config_on_postgresql(self):
+        mock_db = MagicMock()
+        mock_db.bind = MagicMock()
+        mock_db.bind.dialect.name = "postgresql"
+
+        db_module.set_rls_user_context(mock_db, "user-pg-42")
+        mock_db.execute.assert_called_once()
+        sql_arg, params_arg = mock_db.execute.call_args[0]
+        assert "set_config('app.current_user_id'" in str(sql_arg)
+        assert params_arg == {"uid": "user-pg-42"}

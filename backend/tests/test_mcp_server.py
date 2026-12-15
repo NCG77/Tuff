@@ -7,6 +7,7 @@ import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
+from starlette.testclient import TestClient
 
 # Ensure backend directory is in python path
 _BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -16,19 +17,24 @@ if _BACKEND_DIR not in sys.path:
 from aws_engine import AWSEngine
 import mcp_server
 from mcp_server import (
+    BearerAuthMiddleware,
+    _current_tenant_id,
+    _ensure_http_auth_configured,
     _resolve_aws_engine,
-    tuff_audit_aws,
-    tuff_get_cost_waste_report,
-    tuff_get_security_risks,
-    tuff_explain_finding,
-    tuff_get_least_privilege_iam_policy,
-    tuff_get_scan_history,
-    tuff_remediate_resource,
-    get_iam_policy_resource,
+    _tenant_context_middleware,
     audit_cloud_costs,
     audit_security_hardening,
+    create_streamable_http_app,
+    get_iam_policy_resource,
     main,
     mcp,
+    tuff_audit_aws,
+    tuff_explain_finding,
+    tuff_get_cost_waste_report,
+    tuff_get_least_privilege_iam_policy,
+    tuff_get_scan_history,
+    tuff_get_security_risks,
+    tuff_remediate_resource,
 )
 
 
@@ -42,69 +48,79 @@ def mock_db_session():
 
 
 class TestResolveAWSEngine:
-    """Test resolution order and credential fallback for AWSEngine in MCP server."""
+    """Test resolution order for AWSEngine using IAM Role / ExternalId or ambient credentials."""
 
     @patch("mcp_server.AWSEngine")
-    def test_explicit_credentials_passed(self, mock_engine_cls):
+    def test_explicit_role_and_external_id_passed(self, mock_engine_cls):
         _resolve_aws_engine(
             region="us-west-2",
-            aws_access_key="EXPLICIT_KEY",
-            aws_secret_key="EXPLICIT_SECRET",
+            role_arn="arn:aws:iam::123456789012:role/TuffAuditRole",
+            external_id="ext-123",
         )
         mock_engine_cls.assert_called_once_with(
-            aws_access_key="EXPLICIT_KEY",
-            aws_secret_key="EXPLICIT_SECRET",
             region_name="us-west-2",
+            role_arn="arn:aws:iam::123456789012:role/TuffAuditRole",
+            external_id="ext-123",
+        )
+
+    @patch("mcp_server.AWSEngine")
+    def test_explicit_role_without_external_id(self, mock_engine_cls):
+        with patch.dict(os.environ, {"TUFF_AWS_EXTERNAL_ID": ""}, clear=False):
+            _resolve_aws_engine(
+                region="us-west-2",
+                role_arn="arn:aws:iam::123456789012:role/TuffAuditRole",
+                external_id="",
+            )
+        mock_engine_cls.assert_called_once_with(
+            region_name="us-west-2",
+            role_arn="arn:aws:iam::123456789012:role/TuffAuditRole",
         )
 
     @patch("mcp_server.AWSEngine")
     def test_environment_variables_fallback(self, mock_engine_cls):
         env = {
-            "AWS_ACCESS_KEY_ID": "ENV_KEY",
-            "AWS_SECRET_ACCESS_KEY": "ENV_SECRET",
             "AWS_REGION": "eu-central-1",
+            "TUFF_AWS_ROLE_ARN": "arn:aws:iam::123456789012:role/EnvRole",
+            "TUFF_AWS_EXTERNAL_ID": "env-ext-id",
         }
         with patch.dict(os.environ, env, clear=False):
-            _resolve_aws_engine(region="", aws_access_key="", aws_secret_key="")
+            _resolve_aws_engine(region="", role_arn="", external_id="")
 
         mock_engine_cls.assert_called_once_with(
-            aws_access_key="ENV_KEY",
-            aws_secret_key="ENV_SECRET",
             region_name="eu-central-1",
+            role_arn="arn:aws:iam::123456789012:role/EnvRole",
+            external_id="env-ext-id",
         )
 
     @patch("mcp_server.AWSEngine")
     def test_ambient_fallback_when_empty(self, mock_engine_cls):
-        env_to_remove = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION", "AWS_DEFAULT_REGION"]
-        with patch.dict(os.environ, {k: "" for k in env_to_remove}, clear=False):
-            _resolve_aws_engine(region="", aws_access_key="", aws_secret_key="")
+        env_to_clear = {
+            "AWS_REGION": "",
+            "AWS_DEFAULT_REGION": "",
+            "TUFF_AWS_ROLE_ARN": "",
+            "TUFF_AWS_EXTERNAL_ID": "",
+        }
+        with patch.dict(os.environ, env_to_clear, clear=False):
+            _resolve_aws_engine(region="", role_arn="", external_id="")
 
-        mock_engine_cls.assert_called_once_with(
-            aws_access_key=None,
-            aws_secret_key=None,
-            region_name="us-east-1",
-        )
+        mock_engine_cls.assert_called_once_with(region_name="us-east-1")
 
     @patch("mcp_server.AWSEngine")
     def test_default_region_fallback(self, mock_engine_cls):
         env = {
-            "AWS_ACCESS_KEY_ID": "",
-            "AWS_SECRET_ACCESS_KEY": "",
             "AWS_REGION": "",
             "AWS_DEFAULT_REGION": "ap-southeast-1",
+            "TUFF_AWS_ROLE_ARN": "",
+            "TUFF_AWS_EXTERNAL_ID": "",
         }
         with patch.dict(os.environ, env, clear=False):
-            _resolve_aws_engine(region="", aws_access_key="", aws_secret_key="")
+            _resolve_aws_engine(region="", role_arn="", external_id="")
 
-        mock_engine_cls.assert_called_once_with(
-            aws_access_key=None,
-            aws_secret_key=None,
-            region_name="ap-southeast-1",
-        )
+        mock_engine_cls.assert_called_once_with(region_name="ap-southeast-1")
 
 
 class TestMCPServerRegistrations:
-    """Test that all required tools, prompts, and resources are registered on the MCPServer."""
+    """Test tool registrations, ToolAnnotations, zero raw key parameters, and schema token budget."""
 
     def test_tools_registered(self):
         tools = asyncio.run(mcp.list_tools())
@@ -121,6 +137,42 @@ class TestMCPServerRegistrations:
         ]
         for expected in expected_tools:
             assert expected in tool_names, f"Tool {expected} not registered in MCP server"
+
+    def test_zero_raw_aws_key_parameters_on_all_tools(self):
+        tools = asyncio.run(mcp.list_tools())
+        assert len(tools) == 7
+        for tool in tools:
+            props = (tool.input_schema or {}).get("properties", {})
+            assert "aws_access_key" not in props, f"{tool.name} exposes aws_access_key"
+            assert "aws_secret_key" not in props, f"{tool.name} exposes aws_secret_key"
+
+    def test_tool_annotations_read_only_vs_destructive(self):
+        tools = {t.name: t for t in asyncio.run(mcp.list_tools())}
+
+        read_only_tools = [
+            "tuff_audit_aws",
+            "tuff_get_cost_waste_report",
+            "tuff_get_security_risks",
+            "tuff_explain_finding",
+            "tuff_get_least_privilege_iam_policy",
+            "tuff_get_scan_history",
+        ]
+        for name in read_only_tools:
+            ann = tools[name].annotations
+            assert ann is not None, f"{name} missing ToolAnnotations"
+            assert ann.read_only_hint is True, f"{name} should have readOnlyHint=True"
+            assert ann.destructive_hint is False, f"{name} should have destructiveHint=False"
+
+        remed_ann = tools["tuff_remediate_resource"].annotations
+        assert remed_ann is not None
+        assert remed_ann.read_only_hint is False
+        assert remed_ann.destructive_hint is True
+
+    def test_lean_schema_token_footprint(self):
+        tools = asyncio.run(mcp.list_tools())
+        serialized = json.dumps([t.model_dump(exclude_none=True) for t in tools])
+        estimated_tokens = len(serialized) / 4.0
+        assert estimated_tokens < 3000, f"Tool schemas too large: ~{estimated_tokens:.0f} tokens"
 
     def test_resources_registered(self):
         resources = asyncio.run(mcp.list_resources())
@@ -156,8 +208,12 @@ class TestMCPToolsInvocation:
         ]
         mock_engine.scan_rds.return_value = []
         mock_engine.scan_vpc.return_value = []
+        mock_engine.scan_nat_gateways.return_value = []
+        mock_engine.scan_elastic_ips.return_value = []
+        mock_engine.scan_aged_snapshots.return_value = []
+        mock_engine.scan_idle_load_balancers.return_value = []
+        mock_engine.scan_cloudwatch_logs.return_value = []
 
-        # DB session mock
         mock_db = MagicMock()
         mock_session_local.return_value = mock_db
 
@@ -184,11 +240,11 @@ class TestMCPToolsInvocation:
         mock_engine.scan_stopped_ec2.return_value = []
         mock_engine.scan_scaling_candidates.return_value = []
 
-        # Test EC2 only
         result_ec2 = tuff_audit_aws(region="us-east-1", services="ec2")
         mock_engine.scan_zombie_ec2.assert_called_once()
         mock_engine.scan_zombie_ebs.assert_not_called()
         mock_engine.scan_public_s3.assert_not_called()
+        mock_engine.scan_nat_gateways.assert_not_called()
         assert result_ec2["total_findings"] == 1
 
     @patch("mcp_server._resolve_aws_engine")
@@ -196,7 +252,6 @@ class TestMCPToolsInvocation:
         mock_engine = MagicMock()
         mock_resolve_engine.return_value = mock_engine
 
-        # Return duplicated finding
         dup = {"resource_id": "i-dup", "issue": "Duplicate Issue", "severity": "low", "estimated_monthly_savings": 10.0}
         mock_engine.scan_zombie_ec2.return_value = [dup, dup]
         mock_engine.scan_stopped_ec2.return_value = []
@@ -205,6 +260,11 @@ class TestMCPToolsInvocation:
         mock_engine.scan_public_s3.return_value = []
         mock_engine.scan_rds.return_value = []
         mock_engine.scan_vpc.return_value = []
+        mock_engine.scan_nat_gateways.return_value = []
+        mock_engine.scan_elastic_ips.return_value = []
+        mock_engine.scan_aged_snapshots.return_value = []
+        mock_engine.scan_idle_load_balancers.return_value = []
+        mock_engine.scan_cloudwatch_logs.return_value = []
 
         result = tuff_audit_aws(region="us-east-1", services="all")
         assert result["total_findings"] == 1
@@ -224,14 +284,17 @@ class TestMCPToolsInvocation:
         mock_engine = MagicMock(spec=AWSEngine)
         mock_resolve_engine.return_value = mock_engine
 
-        # Each service scan raises an exception
         mock_engine.scan_zombie_ec2.side_effect = Exception("EC2 error")
         mock_engine.scan_zombie_ebs.side_effect = Exception("EBS error")
         mock_engine.scan_public_s3.side_effect = Exception("S3 error")
         mock_engine.scan_rds.side_effect = Exception("RDS error")
         mock_engine.scan_vpc.side_effect = Exception("VPC error")
+        mock_engine.scan_nat_gateways.side_effect = Exception("NAT error")
+        mock_engine.scan_elastic_ips.side_effect = Exception("EIP error")
+        mock_engine.scan_aged_snapshots.side_effect = Exception("Snap error")
+        mock_engine.scan_idle_load_balancers.side_effect = Exception("ELB error")
+        mock_engine.scan_cloudwatch_logs.side_effect = Exception("Logs error")
 
-        # Audit should not crash; it logs warnings and returns empty findings
         result = tuff_audit_aws(region="us-east-1", services="all", include_global=True)
         assert result["total_findings"] == 0
         assert result["estimated_monthly_savings_usd"] == 0.0
@@ -254,6 +317,11 @@ class TestMCPToolsInvocation:
         mock_engine.scan_public_s3.return_value = [crit_finding]
         mock_engine.scan_rds.return_value = []
         mock_engine.scan_vpc.return_value = []
+        mock_engine.scan_nat_gateways.return_value = []
+        mock_engine.scan_elastic_ips.return_value = []
+        mock_engine.scan_aged_snapshots.return_value = []
+        mock_engine.scan_idle_load_balancers.return_value = []
+        mock_engine.scan_cloudwatch_logs.return_value = []
 
         with patch("mcp_server.ai_insights.ai_configured", return_value=True), \
              patch("mcp_server.ai_insights.explain_finding", return_value=({"root_cause": "AI Cause"}, "mock-model")):
@@ -277,11 +345,15 @@ class TestMCPToolsInvocation:
         mock_engine.scan_public_s3.return_value = [crit_finding]
         mock_engine.scan_rds.return_value = []
         mock_engine.scan_vpc.return_value = []
+        mock_engine.scan_nat_gateways.return_value = []
+        mock_engine.scan_elastic_ips.return_value = []
+        mock_engine.scan_aged_snapshots.return_value = []
+        mock_engine.scan_idle_load_balancers.return_value = []
+        mock_engine.scan_cloudwatch_logs.return_value = []
 
         with patch("mcp_server.ai_insights.ai_configured", return_value=True), \
              patch("mcp_server.ai_insights.explain_finding", side_effect=Exception("API limit")):
             result = tuff_audit_aws(region="us-east-1", explain_with_ai=True)
-            # Finding is preserved without ai_explanation
             assert "ai_explanation" not in result["findings"][0]
 
     @patch("mcp_server.tuff_audit_aws")
@@ -317,7 +389,7 @@ class TestMCPToolsInvocation:
                     "resource_id": "bucket-1",
                     "resource_type": "s3",
                     "issue": "Public Bucket",
-                    "estimated_monthly_savings": 0.0,  # Security only, no cost waste
+                    "estimated_monthly_savings": 0.0,
                 },
             ],
         }
@@ -327,8 +399,6 @@ class TestMCPToolsInvocation:
         assert report["total_wasteful_resources"] == 3
         assert report["total_monthly_waste_usd"] == 175.0
         assert report["total_annual_waste_usd"] == 2100.0
-
-        # Top waste opportunity should be sorted descending by savings
         assert report["top_waste_opportunities"][0]["resource_id"] == "i-2"
         assert report["top_waste_opportunities"][0]["estimated_monthly_savings"] == 100.0
         assert report["categories"]["ec2"]["count"] == 2
@@ -354,7 +424,7 @@ class TestMCPToolsInvocation:
         }
 
         risks = tuff_get_security_risks(region="us-east-1")
-        assert risks["total_security_issues"] == 3  # 1 critical, 1 high, 1 medium s3
+        assert risks["total_security_issues"] == 3
         assert risks["critical_count"] == 1
         assert risks["high_count"] == 1
         assert risks["medium_count"] == 1
@@ -379,6 +449,8 @@ class TestMCPToolsInvocation:
             )
             assert res["source"] == "tuff_ai_engine"
             assert res["analysis"]["root_cause"] == "AI Cause"
+            assert "aws_cli_command" in res["analysis"]
+            assert "terraform_diff" in res["analysis"]
 
     def test_tuff_explain_finding_heuristic_fallback_s3(self):
         with patch("mcp_server.ai_insights.ai_configured", return_value=False):
@@ -405,7 +477,6 @@ class TestMCPToolsInvocation:
 
     def test_tuff_explain_finding_heuristic_fallback_ec2_types(self):
         with patch("mcp_server.ai_insights.ai_configured", return_value=False):
-            # Stopped EC2
             res_stopped = tuff_explain_finding(
                 resource_id="i-stopped",
                 issue="Stopped Instance",
@@ -413,7 +484,6 @@ class TestMCPToolsInvocation:
             )
             assert "aws ec2 terminate-instances" in res_stopped["analysis"]["aws_cli_command"]
 
-            # Idle EC2
             res_idle = tuff_explain_finding(
                 resource_id="i-idle",
                 issue="Idle Instance",
@@ -421,7 +491,6 @@ class TestMCPToolsInvocation:
             )
             assert "aws ec2 stop-instances" in res_idle["analysis"]["aws_cli_command"]
 
-            # Over-provisioned EC2
             res_scaled = tuff_explain_finding(
                 resource_id="i-scaled",
                 issue="Over-provisioned Instance",
@@ -429,7 +498,6 @@ class TestMCPToolsInvocation:
             )
             assert "modify-instance-attribute" in res_scaled["analysis"]["aws_cli_command"]
 
-            # RDS
             res_rds = tuff_explain_finding(
                 resource_id="my-rds-db",
                 issue="Idle Database",
@@ -437,7 +505,6 @@ class TestMCPToolsInvocation:
             )
             assert "aws rds stop-db-instance" in res_rds["analysis"]["aws_cli_command"]
 
-            # VPC
             res_vpc = tuff_explain_finding(
                 resource_id="vpc-12345",
                 issue="Unused VPC",
@@ -445,7 +512,6 @@ class TestMCPToolsInvocation:
             )
             assert "aws ec2 delete-vpc" in res_vpc["analysis"]["aws_cli_command"]
 
-            # Generic / unknown
             res_gen = tuff_explain_finding(
                 resource_id="other-123",
                 issue="Other Issue",
@@ -454,7 +520,6 @@ class TestMCPToolsInvocation:
             assert "# Review resource other-123 in AWS Console" in res_gen["analysis"]["aws_cli_command"]
 
     def test_tuff_get_least_privilege_iam_policy(self):
-        # Read-only policy
         ro_policy = tuff_get_least_privilege_iam_policy(include_remediation=False)
         assert ro_policy["type"] == "read_only"
         statements = ro_policy["policy_json"]["Statement"]
@@ -463,7 +528,6 @@ class TestMCPToolsInvocation:
         assert "ec2:DescribeInstances" in statements[0]["Action"]
         assert "ec2:StopInstances" not in statements[0]["Action"]
 
-        # Read + remediation policy
         remed_policy = tuff_get_least_privilege_iam_policy(include_remediation=True)
         assert remed_policy["type"] == "read_and_remediation"
         remed_statements = remed_policy["policy_json"]["Statement"]
@@ -487,8 +551,9 @@ class TestMCPToolsInvocation:
         assert "ap-south-1" in sec_prompt
         assert "tuff_get_security_risks" in sec_prompt
 
+    @patch("mcp_server.set_rls_user_context")
     @patch("mcp_server.SessionLocal")
-    def test_tuff_get_scan_history(self, mock_session_local):
+    def test_tuff_get_scan_history(self, mock_session_local, mock_set_rls):
         mock_db = MagicMock()
         mock_session_local.return_value = mock_db
 
@@ -500,12 +565,24 @@ class TestMCPToolsInvocation:
         mock_log.status = "completed"
         mock_log.error_message = None
 
-        mock_db.query.return_value.order_by.return_value.limit.return_value.all.return_value = [mock_log]
+        query_mock = mock_db.query.return_value
+        filter_mock = query_mock.filter.return_value
+        filter_mock.order_by.return_value.limit.return_value.all.return_value = [mock_log]
 
-        history = tuff_get_scan_history(limit=5)
+        token = _current_tenant_id.set("tenant-xyz")
+        try:
+            history = tuff_get_scan_history(limit=5)
+        finally:
+            _current_tenant_id.reset(token)
+
         assert len(history) == 1
         assert history[0]["scan_id"] == "test-scan-123"
         assert history[0]["status"] == "completed"
+        mock_set_rls.assert_called_once_with(mock_db, "tenant-xyz")
+        query_mock.filter.assert_called_once()
+        filter_expr = query_mock.filter.call_args[0][0]
+        assert filter_expr.left.key == "user_id"
+        assert filter_expr.right.value == "tenant-xyz"
 
     @patch("mcp_server.SessionLocal")
     def test_tuff_get_scan_history_db_unreachable(self, mock_session_local):
@@ -515,34 +592,50 @@ class TestMCPToolsInvocation:
 
 
 class TestMCPRemediateResource:
-    """Test safety checks, dry-run validations, and live execution of tuff_remediate_resource."""
+    """Test safety checks, read-only gate, dry-run validations, and live execution."""
+
+    @patch("mcp_server._resolve_aws_engine")
+    def test_read_only_mode_blocks_live_execution_with_artifacts(self, mock_resolve_engine):
+        with patch.object(mcp_server, "ALLOW_WRITE", False):
+            res = tuff_remediate_resource("vol-123", "delete_volume", dry_run=False)
+
+        assert res["dry_run"] is False
+        assert res["status"] == "blocked_read_only"
+        assert "read-only mode" in res["message"]
+        assert "artifacts" in res
+        assert "aws ec2 delete-volume --volume-id vol-123" in res["artifacts"]["cli_command"]
+        assert "terraform_diff" in res["artifacts"]
+        mock_resolve_engine.assert_not_called()
 
     @patch("mcp_server._resolve_aws_engine")
     def test_dry_run_validations(self, mock_resolve_engine):
         mock_engine = MagicMock(spec=AWSEngine)
         mock_resolve_engine.return_value = mock_engine
 
-        # stop_instance dry run
         res_stop = tuff_remediate_resource("i-1", "stop_instance", dry_run=True)
         mock_engine.assert_instance_stoppable.assert_called_once_with("i-1")
         assert res_stop["dry_run"] is True
         assert res_stop["status"] == "validated"
+        assert "artifacts" in res_stop
 
-        # delete_volume dry run
         res_vol = tuff_remediate_resource("vol-1", "delete_volume", dry_run=True)
         mock_engine.assert_volume_deletable.assert_called_once_with("vol-1")
         assert res_vol["dry_run"] is True
         assert res_vol["status"] == "validated"
 
-        # delete_instance dry run
         res_inst = tuff_remediate_resource("i-2", "delete_instance", dry_run=True)
         mock_engine.assert_instance_terminable.assert_called_once_with("i-2")
         assert res_inst["status"] == "validated"
 
-        # stop_rds dry run
         res_rds = tuff_remediate_resource("db-1", "stop_rds", dry_run=True)
         mock_engine.assert_rds_stoppable.assert_called_once_with("db-1")
         assert res_rds["status"] == "validated"
+
+        res_logs_bad = tuff_remediate_resource(
+            "/aws/lambda/fn", "set_log_retention", dry_run=True, retention_days=0
+        )
+        assert res_logs_bad["status"] == "failed"
+        assert "positive" in res_logs_bad["error"]
 
     @patch("mcp_server._resolve_aws_engine")
     def test_live_execution_stop_instance(self, mock_resolve_engine):
@@ -551,7 +644,9 @@ class TestMCPRemediateResource:
         mock_ec2 = MagicMock()
         mock_engine.client.return_value = mock_ec2
 
-        res = tuff_remediate_resource("i-1", "stop_instance", dry_run=False)
+        with patch.object(mcp_server, "ALLOW_WRITE", True):
+            res = tuff_remediate_resource("i-1", "stop_instance", dry_run=False)
+
         mock_engine.assert_instance_stoppable.assert_called_once_with("i-1")
         mock_ec2.stop_instances.assert_called_once_with(InstanceIds=["i-1"])
         assert res["dry_run"] is False
@@ -559,17 +654,22 @@ class TestMCPRemediateResource:
         assert "Stopped idle EC2 instance" in res["message"]
 
     @patch("mcp_server._resolve_aws_engine")
-    def test_live_execution_delete_volume(self, mock_resolve_engine):
+    def test_live_execution_delete_volume_takes_safety_snapshot(self, mock_resolve_engine):
         mock_engine = MagicMock(spec=AWSEngine)
         mock_resolve_engine.return_value = mock_engine
+        mock_engine.snapshot_volume_before_delete.return_value = "snap-safety-999"
         mock_ec2 = MagicMock()
         mock_engine.client.return_value = mock_ec2
 
-        res = tuff_remediate_resource("vol-1", "delete_volume", dry_run=False)
+        with patch.object(mcp_server, "ALLOW_WRITE", True):
+            res = tuff_remediate_resource("vol-1", "delete_volume", dry_run=False)
+
         mock_engine.assert_volume_deletable.assert_called_once_with("vol-1")
+        mock_engine.snapshot_volume_before_delete.assert_called_once_with("vol-1")
         mock_ec2.delete_volume.assert_called_once_with(VolumeId="vol-1")
         assert res["status"] == "executed"
-        assert "Deleted unattached EBS volume" in res["message"]
+        assert res["snapshot_id"] == "snap-safety-999"
+        assert "snap-safety-999" in res["message"]
 
     @patch("mcp_server._resolve_aws_engine")
     def test_live_execution_secure_s3(self, mock_resolve_engine):
@@ -578,7 +678,9 @@ class TestMCPRemediateResource:
         mock_s3 = MagicMock()
         mock_engine.client.return_value = mock_s3
 
-        res = tuff_remediate_resource("my-bucket", "secure_s3", dry_run=False)
+        with patch.object(mcp_server, "ALLOW_WRITE", True):
+            res = tuff_remediate_resource("my-bucket", "secure_s3", dry_run=False)
+
         mock_s3.put_public_access_block.assert_called_once()
         assert res["status"] == "executed"
         assert "Enabled Public Access Block" in res["message"]
@@ -589,7 +691,9 @@ class TestMCPRemediateResource:
         mock_resolve_engine.return_value = mock_engine
         mock_engine.delete_vpc_safely.return_value = "VPC deleted"
 
-        res = tuff_remediate_resource("vpc-1", "delete_vpc", dry_run=False)
+        with patch.object(mcp_server, "ALLOW_WRITE", True):
+            res = tuff_remediate_resource("vpc-1", "delete_vpc", dry_run=False)
+
         mock_engine.delete_vpc_safely.assert_called_once_with("vpc-1")
         assert res["status"] == "executed"
 
@@ -600,7 +704,9 @@ class TestMCPRemediateResource:
         mock_ec2 = MagicMock()
         mock_engine.client.return_value = mock_ec2
 
-        res = tuff_remediate_resource("i-1", "scale_instance", dry_run=False, target_type="t3.small")
+        with patch.object(mcp_server, "ALLOW_WRITE", True):
+            res = tuff_remediate_resource("i-1", "scale_instance", dry_run=False, target_type="t3.small")
+
         mock_engine.assert_instance_stoppable.assert_called_once_with("i-1")
         mock_ec2.modify_instance_attribute.assert_called_once_with(
             InstanceId="i-1", InstanceType={"Value": "t3.small"}
@@ -614,7 +720,9 @@ class TestMCPRemediateResource:
         mock_ec2 = MagicMock()
         mock_engine.client.return_value = mock_ec2
 
-        res = tuff_remediate_resource("i-123", "delete_instance", dry_run=False)
+        with patch.object(mcp_server, "ALLOW_WRITE", True):
+            res = tuff_remediate_resource("i-123", "delete_instance", dry_run=False)
+
         mock_engine.assert_instance_terminable.assert_called_once_with("i-123")
         mock_ec2.terminate_instances.assert_called_once_with(InstanceIds=["i-123"])
         assert res["status"] == "executed"
@@ -626,10 +734,55 @@ class TestMCPRemediateResource:
         mock_rds = MagicMock()
         mock_engine.client.return_value = mock_rds
 
-        res = tuff_remediate_resource("db-test", "stop_rds", dry_run=False)
+        with patch.object(mcp_server, "ALLOW_WRITE", True):
+            res = tuff_remediate_resource("db-test", "stop_rds", dry_run=False)
+
         mock_engine.assert_rds_stoppable.assert_called_once_with("db-test")
         mock_rds.stop_db_instance.assert_called_once_with(DBInstanceIdentifier="db-test")
         assert res["status"] == "executed"
+
+    @patch("mcp_server._resolve_aws_engine")
+    def test_live_execution_set_log_retention(self, mock_resolve_engine):
+        mock_engine = MagicMock(spec=AWSEngine)
+        mock_resolve_engine.return_value = mock_engine
+        mock_engine.set_log_group_retention.return_value = "Set retention policy to 14 days."
+
+        with patch.object(mcp_server, "ALLOW_WRITE", True):
+            res = tuff_remediate_resource(
+                "/aws/lambda/app", "set_log_retention", dry_run=False, retention_days=14
+            )
+
+        mock_engine.set_log_group_retention.assert_called_once_with(
+            "/aws/lambda/app", retention_days=14
+        )
+        assert res["status"] == "executed"
+        assert "14 days" in res["message"]
+
+    @patch("mcp_server._resolve_aws_engine")
+    def test_live_execution_release_eip(self, mock_resolve_engine):
+        mock_engine = MagicMock(spec=AWSEngine)
+        mock_resolve_engine.return_value = mock_engine
+        mock_engine.release_elastic_ip.return_value = "Released Elastic IP eipalloc-123."
+
+        with patch.object(mcp_server, "ALLOW_WRITE", True):
+            res = tuff_remediate_resource("eipalloc-123", "release_eip", dry_run=False)
+
+        mock_engine.release_elastic_ip.assert_called_once_with("eipalloc-123")
+        assert res["status"] == "executed"
+        assert "eipalloc-123" in res["message"]
+
+    @patch("mcp_server._resolve_aws_engine")
+    def test_live_execution_delete_nat_gateway(self, mock_resolve_engine):
+        mock_engine = MagicMock(spec=AWSEngine)
+        mock_resolve_engine.return_value = mock_engine
+        mock_engine.delete_nat_gateway.return_value = "Initiated deletion of NAT Gateway nat-123."
+
+        with patch.object(mcp_server, "ALLOW_WRITE", True):
+            res = tuff_remediate_resource("nat-123", "delete_nat_gateway", dry_run=False)
+
+        mock_engine.delete_nat_gateway.assert_called_once_with("nat-123")
+        assert res["status"] == "executed"
+        assert "nat-123" in res["message"]
 
     @patch("mcp_server._resolve_aws_engine")
     def test_dry_run_delete_vpc_validations(self, mock_resolve_engine):
@@ -638,12 +791,10 @@ class TestMCPRemediateResource:
         mock_ec2 = MagicMock()
         mock_engine.client.return_value = mock_ec2
 
-        # VPC exists
         mock_ec2.describe_vpcs.return_value = {"Vpcs": [{"VpcId": "vpc-1"}]}
         res = tuff_remediate_resource("vpc-1", "delete_vpc", dry_run=True)
         assert res["status"] == "validated"
 
-        # VPC does not exist
         mock_ec2.describe_vpcs.return_value = {"Vpcs": []}
         res_fail = tuff_remediate_resource("vpc-missing", "delete_vpc", dry_run=True)
         assert res_fail["status"] == "failed"
@@ -656,7 +807,8 @@ class TestMCPRemediateResource:
         mock_ec2 = MagicMock()
         mock_engine.client.return_value = mock_ec2
 
-        with patch("mcp_server.SessionLocal", side_effect=Exception("DB write error")):
+        with patch.object(mcp_server, "ALLOW_WRITE", True), \
+             patch("mcp_server.SessionLocal", side_effect=Exception("DB write error")):
             res = tuff_remediate_resource("i-1", "stop_instance", dry_run=False)
             assert res["status"] == "executed"
 
@@ -670,6 +822,93 @@ class TestMCPRemediateResource:
         assert "Unsupported action_type" in res["error"]
 
 
+class TestMCPStreamableHttpAuth:
+    """Test Bearer authentication and tenant propagation for streamable-http transport."""
+
+    def test_ensure_http_auth_configured_fails_closed(self):
+        with patch.dict(
+            os.environ,
+            {"TUFF_MCP_BEARER_TOKEN": "", "FIREBASE_PROJECT_ID": ""},
+            clear=False,
+        ):
+            with pytest.raises(RuntimeError, match="streamable-http transport requires authentication"):
+                _ensure_http_auth_configured()
+
+    def test_bearer_auth_middleware_rejects_unauthenticated_and_propagates_tenant(self):
+        observed_tenants = []
+
+        async def downstream_app(scope, receive, send):
+            observed_tenants.append((_current_tenant_id.get(), scope["state"].get("tuff_uid")))
+            body = json.dumps({"tenant": _current_tenant_id.get()}).encode("utf-8")
+            await send({
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                ],
+            })
+            await send({"type": "http.response.body", "body": body})
+
+        protected_app = BearerAuthMiddleware(downstream_app)
+        http_client = TestClient(protected_app)
+
+        with patch("security.FIREBASE_PROJECT_ID", ""), patch.dict(
+            os.environ,
+            {
+                "TUFF_MCP_BEARER_TOKEN": "super-secret-mcp-token",
+                "TUFF_MCP_USER_ID": "tenant-mcp-42",
+                "FIREBASE_PROJECT_ID": "",
+            },
+            clear=False,
+        ):
+            # Missing header -> 401
+            unauth_resp = http_client.get("/mcp")
+            assert unauth_resp.status_code == 401
+            assert unauth_resp.headers.get("www-authenticate") == "Bearer"
+
+            # Wrong token -> 401
+            bad_resp = http_client.get("/mcp", headers={"Authorization": "Bearer wrong-token"})
+            assert bad_resp.status_code == 401
+
+            # Valid token -> 200 and tenant propagated
+            ok_resp = http_client.get(
+                "/mcp", headers={"Authorization": "Bearer super-secret-mcp-token"}
+            )
+            assert ok_resp.status_code == 200
+            assert ok_resp.json()["tenant"] == "tenant-mcp-42"
+
+        assert observed_tenants == [("tenant-mcp-42", "tenant-mcp-42")]
+        assert _current_tenant_id.get() == "local_stdio_user"
+
+    def test_create_streamable_http_app_wraps_with_bearer_middleware(self):
+        with patch.dict(
+            os.environ,
+            {"TUFF_MCP_BEARER_TOKEN": "mcp-ci-token", "TUFF_MCP_USER_ID": "ci-tenant"},
+            clear=False,
+        ):
+            asgi_app = create_streamable_http_app(host="127.0.0.1")
+
+        assert isinstance(asgi_app, BearerAuthMiddleware)
+        http_client = TestClient(asgi_app)
+        unauth = http_client.post("/mcp", json={})
+        assert unauth.status_code == 401
+
+    def test_tenant_context_middleware_propagates_request_state_uid(self):
+        seen = []
+
+        async def _call_next(_ctx):
+            seen.append(_current_tenant_id.get())
+            return "ok"
+
+        ctx = MagicMock()
+        ctx.request.state.tuff_uid = "firebase-user-99"
+        result = asyncio.run(_tenant_context_middleware(ctx, _call_next))
+        assert result == "ok"
+        assert seen == ["firebase-user-99"]
+        assert _current_tenant_id.get() == "local_stdio_user"
+
+
 class TestMCPMainEntrypoint:
     """Test CLI arguments handling for running MCP server."""
 
@@ -679,8 +918,12 @@ class TestMCPMainEntrypoint:
             main()
             mock_mcp_run.assert_called_once_with(transport="stdio")
 
-    @patch.object(mcp, "run")
-    def test_main_sse_transport(self, mock_mcp_run):
+    def test_main_sse_transport_rejected(self):
         with patch.object(sys, "argv", ["mcp_server.py", "--transport", "sse", "--port", "9000"]):
-            main()
-            mock_mcp_run.assert_called_once_with(transport="sse", port=9000)
+            with pytest.raises(ValueError, match="Legacy unauthenticated 'sse' transport has been removed"):
+                main()
+
+    def test_main_unsupported_transport_rejected(self):
+        with patch.object(sys, "argv", ["mcp_server.py", "--transport", "websocket"]):
+            with pytest.raises(ValueError, match="Unsupported transport"):
+                main()

@@ -1,6 +1,8 @@
 """Unit tests for backend security primitives: credential decryption, token caching, SNS validation, and rate limiting."""
 
 import base64
+import hashlib
+import hmac
 import os
 import sys
 import time
@@ -23,6 +25,10 @@ from security import (
     decrypt_credential,
     is_trusted_sns_url,
     SlidingWindowLimiter,
+    validate_startup_security,
+    verify_dodo_webhook_signature,
+    verify_mcp_bearer_token,
+    verify_razorpay_webhook_signature,
 )
 
 
@@ -133,3 +139,117 @@ class TestSlidingWindowLimiter:
         retry_after = limiter.check("user-blocked", limit=2, window_seconds=60)
         assert retry_after is not None
         assert retry_after > 0
+
+
+class TestPaymentWebhookSignatures:
+    """Test Dodo Standard Webhooks and Razorpay HMAC-SHA256 signature verification."""
+
+    def test_verify_dodo_webhook_signature_whsec_valid_and_invalid(self):
+        raw_secret = b"super_secret_dodo_signing_key_32b"
+        secret = "whsec_" + base64.b64encode(raw_secret).decode("ascii")
+        payload = b'{"type":"payment.succeeded","data":{"id":"pay_1"}}'
+        webhook_id = "msg_12345"
+        ts = str(int(time.time()))
+
+        signed_content = f"{webhook_id}.{ts}.{payload.decode('utf-8')}".encode("utf-8")
+        expected_b64 = base64.b64encode(
+            hmac.new(raw_secret, signed_content, hashlib.sha256).digest()
+        ).decode("ascii")
+
+        assert verify_dodo_webhook_signature(
+            payload, webhook_id, ts, f"v1,{expected_b64}", secret
+        ) is True
+
+        # Multiple space-separated signatures (key rotation)
+        assert verify_dodo_webhook_signature(
+            payload, webhook_id, ts, f"v1,invalid== v1,{expected_b64}", secret
+        ) is True
+
+        # Wrong signature rejected
+        assert verify_dodo_webhook_signature(
+            payload, webhook_id, ts, "v1,wrongsig==", secret
+        ) is False
+
+        # Expired timestamp rejected
+        stale_ts = str(int(time.time()) - 1000)
+        assert verify_dodo_webhook_signature(
+            payload, webhook_id, stale_ts, f"v1,{expected_b64}", secret, tolerance_seconds=300
+        ) is False
+
+        # Missing fields rejected
+        assert verify_dodo_webhook_signature(payload, "", ts, f"v1,{expected_b64}", secret) is False
+
+    def test_verify_dodo_webhook_signature_raw_secret(self):
+        secret = "plain-webhook-secret"
+        payload = b'{"event":"test"}'
+        webhook_id = "msg_raw_1"
+        ts = str(int(time.time()))
+        signed_content = f"{webhook_id}.{ts}.{payload.decode('utf-8')}".encode("utf-8")
+        sig = base64.b64encode(
+            hmac.new(secret.encode("utf-8"), signed_content, hashlib.sha256).digest()
+        ).decode("ascii")
+
+        assert verify_dodo_webhook_signature(payload, webhook_id, ts, f"v1,{sig}", secret) is True
+
+    def test_verify_razorpay_webhook_signature(self):
+        secret = "rzp_live_webhook_secret"
+        payload = b'{"event":"payment.captured"}'
+        expected = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+
+        assert verify_razorpay_webhook_signature(payload, expected, secret) is True
+        assert verify_razorpay_webhook_signature(payload, expected.upper(), secret) is True
+        assert verify_razorpay_webhook_signature(payload, "deadbeef", secret) is False
+        assert verify_razorpay_webhook_signature(payload, "", secret) is False
+
+
+class TestStartupSecurityAndMCPAuth:
+    """Test fail-closed startup validation and MCP Bearer token verification."""
+
+    def test_validate_startup_security_noop_in_development(self):
+        with patch.object(security, "IS_PRODUCTION", False), \
+             patch.object(security, "FIREBASE_PROJECT_ID", ""):
+            validate_startup_security()
+
+    def test_validate_startup_security_rejects_missing_firebase_in_prod(self):
+        with patch.object(security, "IS_PRODUCTION", True), \
+             patch.object(security, "FIREBASE_PROJECT_ID", "your_project_id"):
+            with pytest.raises(RuntimeError, match="FIREBASE_PROJECT_ID"):
+                validate_startup_security()
+
+    def test_validate_startup_security_rejects_sqlite_in_prod(self, monkeypatch):
+        monkeypatch.setenv("DATABASE_URL", "sqlite:///./tuff_local.db")
+        with patch.object(security, "IS_PRODUCTION", True), \
+             patch.object(security, "FIREBASE_PROJECT_ID", "tuff-prod-app"):
+            with pytest.raises(RuntimeError, match="DATABASE_URL"):
+                validate_startup_security()
+
+    def test_validate_startup_security_passes_in_prod_when_configured(self, monkeypatch):
+        monkeypatch.setenv("DATABASE_URL", "postgresql://user:pass@ep-1.neon.tech/db?sslmode=require")
+        with patch.object(security, "IS_PRODUCTION", True), \
+             patch.object(security, "FIREBASE_PROJECT_ID", "tuff-prod-app"):
+            validate_startup_security()
+
+    def test_verify_mcp_bearer_token_static_and_failures(self, monkeypatch):
+        monkeypatch.setenv("TUFF_MCP_BEARER_TOKEN", "ci-secret-token")
+        monkeypatch.setenv("TUFF_MCP_USER_ID", "ci-user-1")
+
+        with pytest.raises(ValueError, match="Missing Authorization"):
+            verify_mcp_bearer_token("")
+
+        with pytest.raises(ValueError, match="Bearer scheme"):
+            verify_mcp_bearer_token("Basic abc123")
+
+        claims = verify_mcp_bearer_token("Bearer ci-secret-token")
+        assert claims == {"uid": "ci-user-1", "auth_type": "mcp_bearer"}
+
+        with patch.object(security, "FIREBASE_PROJECT_ID", ""):
+            with pytest.raises(ValueError, match="Invalid MCP bearer token"):
+                verify_mcp_bearer_token("Bearer wrong-token")
+
+    def test_verify_mcp_bearer_token_falls_back_to_firebase(self, monkeypatch):
+        monkeypatch.setenv("TUFF_MCP_BEARER_TOKEN", "")
+        with patch.object(security, "FIREBASE_PROJECT_ID", "tuff-proj"), \
+             patch.object(security, "_verify_firebase_token", return_value={"uid": "fb-uid-1"}) as mock_verify:
+            claims = verify_mcp_bearer_token("Bearer firebase.jwt.token")
+        assert claims["uid"] == "fb-uid-1"
+        mock_verify.assert_called_once_with("firebase.jwt.token")

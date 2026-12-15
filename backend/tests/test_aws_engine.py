@@ -1,5 +1,6 @@
 """Unit tests for AWSEngine and AWS cost/security optimization engine."""
 
+import json
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -15,6 +16,7 @@ if _BACKEND_DIR not in sys.path:
 
 from aws_engine import (
     AWSEngine,
+    generate_remediation_artifacts,
     _monthly_ec2_cost,
     _monthly_rds_cost,
     _monthly_ebs_cost,
@@ -76,6 +78,66 @@ class TestAWSEngineInitialization:
 
         mock_session_inst.client.assert_called_once_with("ec2", config=engine._client_config)
         assert client == mock_session_inst.client.return_value
+
+    @patch("aws_engine.boto3.Session")
+    @patch("aws_engine.boto3.client")
+    def test_init_with_role_arn_and_external_id(self, mock_boto_client, mock_session_cls):
+        """When role_arn is provided, AWSEngine calls sts:AssumeRole with ExternalId."""
+        mock_sts = MagicMock()
+        mock_sts.assume_role.return_value = {
+            "Credentials": {
+                "AccessKeyId": "ASIA_TEMP_KEY",
+                "SecretAccessKey": "TEMP_SECRET",
+                "SessionToken": "TEMP_TOKEN",
+            }
+        }
+        mock_boto_client.return_value = mock_sts
+
+        engine = AWSEngine(
+            region="us-west-2",
+            role_arn="arn:aws:iam::123456789012:role/TuffAuditRole",
+            external_id="ext-id-xyz",
+            session_name="tuff-test-session",
+        )
+
+        mock_boto_client.assert_called_once_with(
+            "sts", region_name="us-west-2", config=engine._client_config
+        )
+        mock_sts.assume_role.assert_called_once_with(
+            RoleArn="arn:aws:iam::123456789012:role/TuffAuditRole",
+            RoleSessionName="tuff-test-session",
+            DurationSeconds=900,
+            ExternalId="ext-id-xyz",
+        )
+        mock_session_cls.assert_called_once_with(
+            aws_access_key_id="ASIA_TEMP_KEY",
+            aws_secret_access_key="TEMP_SECRET",
+            aws_session_token="TEMP_TOKEN",
+            region_name="us-west-2",
+        )
+        assert engine.role_arn == "arn:aws:iam::123456789012:role/TuffAuditRole"
+        assert engine.external_id == "ext-id-xyz"
+
+    @patch("aws_engine.boto3.Session")
+    @patch("aws_engine.boto3.client")
+    def test_init_with_role_arn_without_external_id(self, mock_boto_client, mock_session_cls):
+        mock_sts = MagicMock()
+        mock_sts.assume_role.return_value = {
+            "Credentials": {
+                "AccessKeyId": "ASIA_TEMP",
+                "SecretAccessKey": "TEMP_SEC",
+                "SessionToken": "TEMP_TOK",
+            }
+        }
+        mock_boto_client.return_value = mock_sts
+
+        AWSEngine(
+            region="eu-west-1",
+            role_arn="arn:aws:iam::123456789012:role/NoExtRole",
+        )
+        assume_kwargs = mock_sts.assume_role.call_args.kwargs
+        assert "ExternalId" not in assume_kwargs
+        assert assume_kwargs["RoleArn"] == "arn:aws:iam::123456789012:role/NoExtRole"
 
 
 class TestCostHelpers:
@@ -581,3 +643,350 @@ class TestAWSEngineAssertions:
         msg = mock_engine.delete_vpc_safely("vpc-custom")
         assert "Ordered VPC cleanup complete" in msg
         mock_ec2.delete_vpc.assert_called_once_with(VpcId="vpc-custom")
+
+
+class TestExtendedScannersAndRemediation:
+    """Test extended FinOps scanners, pre-delete snapshots, artifact generation, and CloudTrail IAM."""
+
+    @pytest.fixture
+    def mock_engine(self):
+        with patch("aws_engine.boto3.Session"):
+            return AWSEngine(region="us-east-1")
+
+    def test_scan_nat_gateways_flags_idle_and_skips_active_or_brand_new(self, mock_engine):
+        mock_ec2 = MagicMock()
+        mock_cw = MagicMock()
+        now = datetime.now(timezone.utc)
+
+        mock_ec2.describe_nat_gateways.side_effect = [
+            {
+                "NatGateways": [
+                    {
+                        "NatGatewayId": "nat-idle",
+                        "State": "available",
+                        "VpcId": "vpc-1",
+                        "SubnetId": "subnet-1",
+                        "CreateTime": now - timedelta(days=10),
+                    },
+                    {
+                        "NatGatewayId": "nat-active",
+                        "State": "available",
+                        "VpcId": "vpc-1",
+                        "SubnetId": "subnet-2",
+                        "CreateTime": now - timedelta(days=10),
+                    },
+                ],
+                "NextToken": "page-2",
+            },
+            {
+                "NatGateways": [
+                    {
+                        "NatGatewayId": "nat-new",
+                        "State": "available",
+                        "VpcId": "vpc-1",
+                        "SubnetId": "subnet-3",
+                        "CreateTime": now - timedelta(hours=2),
+                    },
+                    {
+                        "NatGatewayId": "nat-deleting",
+                        "State": "deleting",
+                    },
+                ]
+            },
+        ]
+
+        def cw_stats(**kwargs):
+            nat_id = kwargs["Dimensions"][0]["Value"]
+            if nat_id == "nat-idle":
+                return {"Datapoints": [{"Sum": 0.0}]}
+            if nat_id == "nat-active":
+                return {"Datapoints": [{"Sum": 1024.0}]}
+            return {"Datapoints": []}
+
+        mock_cw.get_metric_statistics.side_effect = cw_stats
+        mock_engine.client = MagicMock(
+            side_effect=lambda svc: mock_ec2 if svc == "ec2" else mock_cw
+        )
+
+        findings = mock_engine.scan_nat_gateways()
+        assert len(findings) == 1
+        assert findings[0]["resource_id"] == "nat-idle"
+        assert findings[0]["resource_type"] == "nat_gateway"
+        assert findings[0]["issue"] == "Idle NAT Gateway"
+        assert findings[0]["estimated_monthly_savings"] == 32.40
+
+    def test_scan_elastic_ips(self, mock_engine):
+        mock_ec2 = MagicMock()
+        mock_ec2.describe_addresses.return_value = {
+            "Addresses": [
+                {"AllocationId": "eipalloc-attached", "AssociationId": "eipassoc-1", "PublicIp": "1.2.3.4"},
+                {"AllocationId": "eipalloc-idle", "PublicIp": "5.6.7.8", "Domain": "vpc"},
+            ]
+        }
+        mock_engine.client = MagicMock(return_value=mock_ec2)
+
+        findings = mock_engine.scan_elastic_ips()
+        assert len(findings) == 1
+        assert findings[0]["resource_id"] == "eipalloc-idle"
+        assert findings[0]["resource_type"] == "elastic_ip"
+        assert findings[0]["issue"] == "Unattached Elastic IP"
+        assert findings[0]["estimated_monthly_savings"] == 3.65
+
+    def test_scan_aged_snapshots(self, mock_engine):
+        mock_ec2 = MagicMock()
+        now = datetime.now(timezone.utc)
+        mock_ec2.describe_snapshots.side_effect = [
+            {
+                "Snapshots": [
+                    {
+                        "SnapshotId": "snap-old",
+                        "StartTime": now - timedelta(days=120),
+                        "VolumeSize": 100,
+                        "VolumeId": "vol-1",
+                    }
+                ],
+                "NextToken": "p2",
+            },
+            {
+                "Snapshots": [
+                    {
+                        "SnapshotId": "snap-recent",
+                        "StartTime": now - timedelta(days=15),
+                        "VolumeSize": 50,
+                        "VolumeId": "vol-2",
+                    }
+                ]
+            },
+        ]
+        mock_engine.client = MagicMock(return_value=mock_ec2)
+
+        findings = mock_engine.scan_aged_snapshots(min_age_days=90)
+        assert len(findings) == 1
+        assert findings[0]["resource_id"] == "snap-old"
+        assert findings[0]["resource_type"] == "ebs_snapshot"
+        assert findings[0]["actionable"] is False
+        assert findings[0]["remediation_mode"] == "manual_review"
+        assert findings[0]["estimated_monthly_cost"] == 5.0
+
+    def test_scan_idle_load_balancers(self, mock_engine):
+        mock_elbv2 = MagicMock()
+        mock_cw = MagicMock()
+        now = datetime.now(timezone.utc)
+
+        mock_elbv2.describe_load_balancers.side_effect = [
+            {
+                "LoadBalancers": [
+                    {
+                        "LoadBalancerName": "idle-alb",
+                        "LoadBalancerArn": "arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/idle-alb/1234",
+                        "Type": "application",
+                        "State": {"Code": "active"},
+                        "CreatedTime": now - timedelta(days=20),
+                        "DNSName": "idle-alb.elb.amazonaws.com",
+                    },
+                    {
+                        "LoadBalancerName": "busy-nlb",
+                        "LoadBalancerArn": "arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/net/busy-nlb/5678",
+                        "Type": "network",
+                        "State": {"Code": "active"},
+                        "CreatedTime": now - timedelta(days=20),
+                    },
+                ],
+                "NextMarker": "m2",
+            },
+            {
+                "LoadBalancers": [
+                    {
+                        "LoadBalancerName": "brand-new-alb",
+                        "LoadBalancerArn": "arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/brand-new-alb/9999",
+                        "Type": "application",
+                        "State": {"Code": "active"},
+                        "CreatedTime": now - timedelta(hours=3),
+                    }
+                ]
+            },
+        ]
+
+        def cw_stats(**kwargs):
+            dim_val = kwargs["Dimensions"][0]["Value"]
+            if "idle-alb" in dim_val:
+                return {"Datapoints": [{"Sum": 0.0}]}
+            if "busy-nlb" in dim_val:
+                return {"Datapoints": [{"Sum": 420.0}]}
+            return {"Datapoints": []}
+
+        mock_cw.get_metric_statistics.side_effect = cw_stats
+        mock_engine.client = MagicMock(
+            side_effect=lambda svc: mock_elbv2 if svc == "elbv2" else mock_cw
+        )
+
+        findings = mock_engine.scan_idle_load_balancers()
+        assert len(findings) == 1
+        assert findings[0]["resource_id"] == "idle-alb"
+        assert findings[0]["resource_type"] == "load_balancer"
+        assert findings[0]["issue"] == "Idle Load Balancer"
+        assert findings[0]["actionable"] is False
+
+    def test_scan_cloudwatch_logs(self, mock_engine):
+        mock_logs = MagicMock()
+        mock_logs.describe_log_groups.side_effect = [
+            {
+                "logGroups": [
+                    {"logGroupName": "/aws/lambda/no-retention", "storedBytes": 2 * (1024 ** 3)},
+                    {"logGroupName": "/aws/lambda/has-retention", "retentionInDays": 14, "storedBytes": 1024 ** 3},
+                ],
+                "nextToken": "tok-2",
+            },
+            {
+                "logGroups": [
+                    {"logGroupName": "/aws/lambda/empty-group", "storedBytes": 0},
+                ]
+            },
+        ]
+        mock_engine.client = MagicMock(return_value=mock_logs)
+
+        findings = mock_engine.scan_cloudwatch_logs()
+        assert len(findings) == 1
+        assert findings[0]["resource_id"] == "/aws/lambda/no-retention"
+        assert findings[0]["resource_type"] == "cloudwatch_log_group"
+        assert findings[0]["issue"] == "Unbounded Log Retention"
+        assert findings[0]["actionable"] is True
+        assert findings[0]["estimated_monthly_cost"] == 0.06
+
+    def test_snapshot_volume_before_delete(self, mock_engine):
+        mock_ec2 = MagicMock()
+        mock_ec2.create_snapshot.return_value = {"SnapshotId": "snap-pre-delete-01"}
+        mock_engine.client = MagicMock(return_value=mock_ec2)
+
+        snap_id = mock_engine.snapshot_volume_before_delete("vol-0abc123")
+        assert snap_id == "snap-pre-delete-01"
+        call_kwargs = mock_ec2.create_snapshot.call_args.kwargs
+        assert call_kwargs["VolumeId"] == "vol-0abc123"
+        tags = call_kwargs["TagSpecifications"][0]["Tags"]
+        assert {"Key": "CreatedBy", "Value": "tuff"} in tags
+        assert {"Key": "SourceVolumeId", "Value": "vol-0abc123"} in tags
+
+        with pytest.raises(ValueError, match="must not be empty"):
+            mock_engine.snapshot_volume_before_delete("")
+
+    def test_generate_remediation_artifacts_across_types(self):
+        ec2_scale = generate_remediation_artifacts({
+            "resource_id": "i-1",
+            "resource_type": "EC2",
+            "issue": "Scaling Candidate",
+            "region": "us-west-2",
+            "metrics": {"current_instance_type": "t3.large", "suggested_type": "t3.medium"},
+        })
+        assert "modify-instance-attribute" in ec2_scale["cli_command"]
+        assert "t3.medium" in ec2_scale["terraform_diff"]
+        assert ec2_scale["reversible"] is True
+
+        ebs = generate_remediation_artifacts({
+            "resource_id": "vol-1",
+            "resource_type": "EBS_Volume",
+            "issue": "Unattached Volume",
+            "region": "us-east-1",
+        })
+        assert "create-snapshot" in ebs["cli_command"]
+        assert "delete-volume" in ebs["cli_command"]
+        assert ebs["reversible"] is False
+
+        nat = generate_remediation_artifacts({
+            "resource_id": "nat-1",
+            "resource_type": "nat_gateway",
+            "issue": "Idle NAT Gateway",
+            "region": "us-east-1",
+        })
+        assert "delete-nat-gateway" in nat["cli_command"]
+
+        eip = generate_remediation_artifacts({
+            "resource_id": "eipalloc-1",
+            "resource_type": "elastic_ip",
+            "issue": "Unattached Elastic IP",
+            "region": "us-east-1",
+        })
+        assert "release-address --allocation-id eipalloc-1" in eip["cli_command"]
+
+        logs = generate_remediation_artifacts({
+            "resource_id": "/aws/lambda/fn",
+            "resource_type": "cloudwatch_log_group",
+            "issue": "Unbounded Log Retention",
+            "region": "us-east-1",
+        })
+        assert "put-retention-policy" in logs["cli_command"]
+        assert "retention_in_days = 30" in logs["terraform_diff"]
+
+        vpc_blocked = generate_remediation_artifacts({
+            "resource_id": "vpc-def",
+            "resource_type": "VPC",
+            "issue": "Unused VPC",
+            "region": "us-east-1",
+            "metrics": {"is_default": True},
+        })
+        assert "describe-network-interfaces" in vpc_blocked["cli_command"]
+
+    def test_generate_least_privilege_policy_from_cloudtrail_with_access_analyzer(self, mock_engine):
+        mock_ct = MagicMock()
+        mock_ct.lookup_events.return_value = {
+            "Events": [
+                {
+                    "EventSource": "ec2.amazonaws.com",
+                    "EventName": "DescribeInstances",
+                    "CloudTrailEvent": json.dumps({
+                        "eventSource": "ec2.amazonaws.com",
+                        "eventName": "DescribeInstances",
+                    }),
+                },
+                {
+                    "EventSource": "s3.amazonaws.com",
+                    "EventName": "ListBuckets",
+                    "CloudTrailEvent": "not-json",
+                },
+            ]
+        }
+        mock_aa = MagicMock()
+        mock_aa.validate_policy.return_value = {"findings": []}
+
+        mock_engine.client = MagicMock(
+            side_effect=lambda svc: mock_ct if svc == "cloudtrail" else mock_aa
+        )
+
+        result = mock_engine.generate_least_privilege_policy_from_cloudtrail(
+            principal_name="deploy-bot", lookback_days=14
+        )
+
+        assert result["principal"] == "deploy-bot"
+        assert result["events_analyzed"] == 2
+        assert result["actions_count"] == 2
+        assert result["validation_status"] == "VALID"
+        assert result["policy"]["Statement"][0]["Action"] == [
+            "ec2:DescribeInstances",
+            "s3:ListBuckets",
+        ]
+        mock_aa.validate_policy.assert_called_once()
+
+    def test_generate_least_privilege_policy_access_analyzer_fallback(self, mock_engine):
+        mock_ct = MagicMock()
+        mock_ct.lookup_events.return_value = {
+            "Events": [
+                {
+                    "EventSource": "rds.amazonaws.com",
+                    "EventName": "DescribeDBInstances",
+                }
+            ]
+        }
+        mock_aa = MagicMock()
+        mock_aa.validate_policy.side_effect = ClientError(
+            {"Error": {"Code": "AccessDeniedException", "Message": "Denied"}},
+            "ValidatePolicy",
+        )
+
+        mock_engine.client = MagicMock(
+            side_effect=lambda svc: mock_ct if svc == "cloudtrail" else mock_aa
+        )
+
+        result = mock_engine.generate_least_privilege_policy_from_cloudtrail("audit-role")
+        assert result["validation_status"] == "UNAVAILABLE"
+        assert result["actions_count"] == 1
+        assert result["policy"]["Statement"][0]["Action"] == ["rds:DescribeDBInstances"]
+
