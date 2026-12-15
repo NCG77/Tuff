@@ -1,0 +1,302 @@
+# Tuff Backend REST API Reference
+
+Base URL (local): `http://localhost:8000`  
+Interactive OpenAPI docs: `GET /docs` (disabled automatically when `ENVIRONMENT=production`).
+
+## Authentication & Headers
+
+Authenticated routes require a Firebase ID token:
+
+```http
+Authorization: Bearer <FIREBASE_ID_TOKEN>
+Content-Type: application/json
+```
+
+Webhook endpoints use provider-specific signature or secret headers instead of Firebase Bearer auth:
+- `POST /api/webhooks/dodo`: `webhook-id`, `webhook-timestamp`, `webhook-signature`
+- `POST /api/webhooks/razorpay`: `x-razorpay-signature` (and optional `x-razorpay-event-id`)
+- `POST /api/webhooks/aws`: `X-Tuff-Webhook-Secret`
+
+Common error responses:
+- `401 Unauthorized` — Missing/invalid Firebase ID token or webhook signature.
+- `429 Too Many Requests` — Rate limit exceeded (includes `Retry-After` header).
+- `500 Internal Server Error` — Missing `FIREBASE_PROJECT_ID` or unexpected persistence error.
+
+---
+
+## Health & Diagnostics
+
+### `GET /api/health`
+Unauthenticated service health check.
+
+**Response (`200 OK`):**
+```json
+{
+  "status": "healthy",
+  "service": "TUFF Backend",
+  "version": "1.0.0",
+  "ai_configured": true,
+  "payments_configured": true,
+  "dodo_configured": true,
+  "live_destructive_enabled": false
+}
+```
+
+### `GET /api/health/timing`
+Authenticated latency diagnostic splitting auth verification and database `SELECT 1` timing.
+
+```bash
+curl -H "Authorization: Bearer $FIREBASE_TOKEN" http://localhost:8000/api/health/timing
+```
+
+---
+
+## User & Dashboard Bootstrap
+
+### `POST /api/user/sync`
+Provisions a `free` tier profile (`1000` initial credits) on first sign-in or returns the current profile.
+
+### `GET /api/me/bootstrap`
+Loads dashboard slices in a single authenticated database session.
+
+**Query Parameters:**
+- `include` *(string, default: `"profile"`)* — Comma-separated values from `profile`, `alerts`, `logs`, or `all`.
+- `logs_limit` *(integer, default: `100`, range `1..500`)*
+- `alerts_limit` *(integer, default: `100`, range `1..500`)*
+
+**Errors:** `400` if `include` contains an unknown slice name.
+
+```bash
+curl -H "Authorization: Bearer $FIREBASE_TOKEN" \
+  "http://localhost:8000/api/me/bootstrap?include=all&logs_limit=50"
+```
+
+---
+
+## Zero-Custody AWS Onboarding & Connections
+
+### `GET /api/aws/onboarding`
+Generates or returns the caller's unique `ExternalId`, CloudFormation YAML template, AWS Quick-Create console URL, and saved `AwsConnection` records.
+
+**Response (`200 OK`):**
+```json
+{
+  "external_id": "<server-generated-token>",
+  "tuff_aws_account_id": "000000000000",
+  "cloudformation_template": "AWSTemplateFormatVersion: '2010-09-09'...",
+  "quick_create_url": "https://console.aws.amazon.com/cloudformation/home?#/stacks/quickcreate?...",
+  "connections": []
+}
+```
+
+### `POST /api/aws/connection`
+Saves an IAM Role ARN (`arn:aws:iam::<12-digit-account-id>:role/<role-name>`) and sets it as the caller's default connection.
+
+**Request Body:**
+```json
+{
+  "role_arn": "arn:aws:iam::123456789012:role/TuffReadOnlyAuditRole",
+  "region": "us-east-1",
+  "account_alias": "prod-aws",
+  "verify": true
+}
+```
+
+**Errors:** `400` if `role_arn` or `region` is invalid, or if `verify=true` and `sts:AssumeRole` fails.
+
+```bash
+curl -X POST http://localhost:8000/api/aws/connection \
+  -H "Authorization: Bearer $FIREBASE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"role_arn":"arn:aws:iam::123456789012:role/TuffReadOnlyAuditRole","region":"us-east-1","verify":true}'
+```
+
+### `DELETE /api/aws/connection/{connection_id}`
+Deletes a saved AWS connection owned by the caller (`404` if not found).
+
+---
+
+## Infrastructure Scanning & Remediation
+
+### `POST /api/analyze`
+Rate limit: `6` requests per `300s` per user.
+
+Runs regional and global AWS scanners across EC2, EBS, S3, VPC, RDS, NAT Gateways, Elastic IPs, Aged Snapshots, Idle Load Balancers, and CloudWatch Logs. Uses the saved default `AwsConnection` (or explicit `role_arn`), or local-dev `aws_access_key` / `aws_secret_key` fallback.
+
+**Request Body:**
+```json
+{
+  "region": "us-east-1",
+  "use_ai": false,
+  "role_arn": "arn:aws:iam::123456789012:role/TuffReadOnlyAuditRole"
+}
+```
+- `region` accepts a valid AWS region or `"all"`.
+- `use_ai: false` runs **No-AI Deterministic Mode** (`0` credits consumed).
+
+**Errors:**
+- `400` — Missing/invalid AWS credentials or all regions unreadable.
+- `402` — `{"code": "TUFF_CREDITS_EXHAUSTED", "message": "..."}` when a `free` tier user runs `use_ai=true` with `< 100` credits.
+- `503` — `use_ai=true` when neither `OPENROUTER_API_KEY` nor `GROQ_API_KEY` is configured.
+
+```bash
+curl -X POST http://localhost:8000/api/analyze \
+  -H "Authorization: Bearer $FIREBASE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"region":"us-east-1","use_ai":false}'
+```
+
+### `POST /api/execute`
+Rate limit: `30` requests per `300s` per user.
+
+Validates (`dry_run: true`) or executes (`dry_run: false`) a remediation action and returns deterministic AWS CLI and Terraform HCL `artifacts`.
+
+**Supported `action_type` values:**
+- Non-destructive: `stop_instance`, `scale_instance`, `stop_rds`, `secure_s3`, `set_log_retention`, `release_eip`
+- Destructive (gated by `TUFF_ALLOW_LIVE_DESTRUCTIVE=true` when `dry_run=false`): `delete_instance`, `delete_volume`, `delete_vpc`, `delete_rds`, `delete_nat_gateway`
+
+**Request Body:**
+```json
+{
+  "resource_id": "i-0123456789abcdef0",
+  "action_type": "stop_instance",
+  "region": "us-east-1",
+  "dry_run": true,
+  "target_type": "t3.micro"
+}
+```
+
+**Errors:**
+- `403` — `dry_run=false` on a destructive action while `TUFF_ALLOW_LIVE_DESTRUCTIVE=false` (returns `detail.artifacts` with CLI & Terraform diffs).
+- `400` — Invalid `region`, `resource_id`, `action_type`, `target_type`, or missing AWS credentials.
+- `502` — AWS API error or pre-flight validation failure.
+
+---
+
+## CloudTrail Least-Privilege IAM & Static Policy
+
+### `POST /api/iam/least-privilege`
+Rate limit: `10` requests per `300s` per user.
+
+Inspects up to `150` CloudTrail `lookup_events` records over `lookback_days` (`1..90`, default `30`), builds a minimal `IDENTITY_POLICY`, and validates it via AWS IAM Access Analyzer (`validate_policy`).
+
+**Request Body:**
+```json
+{
+  "principal_name": "deploy-bot",
+  "lookback_days": 30,
+  "region": "us-east-1"
+}
+```
+
+**Response (`200 OK`):**
+```json
+{
+  "status": "success",
+  "principal": "deploy-bot",
+  "events_analyzed": 42,
+  "actions_count": 12,
+  "policy": { "Version": "2012-10-17", "Statement": [] },
+  "validation_status": "VALID",
+  "validation_findings": []
+}
+```
+
+### `POST /api/generate-iam-policy`
+Returns Tuff's baseline `TUFFReadOnlyAccess`, `TUFFRemediationAccess`, `TUFFAutoScalingRemediationAccess`, and `TUFFEventBridgeAccess` IAM policy template.
+
+---
+
+## Integrations (Slack/Discord, GitHub PRs, Audit Reports)
+
+### `GET /api/integrations/notifications`
+Lists registered Slack and Discord webhook channels for the caller.
+
+### `POST /api/integrations/notifications`
+Registers an HTTPS webhook channel (`channel_type`: `"slack"` or `"discord"`). Rejects non-HTTPS, embedded credentials, and private/loopback/internal hosts (`400`).
+
+```bash
+curl -X POST http://localhost:8000/api/integrations/notifications \
+  -H "Authorization: Bearer $FIREBASE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"channel_type":"slack","webhook_url":"https://hooks.slack.com/services/T000/B000/XXXX","enabled":true}'
+```
+
+### `DELETE /api/integrations/notifications/{channel_id}`
+Deletes a notification channel owned by the caller (`404` if not found).
+
+### `POST /api/integrations/notifications/digest`
+Dispatches a summary of the caller's latest `InfrastructureLog` scan to all enabled notification channels.
+
+### `POST /api/integrations/github/pr`
+Rate limit: `10` requests per `300s` per user.
+
+Creates a branch from `base_branch`, appends/writes `terraform_diff` to `file_path`, and opens a GitHub Pull Request.
+
+**Request Body:**
+```json
+{
+  "repo": "owner/infra-repo",
+  "file_path": "terraform/finops_remediations.tf",
+  "base_branch": "main",
+  "terraform_diff": "resource \"aws_s3_bucket_public_access_block\" \"b\" { ... }",
+  "github_token": "<GITHUB_PAT>",
+  "title": "Tuff FinOps Remediation",
+  "branch_name": "tuff/remediation-s3",
+  "resource_id": "my-bucket"
+}
+```
+
+**Response (`200 OK`):**
+```json
+{
+  "status": "success",
+  "pr_url": "https://github.com/owner/infra-repo/pull/12",
+  "pr_number": 12,
+  "branch": "tuff/remediation-s3"
+}
+```
+
+### `GET /api/reports/audit`
+Exports the caller's latest scan in `json`, `markdown`, or white-label `html` format.
+
+**Query Parameters:**
+- `format` *(default: `"json"`)* — `"json"`, `"markdown"`, or `"html"` (`400` otherwise).
+- `brand_name` *(default: `"Tuff FinOps"`, `1..100` chars)* — Custom agency title in exported report.
+
+```bash
+curl -H "Authorization: Bearer $FIREBASE_TOKEN" \
+  "http://localhost:8000/api/reports/audit?format=markdown&brand_name=Acme%20Cloud%20Advisory"
+```
+
+---
+
+## Billing & Webhooks
+
+### `POST /api/payments/dodo/checkout`
+Rate limit: `10` requests per `300s` per user.
+
+Creates a Dodo Payments hosted USD checkout session for `plan_tier` (`"indie"`, `"startup"`, `"agency"`, `"pro"`) and `billing_cycle` (`"monthly"`, `"yearly"`).
+
+### `POST /api/webhooks/dodo`
+Verifies Standard Webhooks (`webhook-id`, `webhook-timestamp`, `webhook-signature`) against `DODO_PAYMENTS_WEBHOOK_SECRET` and idempotently fulfills `payment.succeeded`, `subscription.active`, `subscription.renewed`, `checkout.completed`, and `checkout.session.completed`.
+
+### `POST /api/user/credits/buy` & `POST /api/user/verify-payment`
+Creates and verifies INR/UPI Razorpay orders (`plan`: `"monthly" | "yearly"`, `tier`: `"indie" | "startup" | "agency" | "pro"`).
+
+### `POST /api/webhooks/razorpay`
+Verifies `x-razorpay-signature` against `RAZORPAY_WEBHOOK_SECRET` and idempotently fulfills `payment.captured` and `order.paid`.
+
+### `POST /api/webhooks/aws`
+Requires `X-Tuff-Webhook-Secret` matching `AWS_WEBHOOK_SECRET` and query param `user_id`. Confirms trusted AWS SNS subscriptions (`https://sns.*.amazonaws.com`) and prunes findings for deleted EC2/EBS/RDS/S3/VPC resources.
+
+---
+
+## Logs, Alerts & AI Helpers
+
+- `GET /api/logs/infrastructure` & `GET /api/logs/infrastructure/{scan_id}` — Scan history (`limit` `1..200`).
+- `GET /api/logs/execution` — Live remediation audit trail (`limit` `1..200`).
+- `POST /api/action-logs` & `GET /api/action-logs` — Approve/Dismiss finding log (`action`: `"Approved" | "Dismissed"`).
+- `POST /api/alerts/config`, `GET /api/alerts/config`, `DELETE /api/alerts/config/{config_id}` — Alert threshold rules (`metric`: `"cpu" | "save" | "cur"`, `thresholdType`: `"above" | "below"`).
+- `POST /api/alerts/evaluate` & `GET /api/alerts/triggered` — Threshold evaluation (1-hour per-config/resource deduplication) and alert history.
+- `POST /api/humanize` — Rewrites technical finding text into plain English via ZDR AI with pre-inference pseudonymization.
