@@ -2,7 +2,7 @@ import json
 import logging
 import os
 import re
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import openai
 from openai import OpenAI
@@ -46,13 +46,13 @@ client = openrouter_client
 # OpenRouter is primary when configured; Groq is the fallback. A dead
 # OpenRouter key used to 403 and falsely trigger the Upgrade modal — that path
 # is now classified as ERROR_UPSTREAM_API, not a Tuff billing upsell.
-# Prefer explicit JSON-capable models before openrouter/auto — auto often
-# returns prose/markdown that fails the analysis schema parse.
+# Explicit ZDR-compatible JSON-capable models only (openrouter/auto is
+# intentionally excluded so OpenRouter never routes to unvetted non-ZDR providers).
 OPENROUTER_MODELS = (
     "openai/gpt-4o-mini",
     "google/gemini-2.0-flash-001",
-    "openrouter/auto",
 )
+_OPENROUTER_ZDR_EXTRA_BODY = {"provider": {"zdr": True, "data_collection": "deny"}}
 # Prefer models commonly available on free/dev Groq keys. Llama IDs 404 on
 # some accounts; gpt-oss is what succeeded with the current key.
 GROQ_MODELS = (
@@ -110,6 +110,97 @@ def sanitize_payload(data):
         return data
 
 
+_STRIPPED_TAG_KEYS = {"tags", "tag_set"}
+_ARN_RE = re.compile(r"\barn:aws:[^\s\"',;}\]]+")
+_AWS_RESOURCE_ID_RE = re.compile(
+    r"\b(i|vol|vpc|snap|nat|eipalloc|igw|sg|eni|rtb|acl|subnet|db|alb|nlb)-[a-z0-9]+\b"
+)
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_AWS_ACCOUNT_RE = re.compile(r"\b\d{12}\b")
+
+
+def pseudonymize_payload(data: dict) -> Tuple[dict, Dict[str, str]]:
+    """Strip free-text resource tags and pseudonymize AWS identifiers before LLM calls.
+
+    Returns ``(pseudonymized_dict, id_map)`` where ``id_map`` maps each
+    generated pseudonym back to its original value for local rehydration.
+    """
+    if not isinstance(data, dict):
+        return {}, {}
+
+    id_map: Dict[str, str] = {}
+    target_reverse: Dict[str, str] = {}
+    arn_reverse: Dict[str, str] = {}
+    aws_id_reverse: Dict[str, str] = {}
+    prefix_counters: Dict[str, int] = {}
+    target_counter = 0
+    arn_counter = 0
+
+    def _pseudonymize_string(text: str) -> str:
+        def _replace_arn(match: re.Match) -> str:
+            nonlocal arn_counter
+            orig = match.group(0)
+            if orig not in arn_reverse:
+                arn_counter += 1
+                pseudo = f"arn:aws:redacted:{arn_counter}"
+                arn_reverse[orig] = pseudo
+                id_map[pseudo] = orig
+            return arn_reverse[orig]
+
+        def _replace_aws_id(match: re.Match) -> str:
+            prefix = match.group(1)
+            orig = match.group(0)
+            if orig not in aws_id_reverse:
+                prefix_counters[prefix] = prefix_counters.get(prefix, 0) + 1
+                pseudo = f"res-{prefix}-{prefix_counters[prefix]}"
+                aws_id_reverse[orig] = pseudo
+                id_map[pseudo] = orig
+            return aws_id_reverse[orig]
+
+        result = _ARN_RE.sub(_replace_arn, text)
+        result = _AWS_RESOURCE_ID_RE.sub(_replace_aws_id, result)
+        result = _IPV4_RE.sub("[REDACTED_IP]", result)
+        result = _AWS_ACCOUNT_RE.sub("[REDACTED_ACCOUNT]", result)
+        return result
+
+    def _walk(node):
+        nonlocal target_counter
+        if isinstance(node, dict):
+            out = {}
+            for k, v in node.items():
+                if str(k).lower() in _STRIPPED_TAG_KEYS:
+                    continue
+                if k == "resource_id" and isinstance(v, str) and v.strip():
+                    if v not in target_reverse:
+                        target_counter += 1
+                        pseudo = f"res-target-{target_counter}"
+                        target_reverse[v] = pseudo
+                        id_map[pseudo] = v
+                    out[k] = target_reverse[v]
+                else:
+                    out[k] = _walk(v)
+            return out
+        if isinstance(node, list):
+            return [_walk(item) for item in node]
+        if isinstance(node, tuple):
+            return tuple(_walk(item) for item in node)
+        if isinstance(node, str):
+            return _pseudonymize_string(node)
+        return node
+
+    return _walk(data), id_map
+
+
+def rehydrate_text(text: str, id_map: Dict[str, str]) -> str:
+    """Restore pseudonymized identifiers in LLM output using ``id_map``."""
+    if not text or not isinstance(text, str) or not id_map:
+        return text
+    pattern = re.compile(
+        "|".join(re.escape(k) for k in sorted(id_map.keys(), key=len, reverse=True))
+    )
+    return pattern.sub(lambda m: id_map[m.group(0)], text)
+
+
 def _coerce_savings(value, fallback: float) -> float:
     """Pull a number out of whatever the model produced.
 
@@ -147,7 +238,15 @@ def _build_prompt(minified_payload: str) -> str:
     """
 
 
-def _chat(active_client: OpenAI, model: str, system: str, prompt: str, json_mode: bool, temperature: float):
+def _chat(
+    active_client: OpenAI,
+    model: str,
+    system: str,
+    prompt: str,
+    json_mode: bool,
+    temperature: float,
+    extra_body: Optional[dict] = None,
+):
     kwargs = {
         "model": model,
         "messages": [
@@ -158,6 +257,8 @@ def _chat(active_client: OpenAI, model: str, system: str, prompt: str, json_mode
     }
     if json_mode:
         kwargs["response_format"] = {"type": "json_object"}
+    if extra_body is not None:
+        kwargs["extra_body"] = extra_body
     return active_client.chat.completions.create(**kwargs)
 
 
@@ -230,9 +331,18 @@ def _complete_with_providers(system: str, prompt: str, json_mode: bool, temperat
         )
 
     for label, active_client, models in chain:
+        extra_body = _OPENROUTER_ZDR_EXTRA_BODY if label == "openrouter" else None
         for model in models:
             try:
-                response = _chat(active_client, model, system, prompt, json_mode, temperature)
+                response = _chat(
+                    active_client,
+                    model,
+                    system,
+                    prompt,
+                    json_mode,
+                    temperature,
+                    extra_body=extra_body,
+                )
                 logger.info("AI call succeeded via %s model=%s", label, model)
                 return response
             except Exception as exc:
@@ -272,12 +382,19 @@ def _complete_analysis_json(prompt: str) -> dict:
     mode_attempts = (True, False)
 
     for label, active_client, models in chain:
+        extra_body = _OPENROUTER_ZDR_EXTRA_BODY if label == "openrouter" else None
         for model in models:
             auth_failed = False
             for use_json_mode in mode_attempts:
                 try:
                     response = _chat(
-                        active_client, model, _PARSER_SYSTEM_PROMPT, prompt, use_json_mode, 0.1
+                        active_client,
+                        model,
+                        _PARSER_SYSTEM_PROMPT,
+                        prompt,
+                        use_json_mode,
+                        0.1,
+                        extra_body=extra_body,
                     )
                     raw_content = (response.choices[0].message.content or "").strip()
                     parsed = _extract_json_object(raw_content)
@@ -331,6 +448,67 @@ def _complete_analysis_json(prompt: str) -> dict:
     )
 
 
+def deterministic_explain_finding(finding: dict) -> Tuple[dict, int]:
+    """Generate a structured finding analysis locally without external LLM calls.
+
+    Used in ``No-AI Deterministic`` mode so privacy-conscious users or offline
+    environments get actionable explanations at zero credit cost.
+    """
+    finding = finding or {}
+    resource_id = str(finding.get("resource_id") or "this AWS resource")
+    resource_type = str(finding.get("resource_type") or "AWS resource")
+    region = str(finding.get("region") or "the configured region")
+    reason = str(
+        finding.get("reason")
+        or finding.get("issue")
+        or finding.get("description")
+        or finding.get("title")
+        or finding.get("finding_type")
+        or "flagged by infrastructure scan"
+    ).strip()
+
+    raw_priority = str(
+        finding.get("priority") or finding.get("severity") or "medium"
+    ).strip().lower()
+    if raw_priority in {"critical", "high"}:
+        priority = "high"
+    elif raw_priority in {"low", "info", "informational"}:
+        priority = "low"
+    else:
+        priority = "medium"
+
+    savings = _coerce_savings(
+        finding.get("estimated_savings", finding.get("estimated_monthly_cost", 0)),
+        0.0,
+    )
+
+    if savings > 0:
+        business_impact = (
+            f"Estimated avoidable spend of ${savings:.2f}/month with "
+            f"{priority}-priority operational or governance exposure."
+        )
+    else:
+        business_impact = (
+            f"Potential {priority}-priority operational, security, or governance "
+            "exposure if left unaddressed."
+        )
+
+    recommended_action = str(
+        finding.get("recommendation")
+        or finding.get("recommended_action")
+        or f"Inspect {resource_type} '{resource_id}' in {region} and remediate or decommission if no longer needed."
+    )
+
+    analysis = {
+        "explanation": f"{resource_type} '{resource_id}' in {region}: {reason}.",
+        "business_impact": business_impact,
+        "recommended_action": recommended_action,
+        "priority": priority,
+        "estimated_savings": savings,
+    }
+    return analysis, 0
+
+
 def explain_finding(finding: dict) -> Tuple[dict, int]:
     """Turn a raw scanner finding into human-facing analysis.
 
@@ -344,9 +522,10 @@ def explain_finding(finding: dict) -> Tuple[dict, int]:
             "ERROR_UPSTREAM_API: No AI provider is configured. Set GROQ_API_KEY or OPENROUTER_API_KEY."
         )
 
-    # Preprocess, secure, and minify payload before sending to external AI models
+    # Preprocess, strip tags, pseudonymize identifiers, and minify payload before sending to external AI models
     sanitized_finding = sanitize_payload(finding)
-    minified_payload = json.dumps(sanitized_finding, separators=(',', ':'))
+    pseudonymized_finding, id_map = pseudonymize_payload(sanitized_finding)
+    minified_payload = json.dumps(pseudonymized_finding, separators=(',', ':'))
     prompt = _build_prompt(minified_payload)
 
     parsed = _complete_analysis_json(prompt)
@@ -355,10 +534,19 @@ def explain_finding(finding: dict) -> Tuple[dict, int]:
     fallback_savings = finding.get("estimated_monthly_cost", 0) or 0
 
     analysis = {
-        "explanation": str(parsed.get("explanation") or "Manual review recommended."),
-        "business_impact": str(parsed.get("business_impact") or "Unknown risk profile."),
-        "recommended_action": str(
-            parsed.get("recommended_action") or finding.get("recommendation") or "Investigate resource configuration."
+        "explanation": rehydrate_text(
+            str(parsed.get("explanation") or "Manual review recommended."), id_map
+        ),
+        "business_impact": rehydrate_text(
+            str(parsed.get("business_impact") or "Unknown risk profile."), id_map
+        ),
+        "recommended_action": rehydrate_text(
+            str(
+                parsed.get("recommended_action")
+                or finding.get("recommendation")
+                or "Investigate resource configuration."
+            ),
+            id_map,
         ),
         "priority": priority if priority in _VALID_PRIORITIES else "medium",
         "estimated_savings": _coerce_savings(parsed.get("estimated_savings"), fallback_savings),
@@ -373,11 +561,19 @@ def humanize_insight(explanation: str, business_impact: str, recommended_action:
     if not ai_configured():
         return "Plain-English summaries are unavailable because no AI provider is configured."
 
+    pseudo_fields, id_map = pseudonymize_payload(
+        {
+            "explanation": explanation,
+            "business_impact": business_impact,
+            "recommended_action": recommended_action,
+        }
+    )
+
     prompt = f"""Rewrite the following cloud infrastructure finding into a very simple, humanized, plain English explanation. Avoid technical jargon. Explain why the suggested changes are good for a non-technical person.
     
-    Explanation: {explanation}
-    Business Impact: {business_impact}
-    Recommended Action: {recommended_action}
+    Explanation: {pseudo_fields.get("explanation", "")}
+    Business Impact: {pseudo_fields.get("business_impact", "")}
+    Recommended Action: {pseudo_fields.get("recommended_action", "")}
     
     Respond with ONLY the simple explanation paragraph. No JSON, no markdown formatting, just plain text.
     """
@@ -390,7 +586,7 @@ def humanize_insight(explanation: str, business_impact: str, recommended_action:
         response = _complete_with_providers(system, prompt, False, 0.7)
         content = (response.choices[0].message.content or "").strip()
         if content:
-            return content
+            return rehydrate_text(content, id_map)
     except Exception as e:
         logger.info("Humanize failed: %s", e)
 

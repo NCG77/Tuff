@@ -1,6 +1,6 @@
-from sqlalchemy import create_engine, Column, String, Float, DateTime, JSON, Integer, Boolean, Index
+from sqlalchemy import create_engine, Column, String, Float, DateTime, JSON, Integer, Boolean, Index, text
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.orm import declarative_base, sessionmaker
+from sqlalchemy.orm import Session, declarative_base, sessionmaker
 from datetime import datetime, timezone
 import logging
 import os
@@ -228,6 +228,67 @@ class ActionLog(Base):
     action = Column(String, nullable=False)
     resource_type = Column(String, nullable=False)
     timestamp = Column(DateTime, default=utcnow)
+
+
+class AwsConnection(Base):
+    """Per-user AWS IAM role connection metadata for cross-account STS AssumeRole."""
+
+    __tablename__ = "aws_connections"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(String, index=True, nullable=False)
+    external_id = Column(String, unique=True, index=True, nullable=False)
+    role_arn = Column(String, nullable=True)
+    region = Column(String, default="us-east-1", nullable=False)
+    account_alias = Column(String, nullable=True)
+    is_default = Column(Boolean, default=True, nullable=False)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class PaymentWebhookEvent(Base):
+    """Idempotency log for server-to-server payment provider webhooks."""
+
+    __tablename__ = "payment_webhook_events"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    provider = Column(String, nullable=False)
+    provider_event_id = Column(String, unique=True, index=True, nullable=False)
+    event_type = Column(String, nullable=False)
+    user_id = Column(String, index=True, nullable=True)
+    payload_hash = Column(String, nullable=False)
+    processed_at = Column(DateTime, default=utcnow)
+
+
+class NotificationChannel(Base):
+    """User-configured outbound alert webhook or email notification channel."""
+
+    __tablename__ = "notification_channels"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(String, index=True, nullable=False)
+    channel_type = Column(String, nullable=False)  # "slack" | "discord" | "email"
+    webhook_url = Column(String, nullable=False)
+    enabled = Column(Boolean, default=True, nullable=False)
+    created_at = Column(DateTime, default=utcnow)
+
+
+def set_rls_user_context(db: Session, user_id: str) -> None:
+    """Bind the PostgreSQL RLS tenant session variable for the current transaction.
+
+    Safe no-op on SQLite and other non-PostgreSQL backends.
+    """
+    bind = getattr(db, "bind", None)
+    if bind is None:
+        try:
+            bind = db.get_bind()
+        except Exception:
+            bind = None
+    if bind is not None and bind.dialect.name == "postgresql":
+        db.execute(
+            text("SELECT set_config('app.current_user_id', :uid, true)"),
+            {"uid": user_id},
+        )
 
 
 def init_db(max_retries: int = 3, retry_delay: float = 1.5):

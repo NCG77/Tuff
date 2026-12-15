@@ -6,6 +6,7 @@ rather than silently downgrading to an unauthenticated or unencrypted mode.
 
 import base64
 import hashlib
+import hmac
 import logging
 import os
 import threading
@@ -91,15 +92,13 @@ def _token_cache_put(token: str, claims: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Credential encryption
+# Legacy credential decryption (backend-only fallback)
 # ---------------------------------------------------------------------------
 #
-# AWS keys are encrypted in the browser before they are written to session
-# storage or put on the wire. The key is shared with the browser bundle, so
-# this protects against casual inspection of browser storage, accidental
-# logging and passive network capture -- it is NOT a defence against an
-# attacker who can execute script in the page. Long-lived AWS keys should
-# eventually be replaced by cross-account role assumption.
+# Primary AWS access uses cross-account IAM roles (`sts:AssumeRole` with a
+# server-generated per-tenant `ExternalId`). `ENCRYPTION_KEY` is retained only
+# for optional local/legacy `v2.<iv>.<ciphertext>` payloads on `/api/analyze`
+# or `/api/execute`; browser-bundled encryption keys are no longer used.
 
 _CIPHERTEXT_PREFIX = "v2"
 _raw_encryption_key = os.getenv("ENCRYPTION_KEY", "").strip()
@@ -126,7 +125,7 @@ class CredentialDecryptionError(Exception):
 
 
 def decrypt_credential(value: str, field_name: str = "credential") -> str:
-    """Decrypt a ``v2.<iv>.<ciphertext>`` payload produced by the frontend.
+    """Decrypt a legacy ``v2.<iv>.<ciphertext>`` AES-CBC credential payload.
 
     Plaintext is accepted only outside production, so that curl-driven local
     testing keeps working while a real deployment cannot be tricked into
@@ -231,28 +230,8 @@ def _verify_with_google_certs(token: str) -> dict:
     return claims
 
 
-def get_current_user(
-    credentials: HTTPAuthorizationCredentials = Security(bearer_scheme),
-) -> dict:
-    """Resolve the caller's verified Firebase identity.
-
-    Sync on purpose: ``verify_id_token`` and the Google-certs fallback both do
-    blocking network I/O. Declaring this ``async`` ran that work on the event
-    loop and wedged every in-flight request (including /api/user/sync), which
-    left the UI stuck at 0 credits after signup.
-
-    Verification is always cryptographic. There is deliberately no
-    decode-without-verify path: an unsigned payload is trivially forgeable and
-    would let any caller impersonate any user.
-    """
-    if not FIREBASE_PROJECT_ID:
-        logger.error("Rejecting authentication because FIREBASE_PROJECT_ID is not set.")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Server configuration error: FIREBASE_PROJECT_ID is not set.",
-        )
-
-    token = credentials.credentials
+def _verify_firebase_token(token: str) -> dict:
+    """Verify a Firebase ID token via cache, Admin SDK, or Google certs."""
     t0 = time.perf_counter()
 
     cached = _token_cache_get(token)
@@ -282,20 +261,11 @@ def get_current_user(
             verify_path = "google_certs"
         except Exception as exc:
             failure = failure or exc
-            logger.info("Rejected request with invalid ID token: %s", exc)
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Your session is invalid or has expired. Please sign in again.",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
+            raise ValueError(f"Invalid ID token: {failure}") from exc
 
     uid = claims.get("uid") or claims.get("user_id") or claims.get("sub")
     if not uid:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Your session is invalid or has expired. Please sign in again.",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+        raise ValueError("Token missing user identifier")
 
     claims["uid"] = uid
     _token_cache_put(token, claims)
@@ -305,6 +275,64 @@ def get_current_user(
         (time.perf_counter() - t0) * 1000,
     )
     return claims
+
+
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials = Security(bearer_scheme),
+) -> dict:
+    """Resolve the caller's verified Firebase identity.
+
+    Sync on purpose: ``verify_id_token`` and the Google-certs fallback both do
+    blocking network I/O. Declaring this ``async`` ran that work on the event
+    loop and wedged every in-flight request (including /api/user/sync), which
+    left the UI stuck at 0 credits after signup.
+
+    Verification is always cryptographic. There is deliberately no
+    decode-without-verify path: an unsigned payload is trivially forgeable and
+    would let any caller impersonate any user.
+    """
+    if not FIREBASE_PROJECT_ID:
+        logger.error("Rejecting authentication because FIREBASE_PROJECT_ID is not set.")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Server configuration error: FIREBASE_PROJECT_ID is not set.",
+        )
+
+    try:
+        return _verify_firebase_token(credentials.credentials)
+    except ValueError as exc:
+        logger.info("Rejected request with invalid ID token: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Your session is invalid or has expired. Please sign in again.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+def verify_mcp_bearer_token(auth_header: str) -> dict:
+    """Verify an MCP ``Authorization: Bearer <token>`` header.
+
+    Supports ``TUFF_MCP_BEARER_TOKEN`` (constant-time comparison for local/CI
+    single-tenant setups) as well as Firebase ID tokens verified against the
+    configured project. Raises ``ValueError`` if missing or invalid.
+    """
+    if not auth_header or not isinstance(auth_header, str):
+        raise ValueError("Missing Authorization header")
+
+    parts = auth_header.strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+        raise ValueError("Authorization header must use Bearer scheme")
+
+    token = parts[1].strip()
+    expected_mcp_token = os.getenv("TUFF_MCP_BEARER_TOKEN", "").strip()
+    if expected_mcp_token and hmac.compare_digest(token, expected_mcp_token):
+        uid = os.getenv("TUFF_MCP_USER_ID", "mcp-local-user").strip() or "mcp-local-user"
+        return {"uid": uid, "auth_type": "mcp_bearer"}
+
+    if not FIREBASE_PROJECT_ID:
+        raise ValueError("Invalid MCP bearer token or FIREBASE_PROJECT_ID is not set")
+
+    return _verify_firebase_token(token)
 
 
 # ---------------------------------------------------------------------------
@@ -349,12 +377,109 @@ def verify_webhook_secret(request: Request) -> None:
     provided = request.headers.get("x-tuff-webhook-secret", "")
     # Compare with a constant-time primitive so the secret cannot be recovered
     # byte-by-byte through response timing.
-    import hmac
-
     if not hmac.compare_digest(provided, AWS_WEBHOOK_SECRET):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid webhook credentials.",
+        )
+
+
+def verify_dodo_webhook_signature(
+    payload: bytes,
+    webhook_id: str,
+    webhook_timestamp: str,
+    webhook_signature: str,
+    secret: str,
+    tolerance_seconds: int = 300,
+) -> bool:
+    """Verify a Dodo Payments webhook using the Standard Webhooks specification."""
+    if (
+        payload is None
+        or not webhook_id
+        or not webhook_timestamp
+        or not webhook_signature
+        or not secret
+        or tolerance_seconds < 0
+    ):
+        return False
+
+    try:
+        ts = int(webhook_timestamp.strip())
+    except (TypeError, ValueError):
+        return False
+
+    if abs(time.time() - ts) > tolerance_seconds:
+        return False
+
+    try:
+        payload_text = payload.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+
+    if secret.startswith("whsec_"):
+        try:
+            key_bytes = base64.b64decode(secret[len("whsec_") :], validate=True)
+        except Exception:
+            return False
+    else:
+        key_bytes = secret.encode("utf-8")
+
+    if not key_bytes:
+        return False
+
+    signed_content = f"{webhook_id}.{webhook_timestamp}.{payload_text}".encode("utf-8")
+    expected_sig = base64.b64encode(
+        hmac.new(key_bytes, signed_content, hashlib.sha256).digest()
+    ).decode("ascii")
+
+    for part in webhook_signature.split():
+        if "," not in part:
+            continue
+        version, sig = part.split(",", 1)
+        if version == "v1" and hmac.compare_digest(sig, expected_sig):
+            return True
+
+    return False
+
+
+def verify_razorpay_webhook_signature(
+    payload: bytes, signature: str, secret: str
+) -> bool:
+    """Verify a Razorpay webhook HMAC-SHA256 signature in constant time."""
+    if payload is None or not signature or not secret:
+        return False
+
+    expected = hmac.new(
+        secret.encode("utf-8"), payload, hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(signature.strip().lower(), expected)
+
+
+def _is_placeholder_value(value: str) -> bool:
+    lowered = value.strip().lower()
+    return (
+        not lowered
+        or "your_" in lowered
+        or "your-" in lowered
+        or lowered.endswith("_here")
+        or lowered in {"placeholder", "changeme", "example", "none", "null"}
+    )
+
+
+def validate_startup_security() -> None:
+    """Fail closed in production when critical security settings are missing."""
+    if not IS_PRODUCTION:
+        return
+
+    if _is_placeholder_value(FIREBASE_PROJECT_ID):
+        raise RuntimeError(
+            "FIREBASE_PROJECT_ID must be set to a valid Firebase project ID when ENVIRONMENT=production."
+        )
+
+    database_url = os.getenv("DATABASE_URL", "").strip()
+    if not database_url or database_url.lower().startswith("sqlite"):
+        raise RuntimeError(
+            "DATABASE_URL must point to PostgreSQL (non-SQLite) when ENVIRONMENT=production."
         )
 
 

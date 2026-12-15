@@ -1,4 +1,6 @@
+import json
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -51,6 +53,14 @@ _DEFAULT_EBS_MONTHLY_USD_PER_GB = 0.08
 
 _HOURS_PER_MONTH = 730
 
+# Bounded timeouts and retries keep a single unreachable region from
+# hanging the whole scan request.
+_BOTO_CONFIG = Config(
+    connect_timeout=10,
+    read_timeout=30,
+    retries={"max_attempts": 3, "mode": "standard"},
+)
+
 
 def _monthly_ec2_cost(instance_type: str) -> float:
     return round(_EC2_HOURLY_USD.get(instance_type, _DEFAULT_EC2_HOURLY_USD) * _HOURS_PER_MONTH, 2)
@@ -84,26 +94,275 @@ def suggest_smaller_type(instance_type: str) -> str:
     return f"{family}.{ladder[index - 1]}"
 
 
+def generate_remediation_artifacts(finding: dict) -> dict:
+    """Generate deterministic AWS CLI and Terraform remediation artifacts for a finding.
+
+    Supports both ``AWSEngine`` scanner dicts (``resource_id``, ``resource_type``,
+    ``issue``) and normalized API finding dicts (``id``, ``type``, ``region``,
+    ``metrics``).
+    """
+    resource_id = str(finding.get("resource_id") or finding.get("id") or "<resource-id>")
+    raw_type = str(finding.get("resource_type") or finding.get("type") or "").strip()
+    rtype = raw_type.lower()
+    issue = str(finding.get("issue") or "").strip()
+    issue_lower = issue.lower()
+    region = str(finding.get("region") or "us-east-1")
+    metrics = finding.get("metrics") or {}
+    remediation_mode = str(
+        finding.get("remediation_mode") or metrics.get("remediation_mode") or ""
+    ).lower()
+    tf_name = re.sub(r"[^a-zA-Z0-9_]", "_", resource_id).strip("_") or "target"
+
+    if rtype == "ec2":
+        if "scaling" in issue_lower or metrics.get("suggested_type"):
+            current_type = (
+                metrics.get("current_instance_type")
+                or metrics.get("instance_type")
+                or "<current_type>"
+            )
+            suggested_type = metrics.get("suggested_type") or "<smaller_type>"
+            return {
+                "cli_command": (
+                    f"aws ec2 stop-instances --instance-ids {resource_id} --region {region} && "
+                    f"aws ec2 modify-instance-attribute --instance-id {resource_id} "
+                    f"--instance-type '{{\"Value\": \"{suggested_type}\"}}' --region {region} && "
+                    f"aws ec2 start-instances --instance-ids {resource_id} --region {region}"
+                ),
+                "terraform_diff": (
+                    f'resource "aws_instance" "{tf_name}" {{\n'
+                    f'-  instance_type = "{current_type}"\n'
+                    f'+  instance_type = "{suggested_type}"\n'
+                    f"}}"
+                ),
+                "reversible": True,
+                "summary": f"Rightsize EC2 instance {resource_id} from {current_type} to {suggested_type} in {region}.",
+            }
+        if "stopped" in issue_lower:
+            return {
+                "cli_command": f"aws ec2 terminate-instances --instance-ids {resource_id} --region {region}",
+                "terraform_diff": (
+                    f'- resource "aws_instance" "{tf_name}" {{\n'
+                    f'-   id = "{resource_id}"\n'
+                    f"- }}"
+                ),
+                "reversible": False,
+                "summary": f"Terminate stopped EC2 instance {resource_id} in {region} to stop attached EBS charges.",
+            }
+        return {
+            "cli_command": f"aws ec2 stop-instances --instance-ids {resource_id} --region {region}",
+            "terraform_diff": (
+                f'# Stop idle EC2 instance or decommission resource in Terraform\n'
+                f'resource "aws_instance" "{tf_name}" {{\n'
+                f'  # id = "{resource_id}"\n'
+                f"+ # Operational action: stop instance before decommissioning\n"
+                f"}}"
+            ),
+            "reversible": True,
+            "summary": f"Stop idle EC2 instance {resource_id} in {region}.",
+        }
+
+    if rtype in ("ebs_volume", "ebs", "volume"):
+        return {
+            "cli_command": (
+                f"aws ec2 create-snapshot --volume-id {resource_id} "
+                f"--description 'tuff-pre-delete-{resource_id}' --region {region} && "
+                f"aws ec2 delete-volume --volume-id {resource_id} --region {region}"
+            ),
+            "terraform_diff": (
+                f'- resource "aws_ebs_volume" "{tf_name}" {{\n'
+                f'-   id = "{resource_id}"\n'
+                f"- }}"
+            ),
+            "reversible": False,
+            "summary": f"Create a safety snapshot and delete unattached EBS volume {resource_id} in {region}.",
+        }
+
+    if rtype in ("s3_bucket", "s3"):
+        return {
+            "cli_command": (
+                f"aws s3api put-public-access-block --bucket {resource_id} "
+                "--public-access-block-configuration "
+                "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"
+            ),
+            "terraform_diff": (
+                f'resource "aws_s3_bucket_public_access_block" "{tf_name}" {{\n'
+                f'  bucket = "{resource_id}"\n'
+                f"+ block_public_acls       = true\n"
+                f"+ block_public_policy     = true\n"
+                f"+ ignore_public_acls      = true\n"
+                f"+ restrict_public_buckets = true\n"
+                f"}}"
+            ),
+            "reversible": True,
+            "summary": f"Enable all S3 Public Access Block controls on bucket {resource_id}.",
+        }
+
+    if rtype == "rds":
+        return {
+            "cli_command": f"aws rds stop-db-instance --db-instance-identifier {resource_id} --region {region}",
+            "terraform_diff": (
+                f"# Operational stop recommended first; remove resource if permanently retired\n"
+                f'- resource "aws_db_instance" "{tf_name}" {{\n'
+                f'-   identifier = "{resource_id}"\n'
+                f"- }}"
+            ),
+            "reversible": True,
+            "summary": f"Stop idle RDS database instance {resource_id} in {region}.",
+        }
+
+    if rtype == "vpc":
+        is_default = bool(metrics.get("is_default"))
+        if is_default or remediation_mode in ("informational", "blocked"):
+            return {
+                "cli_command": (
+                    f"# Informational/blocked VPC ({resource_id}): inspect remaining dependencies first\n"
+                    f"aws ec2 describe-network-interfaces --filters Name=vpc-id,Values={resource_id} --region {region}"
+                ),
+                "terraform_diff": f"# No automated Terraform diff: VPC {resource_id} is default or has blocking dependencies.",
+                "reversible": True,
+                "summary": f"Inspect VPC {resource_id} in {region}; automated deletion is blocked or skipped for default VPCs.",
+            }
+        return {
+            "cli_command": f"aws ec2 delete-vpc --vpc-id {resource_id} --region {region}",
+            "terraform_diff": (
+                f'- resource "aws_vpc" "{tf_name}" {{\n'
+                f'-   id = "{resource_id}"\n'
+                f"- }}"
+            ),
+            "reversible": False,
+            "summary": f"Delete unused custom VPC {resource_id} in {region}.",
+        }
+
+    if rtype in ("nat_gateway", "nat"):
+        return {
+            "cli_command": f"aws ec2 delete-nat-gateway --nat-gateway-id {resource_id} --region {region}",
+            "terraform_diff": (
+                f'- resource "aws_nat_gateway" "{tf_name}" {{\n'
+                f'-   id = "{resource_id}"\n'
+                f"- }}"
+            ),
+            "reversible": False,
+            "summary": f"Delete idle NAT Gateway {resource_id} in {region}.",
+        }
+
+    if rtype in ("elastic_ip", "eip"):
+        alloc_id = str(metrics.get("allocation_id") or resource_id)
+        return {
+            "cli_command": f"aws ec2 release-address --allocation-id {alloc_id} --region {region}",
+            "terraform_diff": (
+                f'- resource "aws_eip" "{tf_name}" {{\n'
+                f'-   id = "{alloc_id}"\n'
+                f"- }}"
+            ),
+            "reversible": False,
+            "summary": f"Release unattached Elastic IP {alloc_id} in {region}.",
+        }
+
+    if rtype in ("ebs_snapshot", "snapshot"):
+        return {
+            "cli_command": (
+                f"# Manual review recommended before deleting aged snapshot:\n"
+                f"# aws ec2 delete-snapshot --snapshot-id {resource_id} --region {region}"
+            ),
+            "terraform_diff": (
+                f"# Manual review required before removing aged snapshot {resource_id}\n"
+                f'- resource "aws_ebs_snapshot" "{tf_name}" {{\n'
+                f'-   id = "{resource_id}"\n'
+                f"- }}"
+            ),
+            "reversible": False,
+            "summary": f"Review retention requirements before deleting aged EBS snapshot {resource_id} in {region}.",
+        }
+
+    if rtype in ("load_balancer", "alb", "nlb", "elbv2"):
+        lb_arn = str(metrics.get("load_balancer_arn") or resource_id)
+        return {
+            "cli_command": (
+                f"# Manual review recommended before deleting idle load balancer:\n"
+                f"# aws elbv2 delete-load-balancer --load-balancer-arn {lb_arn} --region {region}"
+            ),
+            "terraform_diff": (
+                f"# Manual review required before removing idle load balancer {resource_id}\n"
+                f'- resource "aws_lb" "{tf_name}" {{\n'
+                f'-   name = "{resource_id}"\n'
+                f"- }}"
+            ),
+            "reversible": False,
+            "summary": f"Verify DNS/listeners before deleting idle load balancer {resource_id} in {region}.",
+        }
+
+    if rtype in ("cloudwatch_log_group", "log_group", "logs"):
+        return {
+            "cli_command": (
+                f"aws logs put-retention-policy --log-group-name '{resource_id}' "
+                f"--retention-in-days 30 --region {region}"
+            ),
+            "terraform_diff": (
+                f'resource "aws_cloudwatch_log_group" "{tf_name}" {{\n'
+                f'  name              = "{resource_id}"\n'
+                f"+ retention_in_days = 30\n"
+                f"}}"
+            ),
+            "reversible": True,
+            "summary": f"Set 30-day retention policy on CloudWatch log group {resource_id} in {region}.",
+        }
+
+    return {
+        "cli_command": f"# Manual remediation required for {raw_type or 'resource'} {resource_id} in {region}",
+        "terraform_diff": f"# No automated Terraform diff available for {raw_type or 'resource'} {resource_id}",
+        "reversible": True,
+        "summary": f"Review {raw_type or 'resource'} {resource_id} in {region}.",
+    }
+
+
 class AWSEngine:
     def __init__(
         self,
-        aws_access_key: Optional[str] = None,
-        aws_secret_key: Optional[str] = None,
-        region_name: str = "us-east-1",
+        aws_access_key: Optional[str] = "",
+        aws_secret_key: Optional[str] = "",
+        region: str = "us-east-1",
+        role_arn: str = "",
+        external_id: str = "",
+        session_name: str = "tuff-audit",
+        *,
+        region_name: Optional[str] = None,
     ):
-        session_kwargs = {"region_name": region_name}
-        if aws_access_key and aws_secret_key:
-            session_kwargs["aws_access_key_id"] = aws_access_key
-            session_kwargs["aws_secret_access_key"] = aws_secret_key
-        self.session = boto3.Session(**session_kwargs)
-        # Bounded timeouts and retries keep a single unreachable region from
-        # hanging the whole scan request.
-        self._client_config = Config(
-            connect_timeout=10,
-            read_timeout=30,
-            retries={"max_attempts": 3, "mode": "standard"},
-        )
-        self.region = region_name
+        resolved_region = (region_name if region_name is not None else region) or "us-east-1"
+        role_arn_clean = (role_arn or "").strip()
+        external_id_clean = (external_id or "").strip()
+        session_name_clean = (session_name or "").strip() or "tuff-audit"
+
+        self._client_config = _BOTO_CONFIG
+        self.region = resolved_region
+        self.role_arn = role_arn_clean
+        self.external_id = external_id_clean
+
+        if role_arn_clean:
+            sts_kwargs: dict = {"region_name": resolved_region, "config": _BOTO_CONFIG}
+            if aws_access_key and aws_secret_key:
+                sts_kwargs["aws_access_key_id"] = aws_access_key
+                sts_kwargs["aws_secret_access_key"] = aws_secret_key
+            sts_client = boto3.client("sts", **sts_kwargs)
+            assume_kwargs: dict = {
+                "RoleArn": role_arn_clean,
+                "RoleSessionName": session_name_clean,
+                "DurationSeconds": 900,
+            }
+            if external_id_clean:
+                assume_kwargs["ExternalId"] = external_id_clean
+            creds = sts_client.assume_role(**assume_kwargs)["Credentials"]
+            self.session = boto3.Session(
+                aws_access_key_id=creds["AccessKeyId"],
+                aws_secret_access_key=creds["SecretAccessKey"],
+                aws_session_token=creds["SessionToken"],
+                region_name=resolved_region,
+            )
+        else:
+            session_kwargs: dict = {"region_name": resolved_region}
+            if aws_access_key and aws_secret_key:
+                session_kwargs["aws_access_key_id"] = aws_access_key
+                session_kwargs["aws_secret_access_key"] = aws_secret_key
+            self.session = boto3.Session(**session_kwargs)
 
     def client(self, service: str):
         return self.session.client(service, config=self._client_config)
@@ -163,13 +422,16 @@ class AWSEngine:
         return costs
 
     @staticmethod
-    def _instance_age_hours(instance: dict) -> Optional[float]:
-        launch = instance.get("LaunchTime")
-        if not launch:
+    def _resource_age_hours(timestamp: Optional[datetime]) -> Optional[float]:
+        if not timestamp:
             return None
-        if launch.tzinfo is None:
-            launch = launch.replace(tzinfo=timezone.utc)
-        return (datetime.now(timezone.utc) - launch).total_seconds() / 3600.0
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - timestamp).total_seconds() / 3600.0
+
+    @staticmethod
+    def _instance_age_hours(instance: dict) -> Optional[float]:
+        return AWSEngine._resource_age_hours(instance.get("LaunchTime"))
 
     def scan_zombie_ec2(self) -> list:
         ec2_client = self.client('ec2')
@@ -863,6 +1125,438 @@ class AWSEngine:
             })
         return findings
 
+    def scan_nat_gateways(self) -> list:
+        """Flag available NAT Gateways that processed zero bytes over 14 days."""
+        ec2_client = self.client("ec2")
+        cw_client = self.client("cloudwatch")
+        findings = []
+
+        nat_gateways = []
+        next_token = None
+        while True:
+            kwargs = {"NextToken": next_token} if next_token else {}
+            resp = ec2_client.describe_nat_gateways(**kwargs)
+            nat_gateways.extend(resp.get("NatGateways", []))
+            next_token = resp.get("NextToken") if isinstance(resp, dict) else None
+            if not isinstance(next_token, str) or not next_token:
+                break
+
+        for gw in nat_gateways:
+            if gw.get("State") != "available":
+                continue
+            nat_id = gw["NatGatewayId"]
+            dims = [{"Name": "NatGatewayId", "Value": nat_id}]
+            out_pts = self._metric_averages(
+                cw_client, "AWS/NATGateway", "BytesOutToDestination", dims, statistic="Sum"
+            )
+            in_pts = self._metric_averages(
+                cw_client, "AWS/NATGateway", "BytesInFromSource", dims, statistic="Sum"
+            )
+
+            if not out_pts and not in_pts:
+                age_hours = self._resource_age_hours(gw.get("CreateTime"))
+                if age_hours is not None and age_hours < MIN_INSTANCE_METRICS_AGE_HOURS:
+                    continue
+                bytes_out = 0.0
+                bytes_in = 0.0
+            else:
+                bytes_out = float(sum(out_pts))
+                bytes_in = float(sum(in_pts))
+                if bytes_out != 0.0 or bytes_in != 0.0:
+                    continue
+
+            details = (
+                f"NAT Gateway {nat_id} is available but transferred 0 bytes "
+                f"over the last {LOOKBACK_DAYS} days."
+            )
+            findings.append({
+                "resource_id": nat_id,
+                "resource_type": "nat_gateway",
+                "issue": "Idle NAT Gateway",
+                "severity": "high",
+                "region": self.region,
+                "details": details,
+                "recommendation": "Delete this idle NAT Gateway (and release its Elastic IP if unused) to save ~$32.40/month.",
+                "estimated_monthly_cost": 32.40,
+                "estimated_monthly_savings": 32.40,
+                "actionable": True,
+                "remediation_mode": "safe_delete",
+                "metrics": {
+                    "bytes_out_to_destination": bytes_out,
+                    "bytes_in_from_source": bytes_in,
+                    "vpc_id": gw.get("VpcId"),
+                    "subnet_id": gw.get("SubnetId"),
+                    "observation_days": LOOKBACK_DAYS,
+                    "actionable": True,
+                    "remediation_mode": "safe_delete",
+                    "blocking_dependencies": [],
+                },
+            })
+        return findings
+
+    def scan_elastic_ips(self) -> list:
+        """Flag unattached Elastic IP addresses accruing idle IPv4 charges."""
+        ec2_client = self.client("ec2")
+        findings = []
+        resp = ec2_client.describe_addresses()
+        for addr in resp.get("Addresses", []):
+            if addr.get("AssociationId"):
+                continue
+            resource_id = addr.get("AllocationId") or addr.get("PublicIp")
+            if not resource_id:
+                continue
+            public_ip = addr.get("PublicIp", "")
+            details = f"Elastic IP {public_ip or resource_id} has no active AssociationId."
+            findings.append({
+                "resource_id": resource_id,
+                "resource_type": "elastic_ip",
+                "issue": "Unattached Elastic IP",
+                "severity": "medium",
+                "region": self.region,
+                "details": details,
+                "recommendation": "Release this unattached Elastic IP to eliminate idle public IPv4 charges (~$3.65/month).",
+                "estimated_monthly_cost": 3.65,
+                "estimated_monthly_savings": 3.65,
+                "actionable": True,
+                "remediation_mode": "safe_delete",
+                "metrics": {
+                    "PublicIp": public_ip,
+                    "allocation_id": addr.get("AllocationId"),
+                    "domain": addr.get("Domain", "vpc"),
+                    "actionable": True,
+                    "remediation_mode": "safe_delete",
+                    "blocking_dependencies": [],
+                },
+            })
+        return findings
+
+    def scan_aged_snapshots(self, min_age_days: int = 90) -> list:
+        """Flag owned EBS snapshots older than ``min_age_days`` for manual review."""
+        ec2_client = self.client("ec2")
+        findings = []
+
+        snapshots = []
+        next_token = None
+        while True:
+            kwargs: dict = {"OwnerIds": ["self"]}
+            if next_token:
+                kwargs["NextToken"] = next_token
+            resp = ec2_client.describe_snapshots(**kwargs)
+            snapshots.extend(resp.get("Snapshots", []))
+            next_token = resp.get("NextToken") if isinstance(resp, dict) else None
+            if not isinstance(next_token, str) or not next_token:
+                break
+
+        now = datetime.now(timezone.utc)
+        for snap in snapshots:
+            start_time = snap.get("StartTime")
+            if not start_time:
+                continue
+            if start_time.tzinfo is None:
+                start_time = start_time.replace(tzinfo=timezone.utc)
+            age_days = (now - start_time).days
+            if age_days < min_age_days:
+                continue
+
+            snap_id = snap["SnapshotId"]
+            volume_size = snap.get("VolumeSize") or 1
+            cost = round(volume_size * 0.05, 2)
+            details = (
+                f"EBS snapshot {snap_id} is {age_days} days old "
+                f"({volume_size} GB, source volume {snap.get('VolumeId', 'unknown')})."
+            )
+            findings.append({
+                "resource_id": snap_id,
+                "resource_type": "ebs_snapshot",
+                "issue": "Aged EBS Snapshot",
+                "severity": "medium",
+                "region": self.region,
+                "details": details,
+                "recommendation": "Verify AMI/compliance retention needs before deleting this aged snapshot.",
+                "estimated_monthly_cost": cost,
+                "estimated_monthly_savings": cost,
+                "actionable": False,
+                "remediation_mode": "manual_review",
+                "metrics": {
+                    "age_days": age_days,
+                    "volume_size_gb": volume_size,
+                    "volume_id": snap.get("VolumeId"),
+                    "actionable": False,
+                    "remediation_mode": "manual_review",
+                    "blocking_dependencies": [],
+                },
+            })
+        return findings
+
+    def scan_idle_load_balancers(self) -> list:
+        """Flag active ALB/NLB instances with zero traffic over 14 days."""
+        elbv2_client = self.client("elbv2")
+        cw_client = self.client("cloudwatch")
+        findings = []
+
+        load_balancers = []
+        marker = None
+        while True:
+            kwargs = {"Marker": marker} if marker else {}
+            resp = elbv2_client.describe_load_balancers(**kwargs)
+            load_balancers.extend(resp.get("LoadBalancers", []))
+            marker = resp.get("NextMarker") if isinstance(resp, dict) else None
+            if not isinstance(marker, str) or not marker:
+                break
+
+        for lb in load_balancers:
+            lb_type = (lb.get("Type") or "").lower()
+            if lb_type not in ("application", "network"):
+                continue
+            state_code = ((lb.get("State") or {}).get("Code") or "").lower()
+            if state_code != "active":
+                continue
+
+            lb_arn = lb.get("LoadBalancerArn", "")
+            lb_name = lb.get("LoadBalancerName") or lb_arn
+            dim_value = lb_arn.split(":loadbalancer/", 1)[-1] if ":loadbalancer/" in lb_arn else lb_name
+            namespace = "AWS/ApplicationELB" if lb_type == "application" else "AWS/NetworkELB"
+            metric_name = "RequestCount" if lb_type == "application" else "ActiveFlowCount"
+
+            pts = self._metric_averages(
+                cw_client,
+                namespace,
+                metric_name,
+                [{"Name": "LoadBalancer", "Value": dim_value}],
+                statistic="Sum",
+            )
+            if not pts:
+                age_hours = self._resource_age_hours(lb.get("CreatedTime"))
+                if age_hours is not None and age_hours < MIN_INSTANCE_METRICS_AGE_HOURS:
+                    continue
+                traffic_sum = 0.0
+            else:
+                traffic_sum = float(sum(pts))
+                if traffic_sum > 0.0:
+                    continue
+
+            details = (
+                f"{lb_type.upper()} load balancer {lb_name} recorded 0 {metric_name} "
+                f"over the last {LOOKBACK_DAYS} days."
+            )
+            findings.append({
+                "resource_id": lb_name,
+                "resource_type": "load_balancer",
+                "issue": "Idle Load Balancer",
+                "severity": "high",
+                "region": self.region,
+                "details": details,
+                "recommendation": "Review Route53/DNS aliases and target groups before deleting this idle load balancer.",
+                "estimated_monthly_cost": 16.20,
+                "estimated_monthly_savings": 16.20,
+                "actionable": False,
+                "remediation_mode": "manual_review",
+                "metrics": {
+                    "lb_type": lb_type,
+                    "load_balancer_arn": lb_arn,
+                    "dns_name": lb.get("DNSName"),
+                    "metric_name": metric_name,
+                    "traffic_sum": traffic_sum,
+                    "observation_days": LOOKBACK_DAYS,
+                    "actionable": False,
+                    "remediation_mode": "manual_review",
+                    "blocking_dependencies": [],
+                },
+            })
+        return findings
+
+    def scan_cloudwatch_logs(self) -> list:
+        """Flag CloudWatch log groups with no retention policy and stored bytes."""
+        logs_client = self.client("logs")
+        findings = []
+
+        log_groups = []
+        next_token = None
+        while True:
+            kwargs = {"nextToken": next_token} if next_token else {}
+            resp = logs_client.describe_log_groups(**kwargs)
+            log_groups.extend(resp.get("logGroups", []))
+            next_token = resp.get("nextToken") if isinstance(resp, dict) else None
+            if not isinstance(next_token, str) or not next_token:
+                break
+
+        for lg in log_groups:
+            if lg.get("retentionInDays") is not None:
+                continue
+            stored_bytes = lg.get("storedBytes") or 0
+            if stored_bytes <= 0:
+                continue
+
+            lg_name = lg["logGroupName"]
+            gb = stored_bytes / (1024 ** 3)
+            cost = round(max(gb * 0.03, 0.01), 2)
+            savings = round(cost * 0.7, 2)
+            details = (
+                f"Log group {lg_name} has unbounded retention ('Never Expire') "
+                f"with {round(gb, 3)} GB stored."
+            )
+            findings.append({
+                "resource_id": lg_name,
+                "resource_type": "cloudwatch_log_group",
+                "issue": "Unbounded Log Retention",
+                "severity": "low",
+                "region": self.region,
+                "details": details,
+                "recommendation": "Apply a 30-day retention policy to prevent unbounded CloudWatch Logs storage costs.",
+                "estimated_monthly_cost": cost,
+                "estimated_monthly_savings": savings,
+                "actionable": True,
+                "remediation_mode": "set_retention",
+                "metrics": {
+                    "stored_bytes": stored_bytes,
+                    "stored_gb": round(gb, 4),
+                    "retention_in_days": None,
+                    "actionable": True,
+                    "remediation_mode": "set_retention",
+                    "blocking_dependencies": [],
+                },
+            })
+        return findings
+
+    def snapshot_volume_before_delete(self, volume_id: str) -> str:
+        """Create a tagged pre-deletion safety snapshot for an EBS volume."""
+        if not volume_id:
+            raise ValueError("volume_id must not be empty")
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+        snap_name = f"tuff-pre-delete-{volume_id}-{timestamp}"
+        resp = self.client("ec2").create_snapshot(
+            VolumeId=volume_id,
+            Description=f"Tuff pre-deletion safety snapshot for {volume_id}",
+            TagSpecifications=[
+                {
+                    "ResourceType": "snapshot",
+                    "Tags": [
+                        {"Key": "Name", "Value": snap_name},
+                        {"Key": "CreatedBy", "Value": "tuff"},
+                        {"Key": "SourceVolumeId", "Value": volume_id},
+                    ],
+                }
+            ],
+        )
+        return resp.get("SnapshotId", "")
+
+    def set_log_group_retention(self, log_group_name: str, retention_days: int = 30) -> str:
+        """Apply a retention policy (in days) to a CloudWatch log group."""
+        if not log_group_name:
+            raise ValueError("log_group_name must not be empty")
+        if retention_days <= 0:
+            raise ValueError("retention_days must be positive")
+        self.client("logs").put_retention_policy(
+            logGroupName=log_group_name,
+            retentionInDays=retention_days,
+        )
+        return f"Set retention policy to {retention_days} days on log group {log_group_name}."
+
+    def release_elastic_ip(self, allocation_id: str) -> str:
+        """Release an unattached Elastic IP address by AllocationId."""
+        if not allocation_id:
+            raise ValueError("allocation_id must not be empty")
+        self.client("ec2").release_address(AllocationId=allocation_id)
+        return f"Released Elastic IP {allocation_id}."
+
+    def delete_nat_gateway(self, nat_gateway_id: str) -> str:
+        """Delete an idle NAT Gateway by NatGatewayId."""
+        if not nat_gateway_id:
+            raise ValueError("nat_gateway_id must not be empty")
+        self.client("ec2").delete_nat_gateway(NatGatewayId=nat_gateway_id)
+        return f"Initiated deletion of NAT Gateway {nat_gateway_id}."
+
+    def generate_least_privilege_policy_from_cloudtrail(
+        self, principal_name: str, lookback_days: int = 30
+    ) -> dict:
+        """Synthesize a least-privilege IAM policy from CloudTrail events and validate it."""
+        cloudtrail = self.client("cloudtrail")
+        end_time = datetime.now(timezone.utc)
+        start_time = end_time - timedelta(days=lookback_days)
+
+        events = []
+        next_token = None
+        for _ in range(3):
+            kwargs: dict = {
+                "StartTime": start_time,
+                "EndTime": end_time,
+                "MaxResults": 50,
+            }
+            if principal_name:
+                kwargs["LookupAttributes"] = [
+                    {"AttributeKey": "Username", "AttributeValue": principal_name}
+                ]
+            if next_token:
+                kwargs["NextToken"] = next_token
+
+            resp = cloudtrail.lookup_events(**kwargs)
+            batch = resp.get("Events", [])
+            events.extend(batch)
+            next_token = resp.get("NextToken") if isinstance(resp, dict) else None
+            if not isinstance(next_token, str) or not next_token or len(events) >= 150:
+                break
+
+        events = events[:150]
+        actions = set()
+        for ev in events:
+            raw_ct = ev.get("CloudTrailEvent")
+            ct_payload = {}
+            if isinstance(raw_ct, str) and raw_ct.strip():
+                try:
+                    ct_payload = json.loads(raw_ct)
+                except (ValueError, TypeError):
+                    ct_payload = {}
+
+            event_source = ct_payload.get("eventSource") or ev.get("EventSource") or ""
+            event_name = ct_payload.get("eventName") or ev.get("EventName") or ""
+            if event_source and event_name:
+                service_prefix = event_source.split(".", 1)[0].lower()
+                if service_prefix:
+                    actions.add(f"{service_prefix}:{event_name}")
+
+        sorted_actions = sorted(actions)
+        statements = []
+        if sorted_actions:
+            statements.append({
+                "Sid": "TuffCloudTrailLeastPrivilege",
+                "Effect": "Allow",
+                "Action": sorted_actions,
+                "Resource": "*",
+            })
+
+        policy = {
+            "Version": "2012-10-17",
+            "Statement": statements,
+        }
+
+        validation_findings: list = []
+        validation_status = "VALID"
+        try:
+            aa_client = self.client("accessanalyzer")
+            val_resp = aa_client.validate_policy(
+                policyDocument=json.dumps(policy),
+                policyType="IDENTITY_POLICY",
+            )
+            validation_findings = val_resp.get("findings", [])
+            if any(f.get("findingType") == "ERROR" for f in validation_findings):
+                validation_status = "ERROR"
+            elif validation_findings:
+                validation_status = "WARNINGS"
+            else:
+                validation_status = "VALID"
+        except (ClientError, BotoCoreError) as e:
+            logger.info("Access Analyzer validate_policy unavailable: %s", e)
+            validation_status = "UNAVAILABLE"
+
+        return {
+            "principal": principal_name,
+            "events_analyzed": len(events),
+            "actions_count": len(sorted_actions),
+            "policy": policy,
+            "validation_status": validation_status,
+            "validation_findings": validation_findings,
+        }
+
     def execute_full_scan(self, include_global: bool = False) -> list:
         """Run regional scanners, tolerating individual failures.
 
@@ -880,6 +1574,11 @@ class AWSEngine:
             ("VPC unused", self.scan_vpc),
             ("RDS idle", self.scan_rds),
             ("EC2 rightsizing", self.scan_scaling_candidates),
+            ("NAT gateways", self.scan_nat_gateways),
+            ("Elastic IPs", self.scan_elastic_ips),
+            ("Aged EBS snapshots", self.scan_aged_snapshots),
+            ("Idle load balancers", self.scan_idle_load_balancers),
+            ("CloudWatch log retention", self.scan_cloudwatch_logs),
         ]
         if include_global:
             scanners.append(("S3 exposure", self.scan_public_s3))

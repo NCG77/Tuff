@@ -72,6 +72,8 @@ TENANT_TABLES = (
     "infrastructure_logs",
     "execution_logs",
     "action_logs",
+    "aws_connections",
+    "notification_channels",
 )
 
 
