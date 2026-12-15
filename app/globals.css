@@ -193,12 +193,17 @@ html {
   overflow-x: hidden;
 }
 
+html.theme-switching *,
+html.theme-switching *::before,
+html.theme-switching *::after {
+  transition: none !important;
+}
+
 body {
   background: var(--bg-page);
   color: var(--text-primary);
   font-family: "Jost", var(--font-geist-sans), Arial, Helvetica, sans-serif;
   overflow-x: hidden;
-  transition: background-color 0.25s ease, color 0.25s ease;
 }
 
 .tuff-theme-toggle {

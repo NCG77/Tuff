@@ -48,18 +48,16 @@ nav.nav-bar {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 20px 52px;
+  padding: 16px 52px;
   background: linear-gradient(180deg, rgba(12, 9, 6, 0.72) 0%, rgba(12, 9, 6, 0.25) 100%);
   border-bottom: 1px solid rgba(247, 241, 232, 0.14);
-  transition: background-color 0.35s ease, border-color 0.35s ease, box-shadow 0.35s ease, padding 0.35s ease;
   z-index: 100;
 }
 
 nav.nav-bar.nav-scrolled {
   padding: 16px 52px;
-  background: var(--bg-nav-scrolled);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
+  background-color: var(--bg-nav-scrolled);
+  background-image: none;
   border-bottom: 1px solid var(--border-default);
   box-shadow: var(--shadow-sm);
 }

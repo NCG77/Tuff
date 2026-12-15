@@ -20,7 +20,7 @@ interface ThemeContextType {
   theme: Theme;
   /** `true` once mounted on the client; `false` during SSR/initial hydration. */
   mounted: boolean;
-  /** Persists an explicit theme choice to `localStorage` and updates the DOM. */
+  /** Persists an explicit theme choice (with in-memory fallback) and updates the DOM. */
   setTheme: (next: Theme) => void;
   /** Toggles between `"light"` and `"dark"` and persists the selection. */
   toggleTheme: () => void;
@@ -29,6 +29,11 @@ interface ThemeContextType {
 const ThemeContext = createContext<ThemeContextType | undefined>(undefined);
 
 const listeners = new Set<() => void>();
+/**
+ * In-memory theme fallback for explicit selections within the current session
+ * when `window.localStorage` is unavailable or throws (e.g., restricted contexts).
+ */
+let memoryTheme: Theme | null = null;
 
 function emitChange() {
   listeners.forEach((listener) => listener());
@@ -41,8 +46,14 @@ function subscribe(listener: () => void) {
   };
 }
 
+/**
+ * Resolves the active client theme in precedence order:
+ * in-memory `memoryTheme`, `localStorage` (`"tuff-theme"`), `document.documentElement.dataset.theme`,
+ * and OS `prefers-color-scheme` (defaulting to `"light"` during SSR).
+ */
 function resolveClientTheme(): Theme {
   if (typeof window === "undefined") return "light";
+  if (memoryTheme === "light" || memoryTheme === "dark") return memoryTheme;
   try {
     const saved = window.localStorage.getItem(STORAGE_KEY);
     if (saved === "light" || saved === "dark") return saved;
@@ -58,21 +69,46 @@ function getServerTheme(): Theme {
   return "light";
 }
 
-function applyThemeToDom(theme: Theme) {
+/**
+ * Writes the theme to `document.documentElement.dataset.theme` and `style.colorScheme`.
+ *
+ * When `suppressTransitions` is `true`, temporarily adds the `theme-switching` class to
+ * `<html>` (matched by `app/globals.css`), forces a synchronous style flush via `offsetHeight`,
+ * and removes the class on the next animation frame so normal transitions remain intact.
+ *
+ * @param theme Target color theme to apply to the root element.
+ * @param suppressTransitions Whether to disable CSS transitions across the theme repaint.
+ */
+function applyThemeToDom(theme: Theme, suppressTransitions = false) {
   if (typeof document === "undefined") return;
-  document.documentElement.dataset.theme = theme;
-  document.documentElement.style.colorScheme = theme;
+  const root = document.documentElement;
+  if (suppressTransitions) {
+    root.classList.add("theme-switching");
+  }
+  root.dataset.theme = theme;
+  root.style.colorScheme = theme;
+  if (suppressTransitions && typeof window !== "undefined") {
+    // Force a synchronous style flush, then restore hover transitions on next frame.
+    void root.offsetHeight;
+    window.requestAnimationFrame(() => {
+      root.classList.remove("theme-switching");
+    });
+  }
 }
 
 const emptySubscribe = () => () => {};
 
 /**
- * Provides light/dark theme state backed by `document.documentElement.dataset.theme`,
- * `localStorage` (`"tuff-theme"`), and OS `prefers-color-scheme` changes.
+ * Provides light/dark theme state backed by an in-memory fallback (`memoryTheme`),
+ * `localStorage` (`"tuff-theme"`), `document.documentElement.dataset.theme`, and OS
+ * `prefers-color-scheme` changes.
  *
  * Uses `useSyncExternalStore` so SSR defaults to `"light"` (`mounted = false`) while
  * client reads stay synchronized with the pre-hydration theme script in `app/layout.tsx`.
- * System color-scheme changes update the DOM only when no explicit preference is saved.
+ * Explicit updates via `setTheme` / `toggleTheme` record `memoryTheme`, attempt to persist
+ * to `localStorage`, and invoke {@link applyThemeToDom} with `suppressTransitions = true`
+ * (`theme-switching` root class) to avoid transition lag across theme switches.
+ * System color-scheme changes update the DOM when no explicit preference is saved in `localStorage`.
  *
  * @param props.children React subtree that consumes theme context.
  */
@@ -105,12 +141,13 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const setTheme = useCallback((next: Theme) => {
-    applyThemeToDom(next);
+    memoryTheme = next;
     try {
       window.localStorage.setItem(STORAGE_KEY, next);
     } catch {
       // Ignore storage errors.
     }
+    applyThemeToDom(next, true);
     emitChange();
   }, []);
 
