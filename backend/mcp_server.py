@@ -64,6 +64,7 @@ _SUPPORTED_REMEDIATION_ACTIONS = frozenset({
     "set_log_retention",
     "release_eip",
     "delete_nat_gateway",
+    "revoke_sg_ingress",
 })
 
 # Initialize MCP Server
@@ -215,6 +216,7 @@ def _build_artifact_finding(
         "set_log_retention": ("cloudwatch_log_group", "Unbounded Log Retention", {}),
         "release_eip": ("elastic_ip", "Unattached Elastic IP", {"allocation_id": resource_id}),
         "delete_nat_gateway": ("nat_gateway", "Idle NAT Gateway", {}),
+        "revoke_sg_ingress": ("security_group", "Open Security Group Ingress", {}),
     }
     if action and action in action_map:
         rtype, mapped_issue, metrics = action_map[action]
@@ -267,6 +269,12 @@ def _run_preflight_checks(
     elif action == "set_log_retention":
         if retention_days <= 0:
             raise ValueError("retention_days must be positive.")
+    elif action == "revoke_sg_ingress":
+        sgs = engine.client("ec2").describe_security_groups(GroupIds=[resource_id]).get(
+            "SecurityGroups", []
+        )
+        if not sgs:
+            raise ValueError(f"Security group {resource_id} not found.")
 
 
 def _execute_remediation(
@@ -338,6 +346,9 @@ def _execute_remediation(
     if action == "delete_nat_gateway":
         return engine.delete_nat_gateway(resource_id), snapshot_id
 
+    if action == "revoke_sg_ingress":
+        return engine.revoke_security_group_ingress(resource_id), snapshot_id
+
     raise ValueError(f"Unsupported action_type: {action}")
 
 
@@ -355,7 +366,7 @@ def tuff_audit_aws(
 ) -> Dict[str, Any]:
     """Audit AWS resources for cost waste and security risks using ambient/role credentials.
 
-    `services`: 'all' or comma-separated subset of ec2,ebs,s3,rds,vpc,nat,eip,snapshots,elb,logs.
+    `services`: 'all' or comma-separated subset of ec2,ebs,s3,rds,vpc,nat,eip,snapshots,elb,logs,sg,ai.
     """
     try:
         engine = _resolve_aws_engine(region)
@@ -373,6 +384,8 @@ def tuff_audit_aws(
             ("snapshots", "Snapshots", (engine.scan_aged_snapshots,)),
             ("elb", "ELB", (engine.scan_idle_load_balancers,)),
             ("logs", "Logs", (engine.scan_cloudwatch_logs,)),
+            ("sg", "SecurityGroups", (engine.scan_open_security_groups,)),
+            ("ai", "AI", (engine.scan_idle_ai_endpoints,)),
         ]
         if include_global:
             scanner_groups.append(("s3", "S3", (engine.scan_public_s3,)))
@@ -498,7 +511,7 @@ def tuff_get_cost_waste_report(region: str = "us-east-1") -> Dict[str, Any]:
 
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
 def tuff_get_security_risks(region: str = "us-east-1") -> Dict[str, Any]:
-    """Scan AWS infrastructure for public S3 buckets, orphaned VPCs, and high/critical risks."""
+    """Scan AWS for public S3, open security groups, orphaned VPCs, and high/critical risks."""
     audit = tuff_audit_aws(
         region=region,
         services="all",
@@ -512,7 +525,7 @@ def tuff_get_security_risks(region: str = "us-east-1") -> Dict[str, Any]:
     security_findings = [
         f for f in audit.get("findings", [])
         if (f.get("severity") or "").lower() in ("critical", "high")
-        or (f.get("resource_type") or "").lower() in ("s3", "s3_bucket", "vpc")
+        or (f.get("resource_type") or "").lower() in ("s3", "s3_bucket", "vpc", "security_group")
     ]
 
     critical = [f for f in security_findings if f.get("severity") == "critical"]
@@ -671,6 +684,9 @@ def tuff_get_least_privilege_iam_policy(
                 "cloudwatch:ListMetrics",
                 "autoscaling:DescribeAutoScalingGroups",
                 "autoscaling:DescribeAutoScalingInstances",
+                "sagemaker:ListEndpoints",
+                "sagemaker:DescribeEndpoint",
+                "bedrock:ListProvisionedModelThroughputs",
             ],
             "Resource": "*",
         }
@@ -696,6 +712,7 @@ def tuff_get_least_privilege_iam_policy(
                 "ec2:DeleteRouteTable",
                 "ec2:DisassociateRouteTable",
                 "ec2:DeleteSecurityGroup",
+                "ec2:RevokeSecurityGroupIngress",
                 "ec2:DeleteNetworkAcl",
                 "ec2:ModifyInstanceAttribute",
                 "logs:PutRetentionPolicy",
@@ -760,8 +777,8 @@ def tuff_remediate_resource(
     """Validate or execute remediation on a flagged AWS resource (defaults to dry_run=True).
 
     Supported `action_type`: stop_instance, delete_instance, delete_volume, delete_vpc,
-    stop_rds, secure_s3, scale_instance, set_log_retention, release_eip, delete_nat_gateway.
-    Live execution requires server startup with --allow-write (or TUFF_MCP_ALLOW_WRITE=true).
+    stop_rds, secure_s3, scale_instance, set_log_retention, release_eip, delete_nat_gateway,
+    revoke_sg_ingress. Live runs require --allow-write or TUFF_MCP_ALLOW_WRITE=true.
     """
     try:
         action = action_type.strip().lower()

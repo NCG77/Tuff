@@ -75,6 +75,15 @@ def _monthly_ebs_cost(size_gb: int, volume_type: str) -> float:
     return round(size_gb * rate, 2)
 
 
+def _monthly_sagemaker_cost(instance_type: str) -> float:
+    """Return estimated monthly USD for a SageMaker endpoint instance type."""
+    itype = (instance_type or "").lower()
+    family = itype.removeprefix("ml.").split(".", 1)[0]
+    if any(family.startswith(prefix) for prefix in ("g4", "g5", "p3", "p4", "inf")):
+        return 730.0
+    return 90.0
+
+
 def suggest_smaller_type(instance_type: str) -> str:
     """Pick the next size down within the same family.
 
@@ -305,6 +314,97 @@ def generate_remediation_artifacts(finding: dict) -> dict:
             ),
             "reversible": True,
             "summary": f"Set 30-day retention policy on CloudWatch log group {resource_id} in {region}.",
+        }
+
+    if rtype in ("security_group", "sg"):
+        exposed_rules = metrics.get("exposed_rules") or []
+        first_rule = exposed_rules[0] if exposed_rules and isinstance(exposed_rules[0], dict) else {}
+        protocol = str(metrics.get("primary_protocol") or first_rule.get("protocol") or "tcp")
+        port = metrics.get("primary_port")
+        if port is None:
+            port = first_rule.get("from_port")
+        if port is None and protocol != "-1":
+            port = 22
+        first_cidrs = first_rule.get("cidrs") or []
+        cidr = str(metrics.get("primary_cidr") or (first_cidrs[0] if first_cidrs else "0.0.0.0/0"))
+
+        if ":" in cidr:
+            perm_entry: dict = {"IpProtocol": protocol, "Ipv6Ranges": [{"CidrIpv6": cidr}]}
+            if protocol != "-1" and port is not None:
+                perm_entry["FromPort"] = int(port)
+                perm_entry["ToPort"] = int(port)
+            cli_cmd = (
+                f"aws ec2 revoke-security-group-ingress --group-id {resource_id} "
+                f"--ip-permissions '{json.dumps([perm_entry])}' --region {region}"
+            )
+            cidr_attr = "ipv6_cidr_blocks"
+        elif protocol == "-1" or port is None:
+            cli_cmd = (
+                f"aws ec2 revoke-security-group-ingress --group-id {resource_id} "
+                f"--protocol {protocol} --cidr {cidr} --region {region}"
+            )
+            cidr_attr = "cidr_blocks"
+        else:
+            cli_cmd = (
+                f"aws ec2 revoke-security-group-ingress --group-id {resource_id} "
+                f"--protocol {protocol} --port {int(port)} --cidr {cidr} --region {region}"
+            )
+            cidr_attr = "cidr_blocks"
+
+        port_lines = (
+            f"-   from_port   = {int(port)}\n-   to_port     = {int(port)}\n"
+            if protocol != "-1" and port is not None
+            else "-   from_port   = 0\n-   to_port     = 0\n"
+        )
+        port_label = str(int(port)) if protocol != "-1" and port is not None else "all"
+        return {
+            "cli_command": cli_cmd,
+            "terraform_diff": (
+                f'resource "aws_security_group" "{tf_name}" {{\n'
+                f'  # id = "{resource_id}"\n'
+                f"- ingress {{\n"
+                f"{port_lines}"
+                f'-   protocol    = "{protocol}"\n'
+                f'-   {cidr_attr} = ["{cidr}"]\n'
+                f"- }}\n"
+                f"+ # Restrict ingress to specific VPN or bastion CIDR blocks\n"
+                f"}}"
+            ),
+            "reversible": True,
+            "summary": f"Revoke public {cidr} ingress ({protocol}/{port_label}) on security group {resource_id} in {region}.",
+        }
+
+    if rtype in ("sagemaker_endpoint", "sagemaker"):
+        return {
+            "cli_command": (
+                f"# Manual review recommended before deleting idle SageMaker endpoint:\n"
+                f"# aws sagemaker delete-endpoint --endpoint-name {resource_id} --region {region}"
+            ),
+            "terraform_diff": (
+                f"# Manual review required before removing idle SageMaker endpoint {resource_id}\n"
+                f'- resource "aws_sagemaker_endpoint" "{tf_name}" {{\n'
+                f'-   name = "{resource_id}"\n'
+                f"- }}"
+            ),
+            "reversible": False,
+            "summary": f"Review invocation traffic before deleting or scaling down SageMaker endpoint {resource_id} in {region}.",
+        }
+
+    if rtype in ("bedrock_provisioned_model", "bedrock"):
+        model_id = str(metrics.get("provisioned_model_arn") or resource_id)
+        return {
+            "cli_command": (
+                f"# Manual review recommended before deleting Bedrock provisioned throughput:\n"
+                f"# aws bedrock delete-provisioned-model-throughput --provisioned-model-id {model_id} --region {region}"
+            ),
+            "terraform_diff": (
+                f"# Manual review required before removing Bedrock provisioned throughput {resource_id}\n"
+                f'- resource "aws_bedrock_provisioned_model_throughput" "{tf_name}" {{\n'
+                f'-   provisioned_model_name = "{resource_id}"\n'
+                f"- }}"
+            ),
+            "reversible": False,
+            "summary": f"Review commitment status and utilization before deleting Bedrock provisioned throughput {resource_id} in {region}.",
         }
 
     return {
@@ -1418,6 +1518,354 @@ class AWSEngine:
             })
         return findings
 
+    @staticmethod
+    def _extract_exposed_sg_permissions(ip_permissions: list) -> list:
+        """Identify public (0.0.0.0/0 or ::/0) SSH, RDP, or all-traffic ingress rules."""
+        exposed = []
+        for perm in ip_permissions or []:
+            proto = str(perm.get("IpProtocol", ""))
+            from_port = perm.get("FromPort")
+            to_port = perm.get("ToPort")
+
+            is_sensitive = proto == "-1"
+            if not is_sensitive and from_port is not None and to_port is not None:
+                try:
+                    fp = int(from_port)
+                    tp = int(to_port)
+                    is_sensitive = (fp <= 22 <= tp) or (fp <= 3389 <= tp)
+                except (TypeError, ValueError):
+                    is_sensitive = False
+            if not is_sensitive:
+                continue
+
+            ipv4_public = [
+                r.get("CidrIp")
+                for r in perm.get("IpRanges", [])
+                if r.get("CidrIp") == "0.0.0.0/0"
+            ]
+            ipv6_public = [
+                r.get("CidrIpv6")
+                for r in perm.get("Ipv6Ranges", [])
+                if r.get("CidrIpv6") == "::/0"
+            ]
+            cidrs = []
+            for c in ipv4_public + ipv6_public:
+                if c not in cidrs:
+                    cidrs.append(c)
+            if not cidrs:
+                continue
+
+            exposed.append({
+                "protocol": proto,
+                "from_port": from_port,
+                "to_port": to_port,
+                "cidrs": cidrs,
+                "ipv4_public": ipv4_public,
+                "ipv6_public": ipv6_public,
+            })
+        return exposed
+
+    def scan_open_security_groups(self) -> list:
+        """Flag security groups exposing SSH, RDP, or all traffic to 0.0.0.0/0 or ::/0."""
+        ec2_client = self.client("ec2")
+        findings = []
+
+        security_groups = []
+        next_token = None
+        while True:
+            kwargs = {"NextToken": next_token} if next_token else {}
+            resp = ec2_client.describe_security_groups(**kwargs)
+            if isinstance(resp, dict):
+                security_groups.extend(resp.get("SecurityGroups", []))
+                next_token = resp.get("NextToken")
+            else:
+                next_token = None
+            if not isinstance(next_token, str) or not next_token:
+                break
+
+        for sg in security_groups:
+            sg_id = sg.get("GroupId")
+            if not sg_id:
+                continue
+
+            raw_exposed = self._extract_exposed_sg_permissions(sg.get("IpPermissions", []))
+            if not raw_exposed:
+                continue
+
+            exposed_rules = [
+                {
+                    "protocol": r["protocol"],
+                    "from_port": r["from_port"],
+                    "to_port": r["to_port"],
+                    "cidrs": r["cidrs"],
+                }
+                for r in raw_exposed
+            ]
+            primary = exposed_rules[0]
+            group_name = sg.get("GroupName")
+            has_all_traffic = any(r["protocol"] == "-1" for r in exposed_rules)
+            severity = "critical" if has_all_traffic else "high"
+
+            rule_summaries = []
+            for r in exposed_rules:
+                if r["protocol"] == "-1":
+                    port_desc = "all traffic"
+                elif r["from_port"] == r["to_port"]:
+                    port_desc = f"{r['protocol']}:{r['from_port']}"
+                else:
+                    port_desc = f"{r['protocol']}:{r['from_port']}-{r['to_port']}"
+                rule_summaries.append(f"{port_desc} from {', '.join(r['cidrs'])}")
+
+            sg_label = f"{sg_id} ({group_name})" if group_name else sg_id
+            details = f"Security group {sg_label} allows public ingress: {'; '.join(rule_summaries)}."
+
+            findings.append({
+                "resource_id": sg_id,
+                "resource_type": "security_group",
+                "issue": "Open Security Group Ingress",
+                "severity": severity,
+                "region": self.region,
+                "details": details,
+                "recommendation": "Restrict public 0.0.0.0/0 or ::/0 ingress on sensitive ports (SSH/RDP/all-traffic) to known VPN or bastion CIDRs.",
+                "estimated_monthly_cost": 0,
+                "estimated_monthly_savings": 0,
+                "actionable": True,
+                "remediation_mode": "revoke_sg_ingress",
+                "metrics": {
+                    "group_name": group_name,
+                    "vpc_id": sg.get("VpcId"),
+                    "exposed_rules": exposed_rules,
+                    "primary_protocol": primary["protocol"],
+                    "primary_port": primary["from_port"],
+                    "primary_cidr": primary["cidrs"][0],
+                    "actionable": True,
+                    "remediation_mode": "revoke_sg_ingress",
+                    "blocking_dependencies": [],
+                },
+            })
+        return findings
+
+    def revoke_security_group_ingress(
+        self,
+        group_id: str,
+        protocol: str = "",
+        port: Optional[int] = None,
+        cidr: str = "",
+    ) -> str:
+        """Revoke overly permissive public ingress rules from a security group.
+
+        When ``protocol`` and ``cidr`` are provided, revokes that specific rule;
+        otherwise inspects the group and revokes all public ``0.0.0.0/0`` and
+        ``::/0`` SSH, RDP, or all-traffic ingress rules.
+
+        Raises:
+            ValueError: If ``group_id`` is empty.
+            RuntimeError: If the security group is not found or has no exposed rules.
+        """
+        if not group_id or not str(group_id).strip():
+            raise ValueError("group_id must not be empty")
+
+        ec2_client = self.client("ec2")
+        proto_clean = str(protocol or "").strip()
+        cidr_clean = str(cidr or "").strip()
+
+        if proto_clean and cidr_clean:
+            perm: dict = {"IpProtocol": proto_clean}
+            if proto_clean != "-1" and port is not None:
+                perm["FromPort"] = int(port)
+                perm["ToPort"] = int(port)
+            if ":" in cidr_clean:
+                perm["Ipv6Ranges"] = [{"CidrIpv6": cidr_clean}]
+            else:
+                perm["IpRanges"] = [{"CidrIp": cidr_clean}]
+
+            ec2_client.revoke_security_group_ingress(
+                GroupId=group_id,
+                IpPermissions=[perm],
+            )
+            port_desc = f"port {port}" if proto_clean != "-1" and port is not None else "all ports"
+            return (
+                f"Revoked public ingress rule ({proto_clean}, {port_desc}, {cidr_clean}) "
+                f"from security group {group_id}."
+            )
+
+        resp = ec2_client.describe_security_groups(GroupIds=[group_id])
+        groups = resp.get("SecurityGroups", []) if isinstance(resp, dict) else []
+        if not groups:
+            raise RuntimeError(f"Security group {group_id} not found.")
+
+        raw_exposed = self._extract_exposed_sg_permissions(groups[0].get("IpPermissions", []))
+        to_revoke = []
+        for rule in raw_exposed:
+            perm_revoke: dict = {"IpProtocol": rule["protocol"]}
+            if (
+                rule["protocol"] != "-1"
+                and rule["from_port"] is not None
+                and rule["to_port"] is not None
+            ):
+                perm_revoke["FromPort"] = rule["from_port"]
+                perm_revoke["ToPort"] = rule["to_port"]
+            if rule["ipv4_public"]:
+                perm_revoke["IpRanges"] = [{"CidrIp": c} for c in dict.fromkeys(rule["ipv4_public"])]
+            if rule["ipv6_public"]:
+                perm_revoke["Ipv6Ranges"] = [{"CidrIpv6": c} for c in dict.fromkeys(rule["ipv6_public"])]
+            to_revoke.append(perm_revoke)
+
+        if not to_revoke:
+            raise RuntimeError(
+                f"No exposed public SSH/RDP/all-traffic ingress rules found on security group {group_id}."
+            )
+
+        ec2_client.revoke_security_group_ingress(
+            GroupId=group_id,
+            IpPermissions=to_revoke,
+        )
+        return f"Revoked {len(to_revoke)} exposed public ingress rule(s) from security group {group_id}."
+
+    def scan_idle_ai_endpoints(self) -> list:
+        """Flag idle SageMaker real-time endpoints and active Bedrock provisioned throughputs."""
+        sm = self.client("sagemaker")
+        cw = self.client("cloudwatch")
+        findings = []
+
+        endpoints = []
+        next_token = None
+        while True:
+            kwargs: dict = {"StatusEquals": "InService"}
+            if next_token:
+                kwargs["NextToken"] = next_token
+            resp = sm.list_endpoints(**kwargs)
+            if isinstance(resp, dict):
+                endpoints.extend(resp.get("Endpoints", []))
+                next_token = resp.get("NextToken")
+            else:
+                next_token = None
+            if not isinstance(next_token, str) or not next_token:
+                break
+
+        for ep in endpoints:
+            endpoint_name = ep.get("EndpointName")
+            if not endpoint_name:
+                continue
+
+            ep_desc = sm.describe_endpoint(EndpointName=endpoint_name)
+            if not isinstance(ep_desc, dict):
+                ep_desc = {}
+
+            creation_time = ep_desc.get("CreationTime") or ep.get("CreationTime")
+            age_hours = self._resource_age_hours(creation_time) if isinstance(creation_time, datetime) else None
+            if age_hours is not None and age_hours < MIN_INSTANCE_METRICS_AGE_HOURS:
+                continue
+
+            inv_pts = self._metric_averages(
+                cw,
+                "AWS/SageMaker",
+                "Invocations",
+                [{"Name": "EndpointName", "Value": endpoint_name}],
+                statistic="Sum",
+            )
+            total_invocations = float(sum(inv_pts)) if inv_pts else 0.0
+            if total_invocations > 0.0:
+                continue
+
+            variants = ep_desc.get("ProductionVariants") or []
+            if variants:
+                total_cost = 0.0
+                total_count = 0
+                primary_type = variants[0].get("InstanceType") or "ml.m5.large"
+                for variant in variants:
+                    v_type = variant.get("InstanceType") or "ml.m5.large"
+                    v_count = max(int(variant.get("CurrentInstanceCount") or 1), 1)
+                    total_cost += _monthly_sagemaker_cost(v_type) * v_count
+                    total_count += v_count
+                cost = round(total_cost, 2)
+            else:
+                primary_type = "ml.m5.large"
+                total_count = 1
+                cost = _monthly_sagemaker_cost(primary_type)
+
+            details = (
+                f"SageMaker endpoint {endpoint_name} ({primary_type} x{total_count}) "
+                f"recorded 0 Invocations over the last {LOOKBACK_DAYS} days."
+            )
+            findings.append({
+                "resource_id": endpoint_name,
+                "resource_type": "sagemaker_endpoint",
+                "issue": "Idle AI Endpoint",
+                "severity": "high",
+                "region": self.region,
+                "details": details,
+                "recommendation": "Delete or scale down idle SageMaker real-time endpoint to serverless inference.",
+                "estimated_monthly_cost": cost,
+                "estimated_monthly_savings": cost,
+                "actionable": False,
+                "remediation_mode": "manual_review",
+                "metrics": {
+                    "instance_type": primary_type,
+                    "instance_count": total_count,
+                    "invocations": total_invocations,
+                    "endpoint_arn": ep_desc.get("EndpointArn") or ep.get("EndpointArn"),
+                    "observation_days": LOOKBACK_DAYS,
+                    "actionable": False,
+                    "remediation_mode": "manual_review",
+                    "blocking_dependencies": [],
+                },
+            })
+
+        try:
+            bedrock = self.client("bedrock")
+            summaries = []
+            next_token = None
+            while True:
+                kwargs = {"nextToken": next_token} if next_token else {}
+                resp = bedrock.list_provisioned_model_throughputs(**kwargs)
+                if isinstance(resp, dict):
+                    summaries.extend(resp.get("provisionedModelSummaries", []))
+                    next_token = resp.get("nextToken")
+                else:
+                    next_token = None
+                if not isinstance(next_token, str) or not next_token:
+                    break
+
+            for item in summaries:
+                if item.get("status") != "InService":
+                    continue
+                model_name = item.get("provisionedModelName") or item.get("provisionedModelArn")
+                if not model_name:
+                    continue
+                model_units = item.get("modelUnits") or 1
+                details = (
+                    f"Bedrock provisioned model throughput {model_name} ({model_units} model unit(s)) "
+                    "is InService; review utilization and commitment status."
+                )
+                findings.append({
+                    "resource_id": model_name,
+                    "resource_type": "bedrock_provisioned_model",
+                    "issue": "Idle AI Endpoint",
+                    "severity": "high",
+                    "region": self.region,
+                    "details": details,
+                    "recommendation": "Review Bedrock provisioned throughput utilization and delete or downgrade unused provisioned capacity.",
+                    "estimated_monthly_cost": 500.0,
+                    "estimated_monthly_savings": 500.0,
+                    "actionable": False,
+                    "remediation_mode": "manual_review",
+                    "metrics": {
+                        "provisioned_model_arn": item.get("provisionedModelArn"),
+                        "model_arn": item.get("modelArn"),
+                        "model_units": model_units,
+                        "commitment_duration": item.get("commitmentDuration"),
+                        "status": item.get("status"),
+                        "actionable": False,
+                        "remediation_mode": "manual_review",
+                        "blocking_dependencies": [],
+                    },
+                })
+        except (ClientError, BotoCoreError, Exception) as e:
+            logger.info("Bedrock provisioned throughput scan skipped in %s: %s", self.region, e)
+
+        return findings
+
     def snapshot_volume_before_delete(self, volume_id: str) -> str:
         """Create a tagged pre-deletion safety snapshot for an EBS volume."""
         if not volume_id:
@@ -1579,6 +2027,8 @@ class AWSEngine:
             ("Aged EBS snapshots", self.scan_aged_snapshots),
             ("Idle load balancers", self.scan_idle_load_balancers),
             ("CloudWatch log retention", self.scan_cloudwatch_logs),
+            ("Security group exposure", self.scan_open_security_groups),
+            ("AI endpoints idle", self.scan_idle_ai_endpoints),
         ]
         if include_global:
             scanners.append(("S3 exposure", self.scan_public_s3))
