@@ -2619,6 +2619,282 @@
   white-space: nowrap;
 }
 
+/* Saved AWS Accounts / Client Workspaces Switcher */
+.connectionsCard {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  padding: 16px;
+  margin-bottom: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.connectionsHeader {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.connectionsTitle {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.connectionsQuota {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-strong);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  border-radius: 9999px;
+  padding: 4px 10px;
+  white-space: nowrap;
+}
+
+.connectionsList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.connectionRow {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  transition: border-color 0.2s ease, background-color 0.2s ease;
+}
+
+.connectionRowActive {
+  border-color: var(--success-border);
+  background: var(--success-bg);
+}
+
+.connectionMeta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.connectionNameRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.connectionName {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.connectionSub {
+  font-size: 11.5px;
+  font-family: var(--font-geist-mono), monospace;
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+.connectionActiveBadge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  padding: 3px 8px;
+  border-radius: 9999px;
+  background: var(--success-bg);
+  color: var(--success);
+  border: 1px solid var(--success-border);
+  white-space: nowrap;
+}
+
+.connectionActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.connectionSwitchBtn {
+  min-height: 40px;
+  padding: 8px 14px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  color: var(--accent-strong);
+  font-family: "Jost", sans-serif;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.2s ease;
+}
+
+.connectionSwitchBtn:hover:not(:disabled) {
+  background: var(--bg-subtle-strong);
+  border-color: var(--border-strong);
+}
+
+.connectionSwitchBtn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.connectionRemoveBtn {
+  min-height: 40px;
+  padding: 8px 14px;
+  border-radius: 6px;
+  background: transparent;
+  border: 1px solid var(--danger-border);
+  color: var(--danger);
+  font-family: "Jost", sans-serif;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.2s ease;
+}
+
+.connectionRemoveBtn:hover:not(:disabled) {
+  background: var(--danger-bg);
+}
+
+.connectionRemoveBtn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Scan-over-Scan Drift Bar */
+.driftBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+}
+
+.driftLabel {
+  font-family: "Jost", sans-serif;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-secondary);
+}
+
+.driftChips {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.driftChip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 4px 10px;
+  border-radius: 9999px;
+  font-family: "Jost", sans-serif;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-default);
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.driftChipWarn {
+  background: var(--warning-bg);
+  border-color: var(--warning-border);
+  color: var(--warning);
+}
+
+.driftChipSuccess {
+  background: var(--success-bg);
+  border-color: var(--success-border);
+  color: var(--success);
+}
+
+.driftChipDanger {
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+/* Upgrade Nudge Banner */
+.upgradeNudgeBanner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 14px 18px;
+  border-radius: 10px;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-sm);
+}
+
+.upgradeNudgeText {
+  margin: 0;
+  font-family: "Jost", sans-serif;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  line-height: 1.5;
+  flex: 1 1 240px;
+}
+
+.upgradeNudgeBtn {
+  min-height: 40px;
+  padding: 9px 18px;
+  border-radius: 9999px;
+  border: none;
+  background: var(--accent-gradient);
+  color: var(--accent-contrast);
+  font-family: "Jost", sans-serif;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: var(--shadow-sm);
+  transition: all 0.2s ease;
+}
+
+.upgradeNudgeBtn:hover {
+  background: var(--accent-gradient-hover);
+  transform: translateY(-1px);
+  box-shadow: var(--shadow-md);
+}
+
 /* Mobile-only navigation controls (hidden on desktop > 768px) */
 .mobileMenuBtn,
 .sidebarCloseBtn,
@@ -2957,6 +3233,26 @@
   .iamModalDialog {
     padding: 18px 16px;
   }
+
+  .connectionRow {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .connectionActions {
+    width: 100%;
+  }
+
+  .connectionSwitchBtn,
+  .connectionRemoveBtn {
+    flex: 1 1 120px;
+    min-height: 40px;
+  }
+
+  .driftBar {
+    flex-direction: column;
+    align-items: flex-start;
+  }
 }
 
 @media (max-width: 480px) {
@@ -2970,5 +3266,15 @@
 
   .confirmActions {
     flex-direction: column;
+  }
+
+  .upgradeNudgeBanner {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .upgradeNudgeBtn {
+    width: 100%;
+    text-align: center;
   }
 }

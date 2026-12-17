@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import styles from "@/app/src/main_page/page.module.css";
 import TabFilters from "@/app/components/TabFilters";
-import CodeDrawer from "@/app/components/CodeDrawer";
+import CodeDrawer, { generateTerraformFallback } from "@/app/components/CodeDrawer";
 import { useAuth } from "@/app/context/AuthContext";
 import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
+import { formatCurrency } from "@/app/lib/format";
 import {
   getDevSessionKeys,
   getPreferredRegion,
@@ -13,6 +14,7 @@ import type {
   DashboardTab,
   Finding,
   LeastPrivilegeResult,
+  ScanDriftSummary,
 } from "@/app/lib/types";
 
 interface FindingsPanelProps {
@@ -32,6 +34,7 @@ interface FindingsPanelProps {
   setActiveTab: (tab: DashboardTab) => void;
   onScanAgain?: () => void;
   onUpgradeClick?: () => void;
+  driftSummary?: ScanDriftSummary | null;
 }
 
 const COST_TYPE_MARKERS = [
@@ -48,8 +51,17 @@ const COST_TYPE_MARKERS = [
   "load_balancer",
   "log",
   "log_group",
+  "sagemaker",
+  "bedrock",
+  "ai endpoint",
+  "ai_endpoint",
 ];
-const SECURITY_TYPE_MARKERS = ["s3", "iam"];
+const SECURITY_TYPE_MARKERS = ["s3", "iam", "security group", "security_group"];
+
+function isSecurityGroupFinding(finding: Finding): boolean {
+  const lower = finding.type.toLowerCase();
+  return lower.includes("security group") || lower.includes("security_group");
+}
 
 function isCostFinding(finding: Finding): boolean {
   const lower = finding.type.toLowerCase();
@@ -65,6 +77,17 @@ function isSecurityFinding(finding: Finding): boolean {
 function actionSummary(finding: Finding): string {
   const type = finding.type;
   const lower = type.toLowerCase();
+  if (lower.includes("security group") || lower.includes("security_group")) {
+    return `revoke public 0.0.0.0/0 ingress rule(s) on security group ${finding.id}`;
+  }
+  if (
+    lower.includes("sagemaker") ||
+    lower.includes("bedrock") ||
+    lower.includes("ai endpoint") ||
+    lower.includes("ai_endpoint")
+  ) {
+    return `decommission idle AI endpoint ${finding.id}`;
+  }
   if (lower.includes("nat")) return `delete idle NAT Gateway ${finding.id}`;
   if (lower.includes("elastic ip") || lower.includes("elastic_ip")) {
     return `release unattached Elastic IP ${finding.id}`;
@@ -106,6 +129,10 @@ function isDestructive(finding: Finding): boolean {
     "elastic_ip",
     "load balancer",
     "load_balancer",
+    "sagemaker",
+    "bedrock",
+    "ai endpoint",
+    "ai_endpoint",
   ].some((t) => lower.includes(t));
 }
 
@@ -124,6 +151,7 @@ function blockerLines(finding: Finding): string[] {
 
 function approveButtonLabel(finding: Finding): string {
   const lower = finding.type.toLowerCase();
+  if (isSecurityGroupFinding(finding)) return "Revoke public rule";
   if (finding.type.includes("Scaling")) {
     return `Scale to ${finding.metrics?.suggested_type || "t3.micro"}`;
   }
@@ -136,15 +164,7 @@ function approveButtonLabel(finding: Finding): string {
 
 function buildFallbackPrDiff(finding: Finding): string {
   if (finding.terraform_diff?.trim()) return finding.terraform_diff.trim();
-  const tfName = finding.id.replace(/[^a-zA-Z0-9_]/g, "_").replace(/^_+|_+$/g, "") || "target";
-  const lower = finding.type.toLowerCase();
-  if (lower.includes("log")) {
-    return `resource "aws_cloudwatch_log_group" "${tfName}" {\n  name              = "${finding.id}"\n+ retention_in_days = 30\n}`;
-  }
-  if (lower.includes("s3")) {
-    return `resource "aws_s3_bucket_public_access_block" "${tfName}" {\n  bucket                  = "${finding.id}"\n+ block_public_acls       = true\n+ ignore_public_acls      = true\n+ block_public_policy     = true\n+ restrict_public_buckets = true\n}`;
-  }
-  return `# Tuff remediation for ${finding.type}: ${finding.id}\n# ${finding.recommended_action || "Review and apply change."}`;
+  return generateTerraformFallback(finding);
 }
 
 export default function FindingsPanel({
@@ -159,6 +179,7 @@ export default function FindingsPanel({
   setActiveTab,
   onScanAgain,
   onUpgradeClick,
+  driftSummary,
 }: FindingsPanelProps) {
   const { user } = useAuth();
   const [regionFilter, setRegionFilter] = useState<string>("all");
@@ -496,6 +517,52 @@ export default function FindingsPanel({
           <p role="alert" className={styles.awsError}>
             {toolbarError}
           </p>
+        )}
+        {driftSummary?.has_comparison && (
+          <div className={styles.driftBar} role="region" aria-label="Scan-over-scan drift summary">
+            <span className={styles.driftLabel}>Scan-over-scan drift</span>
+            <div className={styles.driftChips}>
+              <span
+                className={
+                  driftSummary.new_findings_count > 0
+                    ? `${styles.driftChip} ${styles.driftChipWarn}`
+                    : styles.driftChip
+                }
+              >
+                +{driftSummary.new_findings_count} new
+              </span>
+              <span
+                className={
+                  driftSummary.resolved_findings_count > 0
+                    ? `${styles.driftChip} ${styles.driftChipSuccess}`
+                    : styles.driftChip
+                }
+              >
+                -{driftSummary.resolved_findings_count} resolved
+              </span>
+              <span
+                className={
+                  driftSummary.new_security_drift_count > 0
+                    ? `${styles.driftChip} ${styles.driftChipDanger}`
+                    : styles.driftChip
+                }
+              >
+                {driftSummary.new_security_drift_count} security drift
+              </span>
+              <span
+                className={
+                  driftSummary.waste_delta > 0
+                    ? `${styles.driftChip} ${styles.driftChipDanger}`
+                    : driftSummary.waste_delta < 0
+                      ? `${styles.driftChip} ${styles.driftChipSuccess}`
+                      : styles.driftChip
+                }
+              >
+                {driftSummary.waste_delta > 0 ? "+" : ""}
+                {formatCurrency(driftSummary.waste_delta)}/mo waste
+              </span>
+            </div>
+          </div>
         )}
         <TabFilters
           activeTab={activeTab}
@@ -928,7 +995,9 @@ export default function FindingsPanel({
                           ? `Resize (${selectedFinding.metrics?.suggested_type || "t3.micro"})`
                           : selectedFinding.type.includes("VPC")
                             ? "Cleanup & Delete"
-                            : "Approve & Execute"}
+                            : isSecurityGroupFinding(selectedFinding)
+                              ? "Revoke public rule"
+                              : "Approve & Execute"}
                       </button>
                     </>
                   ) : (

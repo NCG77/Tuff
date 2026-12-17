@@ -22,6 +22,8 @@ export const api = {
     verifyPayment: `${API_URL}/api/user/verify-payment`,
     awsOnboarding: `${API_URL}/api/aws/onboarding`,
     awsConnection: `${API_URL}/api/aws/connection`,
+    awsConnectionDefault: (id: number) => `${API_URL}/api/aws/connection/${id}/default`,
+    scansDrift: `${API_URL}/api/scans/drift`,
     dodoCheckout: `${API_URL}/api/payments/dodo/checkout`,
     iamLeastPrivilege: `${API_URL}/api/iam/least-privilege`,
     notifications: `${API_URL}/api/integrations/notifications`,
@@ -112,6 +114,27 @@ export function isTuffCreditsExhausted(status: number, detail: unknown): boolean
   return /TUFF_CREDITS_EXHAUSTED|free AI credits|Upgrade to Pro to continue analysing/i.test(
     text,
   );
+}
+
+/**
+ * True when the user reached their plan's saved AWS account quota.
+ */
+export function isTuffAccountLimitReached(status: number, detail: unknown): boolean {
+  if (status !== 402) return false;
+
+  if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
+    const code = (detail as { code?: unknown }).code;
+    if (code === 'TUFF_ACCOUNT_LIMIT_REACHED') return true;
+  }
+
+  const text =
+    typeof detail === 'string'
+      ? detail
+      : detail && typeof detail === 'object' && !Array.isArray(detail)
+        ? String((detail as { message?: unknown }).message ?? '')
+        : '';
+
+  return /TUFF_ACCOUNT_LIMIT_REACHED/i.test(text);
 }
 
 /** Parse FastAPI `detail` (string | object | list) from a raw response body. */

@@ -31,7 +31,7 @@ import {
   loadAwsConnection,
   setPreferredRegion,
 } from "@/app/lib/credentials";
-import { sumSavings } from "@/app/lib/format";
+import { formatCurrency, sumSavings } from "@/app/lib/format";
 import {
   clearDashboardCache,
   readDashboardCache,
@@ -42,6 +42,8 @@ import type {
   AlertConfig,
   DashboardTab,
   Finding,
+  ScanDriftSummary,
+  TierEntitlements,
   TriggeredAlert,
 } from "@/app/lib/types";
 import styles from "./page.module.css";
@@ -55,7 +57,12 @@ const TAB_TITLES: Record<DashboardTab, string> = {
   help: "Help & Documentation",
 };
 
-type ProfileSlice = { tier: string; credits: number };
+type ProfileSlice = {
+  tier: string;
+  credits: number;
+  entitlements?: TierEntitlements | null;
+  awsAccountsCount?: number;
+};
 type AlertsSlice = { configs: AlertConfig[]; triggered: TriggeredAlert[] };
 type LogsSlice = ActionRecord[];
 
@@ -105,6 +112,9 @@ function mapAlertConfigs(configs: Array<Record<string, unknown>> | undefined): A
 function defaultActionFor(finding: Finding): string {
   const type = finding.type || "";
   const lower = type.toLowerCase();
+  if (lower.includes("security group") || lower.includes("security_group")) {
+    return "revoke_sg_ingress";
+  }
   if (lower.includes("log")) return "set_log_retention";
   if (lower.includes("elastic ip") || lower.includes("elastic_ip")) return "release_eip";
   if (lower.includes("nat")) return "delete_nat_gateway";
@@ -140,6 +150,21 @@ function matchesResourceCategory(findingType: string, category: string): boolean
   if (lowerCat === "load_balancer") {
     return lowerType.includes("load_balancer") || lowerType.includes("load balancer");
   }
+  if (lowerCat === "security_group") {
+    return (
+      lowerType.includes("security_group") ||
+      lowerType.includes("security group") ||
+      lowerType.includes("sg ingress")
+    );
+  }
+  if (lowerCat === "ai_endpoint") {
+    return (
+      lowerType.includes("ai_endpoint") ||
+      lowerType.includes("ai endpoint") ||
+      lowerType.includes("sagemaker") ||
+      lowerType.includes("bedrock")
+    );
+  }
   return lowerType.includes(lowerCat);
 }
 
@@ -162,6 +187,9 @@ export default function MainPage() {
 
   const [tier, setTier] = useState<string>("free");
   const [credits, setCredits] = useState<number>(0);
+  const [entitlements, setEntitlements] = useState<TierEntitlements | null>(null);
+  const [awsAccountsCount, setAwsAccountsCount] = useState<number>(0);
+  const [driftSummary, setDriftSummary] = useState<ScanDriftSummary | null>(null);
   const [isPricingModalOpen, setIsPricingModalOpen] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
@@ -210,6 +238,12 @@ export default function MainPage() {
         if (cached) {
           setTier(cached.tier);
           setCredits(cached.credits);
+          if (cached.entitlements !== undefined) {
+            setEntitlements(cached.entitlements ?? null);
+          }
+          if (typeof cached.awsAccountsCount === "number") {
+            setAwsAccountsCount(cached.awsAccountsCount);
+          }
           return;
         }
       }
@@ -232,11 +266,23 @@ export default function MainPage() {
           const tierValue = data.profile?.tier ?? "free";
           const creditsValue =
             typeof data.profile?.credits === "number" ? data.profile.credits : 0;
+          const entitlementsValue: TierEntitlements | null =
+            data.profile?.entitlements ?? data.entitlements ?? null;
+          const accountsCountValue =
+            typeof data.profile?.aws_accounts_count === "number"
+              ? data.profile.aws_accounts_count
+              : typeof data.aws_accounts_count === "number"
+                ? data.aws_accounts_count
+                : 0;
           setTier(tierValue);
           setCredits(creditsValue);
+          setEntitlements(entitlementsValue);
+          setAwsAccountsCount(accountsCountValue);
           writeDashboardCache<ProfileSlice>(uid, "profile", {
             tier: tierValue,
             credits: creditsValue,
+            entitlements: entitlementsValue,
+            awsAccountsCount: accountsCountValue,
           });
           if (typeof data.timing_ms === "number") {
             devLog(`bootstrap profile ${data.timing_ms}ms`);
@@ -471,6 +517,74 @@ export default function MainPage() {
     return () => clearTimeout(timer);
   }, [notice]);
 
+  const fetchDriftSummary = useCallback(async () => {
+    if (!user) return;
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch(api.endpoints.scansDrift, {
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as ScanDriftSummary;
+      setDriftSummary(data);
+    } catch (err) {
+      devLog("Failed to load scan drift summary", err);
+    }
+  }, [user]);
+
+  useEffect(() => {
+    if (!user) return;
+    let cancelled = false;
+
+    const loadInitialDrift = async () => {
+      try {
+        const token = await user.getIdToken();
+        if (cancelled) return;
+        const res = await fetch(api.endpoints.scansDrift, {
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+        });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as ScanDriftSummary;
+        if (!cancelled) {
+          setDriftSummary(data);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          devLog("Failed to load scan drift summary", err);
+        }
+      }
+    };
+
+    void loadInitialDrift();
+    return () => {
+      cancelled = true;
+    };
+  }, [user]);
+
+  const handleConnectionChange = useCallback(
+    (nextCount?: number) => {
+      if (typeof nextCount === "number") {
+        setAwsAccountsCount(nextCount);
+      }
+      if (user?.uid) {
+        writeDashboardCache<ProfileSlice>(user.uid, "profile", {
+          tier,
+          credits,
+          entitlements,
+          awsAccountsCount: typeof nextCount === "number" ? nextCount : awsAccountsCount,
+        });
+      }
+      setProfileVersion((v) => v + 1);
+    },
+    [user, tier, credits, entitlements, awsAccountsCount],
+  );
+
   const handleScanSuccess = useCallback(
     (liveData: Finding[], meta?: { region: string; roleArn?: string; useAi?: boolean }) => {
       setFindings(liveData);
@@ -486,8 +600,9 @@ export default function MainPage() {
           ? `Scan complete — ${liveData.length} finding(s) need review.`
           : "Scan complete — no waste or exposure detected.",
       );
+      void fetchDriftSummary();
     },
-    [],
+    [fetchDriftSummary],
   );
 
   const handleApprove = async (
@@ -688,6 +803,8 @@ export default function MainPage() {
           writeDashboardCache<ProfileSlice>(user.uid, "profile", {
             tier,
             credits: data.credits_remaining,
+            entitlements,
+            awsAccountsCount,
           });
         }
       }
@@ -979,14 +1096,14 @@ export default function MainPage() {
             <div className={styles.topbarPlanWrap}>
               <div className={styles.planBadge} title={`${credits} AI credits remaining`}>
                 <div
-                  className={tier === "pro" ? `${styles.planDot} ${styles.planDotPro}` : styles.planDot}
+                  className={tier !== "free" ? `${styles.planDot} ${styles.planDotPro}` : styles.planDot}
                 />
                 <span className={styles.planName}>{tier} Plan</span>
                 <span className={styles.creditsBadge}>
                   {credits.toLocaleString()} Credits
                 </span>
               </div>
-              {tier !== "pro" && (
+              {tier !== "pro" && tier !== "agency" && (
                 <button
                   type="button"
                   onClick={() => setIsPricingModalOpen(true)}
@@ -1035,7 +1152,25 @@ export default function MainPage() {
             alertConfigs={alertConfigs}
             triggeredAlerts={visibleAlerts}
             onAlertTabClick={() => setActiveTab("alerts")}
+            driftSummary={driftSummary}
+            entitlements={entitlements}
+            awsAccountsCount={awsAccountsCount}
           />
+        )}
+
+        {tier === "free" && totalSavings > 0 && (
+          <div className={styles.upgradeNudgeBanner} role="region" aria-label="Plan upgrade suggestion">
+            <p className={styles.upgradeNudgeText}>
+              Tuff detected {formatCurrency(totalSavings)}/mo in cloud waste — upgrade to Indie ($19/mo) for continuous Slack/Discord drift alerts and 3 AWS accounts.
+            </p>
+            <button
+              type="button"
+              onClick={() => setIsPricingModalOpen(true)}
+              className={styles.upgradeNudgeBtn}
+            >
+              Upgrade
+            </button>
+          </div>
         )}
 
         {activeTab === "cost" && !costTabScanned && (
@@ -1062,9 +1197,14 @@ export default function MainPage() {
                   writeDashboardCache<ProfileSlice>(user.uid, "profile", {
                     tier,
                     credits: next,
+                    entitlements,
+                    awsAccountsCount,
                   });
                 }
               }}
+              maxAccounts={entitlements?.max_aws_accounts}
+              awsAccountsCount={awsAccountsCount}
+              onConnectionChange={handleConnectionChange}
             />
           </div>
         )}
@@ -1095,6 +1235,7 @@ export default function MainPage() {
                 setActiveTab={setActiveTab}
                 onScanAgain={() => setCostTabScanned(false)}
                 onUpgradeClick={() => setIsPricingModalOpen(true)}
+                driftSummary={driftSummary}
               />
             )
           )}

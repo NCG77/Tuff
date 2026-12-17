@@ -4,6 +4,7 @@ import {
   api,
   devLog,
   extractErrorMessage,
+  isTuffAccountLimitReached,
   isTuffCreditsExhausted,
   networkErrorMessage,
   parseErrorDetail,
@@ -20,7 +21,7 @@ import {
   validateDevKeysInput,
   validateRoleArn,
 } from "@/app/lib/credentials";
-import type { AwsOnboardingData, Finding } from "@/app/lib/types";
+import type { AwsConnectionItem, AwsOnboardingData, Finding } from "@/app/lib/types";
 
 interface AwsConnectFormProps {
   onScanComplete: (
@@ -29,6 +30,9 @@ interface AwsConnectFormProps {
   ) => void;
   onTokenLimit?: () => void;
   onCreditsChange?: (credits: number) => void;
+  maxAccounts?: number;
+  awsAccountsCount?: number;
+  onConnectionChange?: (connectedCount?: number) => void;
 }
 
 const REGIONS = [
@@ -50,6 +54,9 @@ export default function AwsConnectForm({
   onScanComplete,
   onTokenLimit,
   onCreditsChange,
+  maxAccounts,
+  awsAccountsCount,
+  onConnectionChange,
 }: AwsConnectFormProps) {
   const { user } = useAuth();
 
@@ -86,7 +93,14 @@ export default function AwsConnectForm({
   const [hasStoredConnection, setHasStoredConnection] = useState(
     Boolean(initial.roleArn || initial.devAccessKey),
   );
+  const [busyConnectionId, setBusyConnectionId] = useState<string | number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+
+  const savedConnections = useMemo(
+    () => (onboarding?.connections ?? []).filter((c) => Boolean(c.role_arn)),
+    [onboarding],
+  );
+  const connectedCount = onboarding ? savedConnections.length : (awsAccountsCount ?? 0);
 
   const applyOnboardingData = useCallback(
     (data: AwsOnboardingData) => {
@@ -112,8 +126,8 @@ export default function AwsConnectForm({
     [user],
   );
 
-  const fetchOnboarding = useCallback(async () => {
-    if (!user) return;
+  const fetchOnboarding = useCallback(async (): Promise<AwsOnboardingData | null> => {
+    if (!user) return null;
     setLoadingOnboarding(true);
     try {
       const token = await user.getIdToken();
@@ -130,13 +144,15 @@ export default function AwsConnectForm({
             "Could not load Cross-Account IAM Role onboarding details.",
           ),
         );
-        return;
+        return null;
       }
       const data = (await res.json()) as AwsOnboardingData;
       applyOnboardingData(data);
+      return data;
     } catch (err) {
       devLog("Failed to load AWS onboarding data", err);
       setError(networkErrorMessage());
+      return null;
     } finally {
       setLoadingOnboarding(false);
     }
@@ -293,9 +309,30 @@ export default function AwsConnectForm({
       });
 
       if (!connRes.ok) {
-        setError(
-          await extractErrorMessage(connRes, "Could not save AWS IAM Role connection."),
-        );
+        const bodyText = await connRes.text();
+        const detail = parseErrorDetail(bodyText);
+        if (isTuffAccountLimitReached(connRes.status, detail)) {
+          const limitMessage =
+            typeof detail === "object" &&
+            detail !== null &&
+            "message" in detail &&
+            typeof (detail as { message?: unknown }).message === "string"
+              ? (detail as { message: string }).message
+              : "AWS account limit reached for your current plan. Upgrade to connect more workspaces.";
+          setError(limitMessage);
+          onTokenLimit?.();
+          return;
+        }
+        let message = "Could not save AWS IAM Role connection.";
+        if (typeof detail === "string" && detail.trim()) {
+          message = detail;
+        } else if (detail && typeof detail === "object" && !Array.isArray(detail)) {
+          const nested = (detail as { message?: unknown }).message;
+          if (typeof nested === "string" && nested.trim()) message = nested;
+        } else if (bodyText.trim()) {
+          message = bodyText.slice(0, 300);
+        }
+        setError(message);
         return;
       }
 
@@ -306,6 +343,10 @@ export default function AwsConnectForm({
       });
       setPreferredRegion(region);
       setHasStoredConnection(true);
+      void fetchOnboarding().then((updated) => {
+        const nextCount = (updated?.connections ?? []).filter((c) => Boolean(c.role_arn)).length;
+        onConnectionChange?.(updated ? nextCount : undefined);
+      });
 
       const analyzeRes = await fetch(api.endpoints.analyze, {
         method: "POST",
@@ -404,6 +445,115 @@ export default function AwsConnectForm({
     setError("");
   };
 
+  const handleSwitchConnection = async (conn: AwsConnectionItem) => {
+    if (!user || conn.id === undefined || conn.id === null) return;
+    const numericId = Number(conn.id);
+    if (!Number.isFinite(numericId)) return;
+
+    setBusyConnectionId(conn.id);
+    setError("");
+    setSuccess("");
+
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch(api.endpoints.awsConnectionDefault(numericId), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      if (!res.ok) {
+        setError(await extractErrorMessage(res, "Could not switch AWS workspace."));
+        return;
+      }
+
+      const nextRegion = conn.region || getPreferredRegion();
+      saveAwsConnection(user.uid, {
+        roleArn: conn.role_arn,
+        region: nextRegion,
+        accountAlias: conn.account_alias || undefined,
+      });
+      setRoleArn(conn.role_arn);
+      setAccountAlias(conn.account_alias || "");
+      setRegion(nextRegion);
+      setPreferredRegion(nextRegion);
+      setHasStoredConnection(true);
+      setOnboarding((prev) =>
+        prev
+          ? {
+              ...prev,
+              connections: prev.connections.map((item) => ({
+                ...item,
+                is_default: item.id === conn.id,
+              })),
+            }
+          : prev,
+      );
+      onConnectionChange?.(savedConnections.length);
+      setSuccess(`Active workspace switched to ${conn.account_alias || conn.role_arn}.`);
+    } catch (err) {
+      devLog("Failed to switch AWS workspace", err);
+      setError(networkErrorMessage());
+    } finally {
+      setBusyConnectionId(null);
+    }
+  };
+
+  const handleRemoveConnection = async (conn: AwsConnectionItem) => {
+    if (!user || conn.id === undefined || conn.id === null) return;
+
+    setBusyConnectionId(conn.id);
+    setError("");
+    setSuccess("");
+
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch(`${api.endpoints.awsConnection}/${conn.id}`, {
+        method: "DELETE",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      if (!res.ok) {
+        setError(await extractErrorMessage(res, "Could not remove AWS workspace."));
+        return;
+      }
+
+      const updated = await fetchOnboarding();
+      const remaining = (updated?.connections ?? []).filter((c) => Boolean(c.role_arn));
+      const activeStored = loadAwsConnection(user.uid);
+      if (activeStored?.roleArn === conn.role_arn || roleArn.trim() === conn.role_arn) {
+        const replacement = remaining.find((c) => c.is_default) || remaining[0];
+        if (replacement?.role_arn) {
+          const nextRegion = replacement.region || getPreferredRegion();
+          saveAwsConnection(user.uid, {
+            roleArn: replacement.role_arn,
+            region: nextRegion,
+            accountAlias: replacement.account_alias || undefined,
+          });
+          setRoleArn(replacement.role_arn);
+          setAccountAlias(replacement.account_alias || "");
+          setRegion(nextRegion);
+          setHasStoredConnection(true);
+        } else {
+          clearCredentials();
+          setRoleArn("");
+          setAccountAlias("");
+          setHasStoredConnection(false);
+        }
+      }
+      onConnectionChange?.(remaining.length);
+      setSuccess(`Removed workspace ${conn.account_alias || conn.role_arn}.`);
+    } catch (err) {
+      devLog("Failed to remove AWS workspace", err);
+      setError(networkErrorMessage());
+    } finally {
+      setBusyConnectionId(null);
+    }
+  };
+
   const canRoleScan = !scanning && roleArn.trim().length > 0;
   const canDevScan =
     !scanning && devAccessKey.trim().length > 0 && devSecretKey.trim().length > 0;
@@ -448,6 +598,86 @@ export default function AwsConnectForm({
         <p role="status" className={styles.awsSuccess}>
           ✓ {success}
         </p>
+      )}
+
+      {(savedConnections.length > 0 || typeof maxAccounts === "number") && (
+        <div className={styles.connectionsCard}>
+          <div className={styles.connectionsHeader}>
+            <p className={styles.connectionsTitle}>
+              Saved AWS Accounts / Client Workspaces
+            </p>
+            {typeof maxAccounts === "number" && (
+              <span className={styles.connectionsQuota}>
+                {connectedCount} / {maxAccounts} AWS accounts
+              </span>
+            )}
+          </div>
+
+          {savedConnections.length === 0 ? (
+            <p className={styles.onboardingStepDesc}>
+              No saved workspaces yet. Deploy the role below and save your first IAM Role ARN.
+            </p>
+          ) : (
+            <div className={styles.connectionsList}>
+              {savedConnections.map((conn, idx) => {
+                const key = conn.id ?? `${conn.role_arn}-${idx}`;
+                const label = conn.account_alias || conn.role_arn;
+                const isBusy = busyConnectionId !== null && busyConnectionId === conn.id;
+                return (
+                  <div
+                    key={key}
+                    className={
+                      conn.is_default
+                        ? `${styles.connectionRow} ${styles.connectionRowActive}`
+                        : styles.connectionRow
+                    }
+                  >
+                    <div className={styles.connectionMeta}>
+                      <div className={styles.connectionNameRow}>
+                        <span className={styles.connectionName} title={conn.role_arn}>
+                          {label}
+                        </span>
+                        {conn.is_default && (
+                          <span className={styles.connectionActiveBadge}>Active</span>
+                        )}
+                      </div>
+                      <span className={styles.connectionSub}>
+                        {conn.region || "us-east-1"}
+                        {conn.account_alias ? ` · ${conn.role_arn}` : ""}
+                      </span>
+                    </div>
+
+                    <div className={styles.connectionActions}>
+                      <button
+                        type="button"
+                        disabled={
+                          Boolean(conn.is_default) ||
+                          scanning ||
+                          busyConnectionId !== null ||
+                          conn.id == null
+                        }
+                        onClick={() => handleSwitchConnection(conn)}
+                        className={styles.connectionSwitchBtn}
+                        aria-label={`Switch to ${label}`}
+                      >
+                        {isBusy ? "Working…" : "Switch / Use"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={scanning || busyConnectionId !== null || conn.id == null}
+                        onClick={() => handleRemoveConnection(conn)}
+                        className={styles.connectionRemoveBtn}
+                        aria-label={`Remove ${label}`}
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
       )}
 
       <div className={styles.onboardingCard}>

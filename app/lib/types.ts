@@ -88,6 +88,44 @@ export interface LeastPrivilegeResult {
   validation_findings: AccessAnalyzerValidationFinding[];
 }
 
+/** Plan-level feature and quota entitlements returned by `/api/user/sync` and `/api/me/bootstrap`. */
+export interface TierEntitlements {
+  max_aws_accounts: number;
+  ai_explanations_per_month: number;
+  github_pr: boolean;
+  audit_reports: boolean;
+  cloudtrail_iam: boolean;
+}
+
+/** Individual finding summary entry inside a scan-over-scan drift comparison. */
+export interface ScanDriftFindingItem {
+  id?: string;
+  resource_id?: string;
+  type?: string;
+  issue?: string;
+  region?: string;
+  severity?: string;
+  save?: string | number;
+  [key: string]: unknown;
+}
+
+/** Scan-over-scan security drift and monthly waste delta from `/api/scans/drift`. */
+export interface ScanDriftSummary {
+  has_comparison: boolean;
+  latest_scan_id: string | null;
+  previous_scan_id: string | null;
+  latest_timestamp: string | null;
+  previous_timestamp: string | null;
+  new_findings_count: number;
+  resolved_findings_count: number;
+  new_security_drift_count: number;
+  latest_monthly_waste: number;
+  previous_monthly_waste: number;
+  waste_delta: number;
+  new_findings: ScanDriftFindingItem[];
+  resolved_findings: ScanDriftFindingItem[];
+}
+
 export interface AlertConfig {
   id: string;
   resourceType: string;

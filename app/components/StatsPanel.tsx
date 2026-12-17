@@ -1,6 +1,12 @@
 import styles from "@/app/src/main_page/page.module.css";
 import { formatCurrency } from "@/app/lib/format";
-import type { AlertConfig, Finding, TriggeredAlert } from "@/app/lib/types";
+import type {
+  AlertConfig,
+  Finding,
+  ScanDriftSummary,
+  TierEntitlements,
+  TriggeredAlert,
+} from "@/app/lib/types";
 
 interface StatsPanelProps {
   findings: Finding[];
@@ -10,6 +16,9 @@ interface StatsPanelProps {
   alertConfigs: AlertConfig[];
   triggeredAlerts: TriggeredAlert[];
   onAlertTabClick: () => void;
+  driftSummary?: ScanDriftSummary | null;
+  entitlements?: TierEntitlements | null;
+  awsAccountsCount?: number;
 }
 
 export default function StatsPanel({
@@ -20,11 +29,18 @@ export default function StatsPanel({
   alertConfigs,
   triggeredAlerts,
   onAlertTabClick,
+  driftSummary,
+  entitlements,
+  awsAccountsCount,
 }: StatsPanelProps) {
   const openFindings = findings.filter((f) => !dismissed.has(f.uid));
   const criticalCount = openFindings.filter(
     (f) => f.severity === "critical" || f.priority === "high",
   ).length;
+
+  const hasDrift = Boolean(driftSummary?.has_comparison);
+  const wasteDelta = driftSummary?.waste_delta ?? 0;
+  const wasteDeltaSign = wasteDelta > 0 ? "+" : "";
 
   return (
     <div className={styles.statsGrid}>
@@ -33,6 +49,9 @@ export default function StatsPanel({
         <h2 className={styles.statValue}>{openFindings.length}</h2>
         <span className={styles.positive}>
           {criticalCount > 0 ? `${criticalCount} high priority` : "none high priority"}
+          {hasDrift && driftSummary
+            ? ` · +${driftSummary.new_findings_count} / -${driftSummary.resolved_findings_count} vs prev`
+            : ""}
         </span>
       </div>
 
@@ -41,13 +60,21 @@ export default function StatsPanel({
         {/* Formatted adaptively: the previous fixed "/1000 + K" rendered $450
             as "$0.5K" and $40 as "$0.0K", which read as no savings at all. */}
         <h2 className={styles.statValue}>{formatCurrency(totalSavings)}</h2>
-        <span className={styles.positive}>per month, estimated</span>
+        <span className={styles.positive}>
+          {hasDrift && wasteDelta !== 0
+            ? `${wasteDeltaSign}${formatCurrency(wasteDelta)}/mo vs prev scan`
+            : "per month, estimated"}
+        </span>
       </div>
 
       <div className={styles.card}>
         <p className={styles.statLabel}>Actions Approved</p>
         <h2 className={styles.statValue}>{approved.size}</h2>
-        <span className={styles.statMuted}>this session</span>
+        <span className={styles.statMuted}>
+          {typeof awsAccountsCount === "number" && entitlements?.max_aws_accounts
+            ? `${awsAccountsCount} / ${entitlements.max_aws_accounts} AWS accounts`
+            : "this session"}
+        </span>
       </div>
 
       <button

@@ -18,6 +18,8 @@ const RESOURCE_TYPES = [
   { id: "snapshot", title: "Aged Snapshots", desc: "Flag EBS snapshots older than 90 days" },
   { id: "load_balancer", title: "Load Balancers", desc: "Detect idle ALB/NLB endpoints" },
   { id: "log_group", title: "CloudWatch Logs", desc: "Find log groups with unbounded retention" },
+  { id: "security_group", title: "Security Groups", desc: "Detect public 0.0.0.0/0 ingress rules" },
+  { id: "ai_endpoint", title: "AI Endpoints", desc: "Spot idle SageMaker & Bedrock endpoints" },
   { id: "all", title: "All Resources", desc: "Comprehensive infrastructure scan" },
 ];
 

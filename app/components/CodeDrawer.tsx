@@ -65,15 +65,75 @@ function generateCliFallback(item: Finding): string {
   if (lower.includes("stopped")) {
     return `aws ec2 terminate-instances \\\n  --instance-ids ${item.id} \\\n  --region ${region}`;
   }
+  if (lower.includes("security group") || lower.includes("security_group")) {
+    const proto = String(item.metrics?.protocol ?? "tcp");
+    const port = item.metrics?.from_port ?? item.metrics?.port ?? 22;
+    const cidr = String(item.metrics?.cidr ?? "0.0.0.0/0");
+    return (
+      `aws ec2 revoke-security-group-ingress \\\n` +
+      `  --group-id ${item.id} \\\n` +
+      `  --protocol ${proto} \\\n` +
+      `  --port ${port} \\\n` +
+      `  --cidr ${cidr} \\\n` +
+      `  --region ${region}`
+    );
+  }
+  if (lower.includes("bedrock")) {
+    return (
+      `aws bedrock delete-provisioned-model-throughput \\\n` +
+      `  --provisioned-model-id "${item.id}" \\\n` +
+      `  --region ${region}`
+    );
+  }
+  if (
+    lower.includes("sagemaker") ||
+    lower.includes("ai endpoint") ||
+    lower.includes("ai_endpoint")
+  ) {
+    return (
+      `aws sagemaker delete-endpoint \\\n` +
+      `  --endpoint-name "${item.id}" \\\n` +
+      `  --region ${region}`
+    );
+  }
   if (lower.includes("ec2")) {
     return `aws ec2 stop-instances \\\n  --instance-ids ${item.id} \\\n  --region ${region}`;
   }
   return `aws s3api put-public-access-block \\\n  --bucket ${item.id} \\\n  --public-access-block-configuration \\\n  "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"`;
 }
 
-function generateTerraformFallback(item: Finding): string {
+/** Generate a deterministic Terraform HCL diff fallback when the backend omits `terraform_diff`. */
+export function generateTerraformFallback(item: Finding): string {
   const lower = item.type.toLowerCase();
   const tfName = sanitizeTfName(item.id);
+
+  if (lower.includes("security group") || lower.includes("security_group")) {
+    const proto = String(item.metrics?.protocol ?? "tcp");
+    const fromPort = item.metrics?.from_port ?? item.metrics?.port ?? 22;
+    const toPort = item.metrics?.to_port ?? fromPort;
+    const cidr = String(item.metrics?.cidr ?? "0.0.0.0/0");
+    return (
+      `resource "aws_security_group" "${tfName}" {\n` +
+      `  # Revoke public ${cidr} ingress on ${item.id}\n` +
+      `- ingress {\n` +
+      `-   from_port   = ${fromPort}\n` +
+      `-   to_port     = ${toPort}\n` +
+      `-   protocol    = "${proto}"\n` +
+      `-   cidr_blocks = ["${cidr}"]\n` +
+      `- }\n` +
+      `}`
+    );
+  }
+  if (lower.includes("bedrock")) {
+    return `- resource "aws_bedrock_provisioned_model_throughput" "${tfName}" {\n-   provisioned_model_name = "${item.id}"\n- }`;
+  }
+  if (
+    lower.includes("sagemaker") ||
+    lower.includes("ai endpoint") ||
+    lower.includes("ai_endpoint")
+  ) {
+    return `- resource "aws_sagemaker_endpoint" "${tfName}" {\n-   name = "${item.id}"\n- }`;
+  }
 
   if (lower.includes("nat")) {
     return `- resource "aws_nat_gateway" "${tfName}" {\n-   id = "${item.id}"\n- }`;
