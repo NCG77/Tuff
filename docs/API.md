@@ -54,10 +54,38 @@ curl -H "Authorization: Bearer $FIREBASE_TOKEN" http://localhost:8000/api/health
 ## User & Dashboard Bootstrap
 
 ### `POST /api/user/sync`
-Provisions a `free` tier profile (`1000` initial credits) on first sign-in or returns the current profile.
+Provisions a `free` tier profile (`1000` initial credits) on first sign-in or returns the current profile alongside `entitlements` (`TIER_ENTITLEMENTS`) and `aws_accounts_count`.
+
+**Response (`200 OK`):**
+```json
+{
+  "status": "synchronized",
+  "tier": "free",
+  "credits": 1000,
+  "user_id": "<firebase-uid>",
+  "credits_per_finding": 100,
+  "entitlements": {
+    "max_aws_accounts": 1,
+    "ai_explanations_per_month": 15,
+    "github_pr": false,
+    "audit_reports": false,
+    "cloudtrail_iam": false
+  },
+  "aws_accounts_count": 0
+}
+```
+
+**`TIER_ENTITLEMENTS` by Plan Tier:**
+| Tier | `max_aws_accounts` | `ai_explanations_per_month` | `github_pr` | `audit_reports` | `cloudtrail_iam` |
+| --- | --- | --- | --- | --- | --- |
+| `free` | `1` | `15` | `false` | `false` | `false` |
+| `indie` | `3` | `10000` | `false` | `false` | `false` |
+| `startup` | `10` | `50000` | `true` | `true` | `true` |
+| `agency` | `25` | `200000` | `true` | `true` | `true` |
+| `pro` *(legacy)* | `10` | `50000` | `true` | `true` | `true` |
 
 ### `GET /api/me/bootstrap`
-Loads dashboard slices in a single authenticated database session.
+Loads dashboard slices in a single authenticated database session. When `profile` is included, `payload.profile` returns `tier`, `credits`, `user_id`, `credits_per_finding`, `entitlements`, and `aws_accounts_count`.
 
 **Query Parameters:**
 - `include` *(string, default: `"profile"`)* — Comma-separated values from `profile`, `alerts`, `logs`, or `all`.
@@ -102,7 +130,9 @@ Saves an IAM Role ARN (`arn:aws:iam::<12-digit-account-id>:role/<role-name>`) an
 }
 ```
 
-**Errors:** `400` if `role_arn` or `region` is invalid, or if `verify=true` and `sts:AssumeRole` fails.
+**Errors:**
+- `400` — Invalid `role_arn` or `region`, or `verify=true` and `sts:AssumeRole` fails.
+- `402` — `{"code": "TUFF_ACCOUNT_LIMIT_REACHED", "message": "..."}` when saving a new `role_arn` would exceed `TIER_ENTITLEMENTS[tier]["max_aws_accounts"]`.
 
 ```bash
 curl -X POST http://localhost:8000/api/aws/connection \
@@ -111,8 +141,40 @@ curl -X POST http://localhost:8000/api/aws/connection \
   -d '{"role_arn":"arn:aws:iam::123456789012:role/TuffReadOnlyAuditRole","region":"us-east-1","verify":true}'
 ```
 
+### `POST /api/aws/connection/{connection_id}/default`
+Promotes an existing configured `AwsConnection` owned by the caller to be the active/default workspace (`is_default: true`) and clears `is_default` on the caller's other connections.
+
+**Path Parameters:**
+- `connection_id` *(integer, required)* — ID of the saved `AwsConnection`.
+
+**Response (`200 OK`):**
+```json
+{
+  "status": "ok",
+  "connection": {
+    "id": 2,
+    "role_arn": "arn:aws:iam::210987654321:role/TuffReadOnlyAuditRole",
+    "region": "eu-west-1",
+    "account_alias": "staging-aws",
+    "external_id": "<external-id>",
+    "is_default": true,
+    "created_at": "2026-12-01T10:00:00+00:00",
+    "updated_at": "2026-12-17T10:00:00+00:00"
+  }
+}
+```
+
+**Errors:**
+- `400` — Connection does not have a `role_arn` configured.
+- `404` — Connection not found or not owned by the caller.
+
+```bash
+curl -X POST http://localhost:8000/api/aws/connection/2/default \
+  -H "Authorization: Bearer $FIREBASE_TOKEN"
+```
+
 ### `DELETE /api/aws/connection/{connection_id}`
-Deletes a saved AWS connection owned by the caller (`404` if not found).
+Deletes a saved AWS connection owned by the caller (`404` if not found) and promotes the most recently updated remaining connection to `is_default: true` if needed.
 
 ---
 
@@ -121,7 +183,7 @@ Deletes a saved AWS connection owned by the caller (`404` if not found).
 ### `POST /api/analyze`
 Rate limit: `6` requests per `300s` per user.
 
-Runs regional and global AWS scanners across EC2, EBS, S3, VPC, RDS, NAT Gateways, Elastic IPs, Aged Snapshots, Idle Load Balancers, and CloudWatch Logs. Uses the saved default `AwsConnection` (or explicit `role_arn`), or local-dev `aws_access_key` / `aws_secret_key` fallback.
+Runs regional and global AWS scanners across 12 AWS service scopes: EC2, EBS, S3, VPC, RDS, NAT Gateways, Elastic IPs, Aged Snapshots, Idle Load Balancers, CloudWatch Logs, Security Groups (public `0.0.0.0/0` / `::/0` SSH, RDP, and all-traffic ingress), and Idle AI Endpoints (zero-invocation SageMaker real-time endpoints and active Bedrock provisioned model throughputs). Uses the saved default `AwsConnection` (or explicit `role_arn`), or local-dev `aws_access_key` / `aws_secret_key` fallback.
 
 **Request Body:**
 ```json
@@ -152,7 +214,7 @@ Rate limit: `30` requests per `300s` per user.
 Validates (`dry_run: true`) or executes (`dry_run: false`) a remediation action and returns deterministic AWS CLI and Terraform HCL `artifacts`.
 
 **Supported `action_type` values:**
-- Non-destructive: `stop_instance`, `scale_instance`, `stop_rds`, `secure_s3`, `set_log_retention`, `release_eip`
+- Non-destructive: `stop_instance`, `scale_instance`, `stop_rds`, `secure_s3`, `revoke_sg_ingress`, `set_log_retention`, `release_eip`
 - Destructive (gated by `TUFF_ALLOW_LIVE_DESTRUCTIVE=true` when `dry_run=false`): `delete_instance`, `delete_volume`, `delete_vpc`, `delete_rds`, `delete_nat_gateway`
 
 **Request Body:**
@@ -170,6 +232,34 @@ Validates (`dry_run: true`) or executes (`dry_run: false`) a remediation action 
 - `403` — `dry_run=false` on a destructive action while `TUFF_ALLOW_LIVE_DESTRUCTIVE=false` (returns `detail.artifacts` with CLI & Terraform diffs).
 - `400` — Invalid `region`, `resource_id`, `action_type`, `target_type`, or missing AWS credentials.
 - `502` — AWS API error or pre-flight validation failure.
+
+### `GET /api/scans/drift`
+Compares the caller's two most recent `completed` or `partial` `InfrastructureLog` scans to compute scan-over-scan security drift and monthly waste delta. Findings are matched by `(id/resource_id, type/res_type/resource_type)`; security drift counts new findings affecting S3, Security Groups, or IAM.
+
+**Response (`200 OK`):**
+```json
+{
+  "status": "success",
+  "has_comparison": true,
+  "latest_scan_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
+  "previous_scan_id": "9a12bc34-1122-4455-8899-abcdef123456",
+  "latest_timestamp": "2026-12-17T10:00:00+00:00",
+  "previous_timestamp": "2026-12-16T10:00:00+00:00",
+  "new_findings_count": 2,
+  "resolved_findings_count": 1,
+  "new_security_drift_count": 1,
+  "latest_monthly_waste": 420.5,
+  "previous_monthly_waste": 310.0,
+  "waste_delta": 110.5,
+  "new_findings": [],
+  "resolved_findings": []
+}
+```
+*Note: `new_findings` and `resolved_findings` are each capped at 20 items. When fewer than 2 completed/partial scans exist, `has_comparison` is `false`.*
+
+```bash
+curl -H "Authorization: Bearer $FIREBASE_TOKEN" http://localhost:8000/api/scans/drift
+```
 
 ---
 
@@ -226,7 +316,7 @@ curl -X POST http://localhost:8000/api/integrations/notifications \
 Deletes a notification channel owned by the caller (`404` if not found).
 
 ### `POST /api/integrations/notifications/digest`
-Dispatches a summary of the caller's latest `InfrastructureLog` scan to all enabled notification channels.
+Dispatches a summary of the caller's latest `InfrastructureLog` scan to all enabled notification channels. When at least two `completed`/`partial` scans exist (`has_comparison: true`), Slack and Discord payloads include the scan-over-scan drift summary (`new_findings_count`, `new_security_drift_count`, `resolved_findings_count`, and `waste_delta`).
 
 ### `POST /api/integrations/github/pr`
 Rate limit: `10` requests per `300s` per user.
@@ -263,10 +353,11 @@ Exports the caller's latest scan in `json`, `markdown`, or white-label `html` fo
 **Query Parameters:**
 - `format` *(default: `"json"`)* — `"json"`, `"markdown"`, or `"html"` (`400` otherwise).
 - `brand_name` *(default: `"Tuff FinOps"`, `1..100` chars)* — Custom agency title in exported report.
+- `account_alias` *(optional string, max `100` chars)* — Custom AWS account alias displayed in the report (`account_alias` in JSON, `- **Account:**` in Markdown, `<strong>Account:</strong>` in HTML). When omitted or blank, falls back to the `account_alias` of the caller's active/default `AwsConnection`.
 
 ```bash
 curl -H "Authorization: Bearer $FIREBASE_TOKEN" \
-  "http://localhost:8000/api/reports/audit?format=markdown&brand_name=Acme%20Cloud%20Advisory"
+  "http://localhost:8000/api/reports/audit?format=markdown&brand_name=Acme%20Cloud%20Advisory&account_alias=prod-aws"
 ```
 
 ---

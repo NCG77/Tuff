@@ -205,8 +205,13 @@ Tuff uses server-to-server webhooks with idempotent event logging in the `paymen
 
 ### Live Destructive Remediation Gate (`TUFF_ALLOW_LIVE_DESTRUCTIVE`)
 - In `backend/app.py`, destructive actions (`delete_instance`, `delete_volume`, `delete_vpc`, `delete_rds`, `delete_nat_gateway`) are gated behind `TUFF_ALLOW_LIVE_DESTRUCTIVE` (defaults to `false`).
+- Non-destructive remediations—including `revoke_sg_ingress` (revoking public `0.0.0.0/0` / `::/0` SSH, RDP, and all-traffic security group ingress rules), `stop_instance`, `scale_instance`, `stop_rds`, `secure_s3`, `set_log_retention`, and `release_eip`—remain executable without enabling `TUFF_ALLOW_LIVE_DESTRUCTIVE`, while idle AI endpoint findings (`sagemaker_endpoint`, `bedrock_provisioned_model`) are surfaced as `manual_review` (`actionable: false`) with deterministic CLI and Terraform artifacts.
 - When `TUFF_ALLOW_LIVE_DESTRUCTIVE=false` and a caller invokes `POST /api/execute` with `dry_run=false` for a destructive action, the API rejects the mutation with HTTP `403` and returns deterministic AWS CLI and Terraform HCL `artifacts` so teams can apply changes via Fix-as-a-PR instead.
 - Set `TUFF_ALLOW_LIVE_DESTRUCTIVE=true` only in controlled environments where automated live deletions are explicitly approved.
+
+### Tier Entitlements & AWS Account Quotas (`TIER_ENTITLEMENTS`)
+- `backend/app.py` enforces per-tier AWS workspace limits (`max_aws_accounts`) when saving new connections via `POST /api/aws/connection`: `free` (`1`), `indie` (`3`), `startup` (`10`), `agency` (`25`), and legacy `pro` (`10`). Exceeding the limit returns HTTP `402` with `code: "TUFF_ACCOUNT_LIMIT_REACHED"`.
+- Optional IAM permissions for the AI endpoint and security group scanners: `sagemaker:ListEndpoints`, `sagemaker:DescribeEndpoint`, `bedrock:ListProvisionedModelThroughputs` (read-only), and `ec2:RevokeSecurityGroupIngress` (remediation). Individual scanner permission denials degrade gracefully per region without failing the entire scan.
 
 ## Deployment
 

@@ -23,7 +23,7 @@ flowchart LR
 
     subgraph Cloud["AWS & External Services"]
         direction TB
-        AWS["10 AWS Services\n(EC2, EBS, S3, RDS, VPC, NAT, EIP, Snapshots, ELB, Logs)"]
+        AWS["12 AWS Services\n(EC2, EBS, S3, RDS, VPC, NAT, EIP, Snapshots, ELB, Logs, SG, AI)"]
         LLM["ZDR AI Providers\n(OpenRouter ZDR / Groq)"]
     end
 
@@ -73,11 +73,11 @@ Every tool declares explicit MCP `ToolAnnotations` so AI clients know which call
 ### 1. `tuff_audit_aws`
 *Annotations:* `readOnlyHint=True`, `destructiveHint=False`
 
-Performs a comprehensive cost and security audit across 10 AWS service scopes in a given region using ambient or STS `AssumeRole` credentials.
+Performs a comprehensive cost and security audit across 12 AWS service scopes in a given region using ambient or STS `AssumeRole` credentials.
 
 * **Parameters:**
   * `region` *(string, default: `"us-east-1"`)*: Target AWS region (e.g., `us-east-1`, `eu-west-1`, `ap-south-1`).
-  * `services` *(string, default: `"all"`)*: `"all"` or a comma-separated subset of `ec2,ebs,s3,rds,vpc,nat,eip,snapshots,elb,logs`.
+  * `services` *(string, default: `"all"`)*: `"all"` or a comma-separated subset of `ec2,ebs,s3,rds,vpc,nat,eip,snapshots,elb,logs,sg,ai` (`sg` scans open `0.0.0.0/0` and `::/0` Security Group ingress; `ai` scans idle SageMaker real-time endpoints and active Bedrock provisioned model throughputs).
   * `include_global` *(boolean, default: `true`)*: Whether to inspect global resources (e.g., S3 buckets).
   * `explain_with_ai` *(boolean, default: `false`)*: Enriches `critical`/`high` findings with ZDR AI root-cause analysis if `OPENROUTER_API_KEY` or `GROQ_API_KEY` is configured.
 * **Returns:**
@@ -133,7 +133,7 @@ Generates a targeted FinOps waste report ranking idle or oversized AWS resources
 ### 3. `tuff_get_security_risks`
 *Annotations:* `readOnlyHint=True`, `destructiveHint=False`
 
-Scans AWS infrastructure for public S3 buckets, orphaned VPCs, and `critical`/`high` security risks.
+Scans AWS infrastructure for public S3 buckets, open security groups, orphaned VPCs, and `critical`/`high` security risks.
 
 * **Parameters:**
   * `region` *(string, default: `"us-east-1"`)*: AWS region to evaluate.
@@ -161,7 +161,7 @@ Generates root-cause analysis, business impact, exact AWS CLI remediation comman
 * **Parameters:**
   * `resource_id` *(string, required)*: AWS resource identifier (e.g., `i-0123456789abcdef0`, `production-data-bucket`).
   * `issue` *(string, required)*: Issue title (e.g., `"Public S3 Bucket"`).
-  * `resource_type` *(string, required)*: Resource type (`"ec2"`, `"ebs"`, `"s3"`, `"rds"`, `"vpc"`, `"nat_gateway"`, `"elastic_ip"`, `"ebs_snapshot"`, `"load_balancer"`, `"cloudwatch_log_group"`).
+  * `resource_type` *(string, required)*: Resource type (`"ec2"`, `"ebs"`, `"s3"`, `"rds"`, `"vpc"`, `"nat_gateway"`, `"elastic_ip"`, `"ebs_snapshot"`, `"load_balancer"`, `"cloudwatch_log_group"`, `"security_group"`, `"sagemaker_endpoint"`, `"bedrock_provisioned_model"`).
   * `details` *(string, default: `""`)*: Diagnostic metrics or technical context.
   * `severity` *(string, default: `"medium"`)*: Severity level (`"critical"`, `"high"`, `"medium"`, `"low"`).
 * **Returns:**
@@ -192,7 +192,7 @@ Generates root-cause analysis, business impact, exact AWS CLI remediation comman
 Returns the official least-privilege AWS IAM policy JSON required for Tuff to inspect or remediate infrastructure.
 
 * **Parameters:**
-  * `include_remediation` *(boolean, default: `false`)*: When `false`, returns read-only audit permissions (`Describe*`, `Get*`, `List*`). When `true`, includes safe remediation actions (`StopInstances`, `CreateSnapshot`, `DeleteVolume`, `PutBucketPublicAccessBlock`, `PutRetentionPolicy`, etc.).
+  * `include_remediation` *(boolean, default: `false`)*: When `false`, returns read-only audit permissions (`Describe*`, `Get*`, `List*`, `sagemaker:ListEndpoints`, `sagemaker:DescribeEndpoint`, `bedrock:ListProvisionedModelThroughputs`). When `true`, includes safe remediation actions (`StopInstances`, `CreateSnapshot`, `DeleteVolume`, `PutBucketPublicAccessBlock`, `PutRetentionPolicy`, `ec2:RevokeSecurityGroupIngress`, etc.).
 * **Returns:**
   ```json
   {
@@ -248,9 +248,10 @@ Validates or executes automated remediation actions on flagged AWS resources. Al
   * `set_log_retention`: Applies CloudWatch Logs retention policy (`retention_days`, default: `30`).
   * `release_eip`: Releases an unattached Elastic IP allocation.
   * `delete_nat_gateway`: Deletes an idle NAT Gateway.
+  * `revoke_sg_ingress`: Revokes overly permissive `0.0.0.0/0` and `::/0` SSH, RDP, or all-traffic ingress rules on a Security Group.
 * **Parameters:**
   * `resource_id` *(string, required)*: Target resource ID.
-  * `action_type` *(string, required)*: One of the 10 supported actions above.
+  * `action_type` *(string, required)*: One of the 11 supported actions above.
   * `region` *(string, default: `"us-east-1"`)*: Resource AWS region.
   * `dry_run` *(boolean, default: `true`)*: When `true`, runs pre-flight checks without mutating AWS.
   * `target_type` *(string, default: `"t3.micro"`)*: Target instance type when resizing via `scale_instance`.
