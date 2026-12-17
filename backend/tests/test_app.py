@@ -1,7 +1,7 @@
 """Unit tests for backend FastAPI application endpoints, models, and utility functions."""
 
 import base64
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
@@ -351,6 +351,154 @@ class TestAwsOnboardingAndConnections:
         assert res.status_code == 400
         assert "Failed to verify IAM role assumption" in res.json()["detail"]
 
+    def test_user_sync_and_bootstrap_include_entitlements_and_aws_accounts_count(self, isolated_api):
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+
+        sync_res = tc.post("/api/user/sync")
+        assert sync_res.status_code == 200
+        sync_body = sync_res.json()
+        assert sync_body["tier"] == "free"
+        assert sync_body["aws_accounts_count"] == 0
+        assert sync_body["entitlements"] == {
+            "max_aws_accounts": 1,
+            "ai_explanations_per_month": 15,
+            "github_pr": False,
+            "audit_reports": False,
+            "cloudtrail_iam": False,
+        }
+
+        boot_res = tc.get("/api/me/bootstrap", params={"include": "profile"})
+        assert boot_res.status_code == 200
+        profile = boot_res.json()["profile"]
+        assert profile["aws_accounts_count"] == 0
+        assert profile["entitlements"] == sync_body["entitlements"]
+
+        # Add 1 placeholder (role_arn=None) and 1 connected role, plus upgrade tier to startup
+        with SessionCls() as db:
+            db.add(AwsConnection(user_id=uid, external_id="ext-placeholder", role_arn=None, region="us-east-1"))
+            db.add(
+                AwsConnection(
+                    user_id=uid,
+                    external_id="ext-real-1",
+                    role_arn="arn:aws:iam::123456789012:role/TuffRole1",
+                    region="us-east-1",
+                    is_default=True,
+                )
+            )
+            sub = db.query(UserSubscription).filter_by(user_id=uid).first()
+            sub.subscription_tier = "startup"
+            db.commit()
+
+        sync2 = tc.post("/api/user/sync").json()
+        assert sync2["aws_accounts_count"] == 1
+        assert sync2["entitlements"]["max_aws_accounts"] == 10
+        assert sync2["entitlements"]["github_pr"] is True
+
+        boot2 = tc.get("/api/me/bootstrap", params={"include": "profile"}).json()["profile"]
+        assert boot2["aws_accounts_count"] == 1
+        assert boot2["entitlements"]["max_aws_accounts"] == 10
+        assert boot2["entitlements"]["audit_reports"] is True
+
+    def test_aws_connection_enforces_tier_account_limit_and_allows_update(self, isolated_api):
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+
+        role_1 = "arn:aws:iam::111111111111:role/TuffRoleOne"
+        role_2 = "arn:aws:iam::222222222222:role/TuffRoleTwo"
+
+        # 1st role succeeds on free tier
+        r1 = tc.post(
+            "/api/aws/connection",
+            json={"role_arn": role_1, "region": "us-east-1", "account_alias": "acct-1", "verify": False},
+        )
+        assert r1.status_code == 200
+
+        # 2nd distinct role blocked with 402 TUFF_ACCOUNT_LIMIT_REACHED on free tier
+        r2 = tc.post(
+            "/api/aws/connection",
+            json={"role_arn": role_2, "region": "us-west-2", "account_alias": "acct-2", "verify": False},
+        )
+        assert r2.status_code == 402
+        assert r2.json()["detail"]["code"] == "TUFF_ACCOUNT_LIMIT_REACHED"
+
+        # Updating the existing role_arn is still permitted at the limit
+        r1_update = tc.post(
+            "/api/aws/connection",
+            json={"role_arn": role_1, "region": "eu-west-1", "account_alias": "acct-1-renamed", "verify": False},
+        )
+        assert r1_update.status_code == 200
+        updated_conn = r1_update.json()["connection"]
+        assert updated_conn["region"] == "eu-west-1"
+        assert updated_conn["account_alias"] == "acct-1-renamed"
+
+        # Upgrading to indie (max_aws_accounts=3) permits adding the 2nd role
+        with SessionCls() as db:
+            sub = db.query(UserSubscription).filter_by(user_id=uid).first()
+            sub.subscription_tier = "indie"
+            db.commit()
+
+        r2_ok = tc.post(
+            "/api/aws/connection",
+            json={"role_arn": role_2, "region": "us-west-2", "account_alias": "acct-2", "verify": False},
+        )
+        assert r2_ok.status_code == 200
+        assert tc.post("/api/user/sync").json()["aws_accounts_count"] == 2
+
+    def test_aws_connection_set_default_switches_default_and_rejects_other_users(self, isolated_api):
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+
+        with SessionCls() as db:
+            c1 = AwsConnection(
+                user_id=uid,
+                external_id="ext-def-1",
+                role_arn="arn:aws:iam::111111111111:role/Role1",
+                region="us-east-1",
+                is_default=True,
+            )
+            c2 = AwsConnection(
+                user_id=uid,
+                external_id="ext-def-2",
+                role_arn="arn:aws:iam::222222222222:role/Role2",
+                region="us-west-2",
+                is_default=False,
+            )
+            c_other = AwsConnection(
+                user_id="another-user-uid",
+                external_id="ext-other-1",
+                role_arn="arn:aws:iam::333333333333:role/OtherRole",
+                region="us-east-1",
+                is_default=True,
+            )
+            db.add_all([c1, c2, c_other])
+            db.commit()
+            c1_id, c2_id, other_id = c1.id, c2.id, c_other.id
+
+        res = tc.post(f"/api/aws/connection/{c2_id}/default")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["status"] == "ok"
+        assert body["connection"]["id"] == c2_id
+        assert body["connection"]["is_default"] is True
+
+        with SessionCls() as db:
+            refreshed_c1 = db.query(AwsConnection).filter_by(id=c1_id).first()
+            refreshed_c2 = db.query(AwsConnection).filter_by(id=c2_id).first()
+            assert refreshed_c1.is_default is False
+            assert refreshed_c2.is_default is True
+
+        # Rejects another user's connection with 404
+        res_other = tc.post(f"/api/aws/connection/{other_id}/default")
+        assert res_other.status_code == 404
+
+        # Non-existent connection returns 404
+        res_missing = tc.post("/api/aws/connection/999999/default")
+        assert res_missing.status_code == 404
+
 
 class TestAnalyzeExecuteAndIamRoutes:
     """Test /api/analyze, /api/execute, and /api/iam/least-privilege."""
@@ -521,6 +669,65 @@ class TestAnalyzeExecuteAndIamRoutes:
         mock_engine.generate_least_privilege_policy_from_cloudtrail.assert_called_once_with(
             principal_name="ci-deploy", lookback_days=14
         )
+
+    def test_execute_revoke_sg_ingress_dry_run_and_live(self, isolated_api):
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+
+        role_arn = "arn:aws:iam::123456789012:role/TuffSGRemediateRole"
+        with SessionCls() as db:
+            db.add(
+                AwsConnection(
+                    user_id=uid,
+                    external_id="ext-sg-1",
+                    role_arn=role_arn,
+                    region="us-east-1",
+                    is_default=True,
+                )
+            )
+            db.commit()
+
+        mock_engine = MagicMock(spec=app_module.AWSEngine)
+        mock_engine.revoke_security_group_ingress.return_value = (
+            "Revoked 1 exposed public ingress rule(s) from security group sg-0123456789abcdef0."
+        )
+
+        # Dry run returns deterministic artifacts without mutating AWS
+        with patch("app.AWSEngine", return_value=mock_engine):
+            dry_res = tc.post(
+                "/api/execute",
+                json={
+                    "role_arn": role_arn,
+                    "region": "us-east-1",
+                    "resource_id": "sg-0123456789abcdef0",
+                    "action_type": "revoke_sg_ingress",
+                    "dry_run": True,
+                },
+            )
+        assert dry_res.status_code == 200
+        assert dry_res.json()["status"] == "dry_run"
+        assert "revoke-security-group-ingress" in dry_res.json()["artifacts"]["cli_command"]
+        mock_engine.revoke_security_group_ingress.assert_not_called()
+
+        # Live execution invokes revoke_security_group_ingress and returns success
+        with patch("app.AWSEngine", return_value=mock_engine):
+            live_res = tc.post(
+                "/api/execute",
+                json={
+                    "role_arn": role_arn,
+                    "region": "us-east-1",
+                    "resource_id": "sg-0123456789abcdef0",
+                    "action_type": "revoke_sg_ingress",
+                    "dry_run": False,
+                },
+            )
+        assert live_res.status_code == 200
+        live_body = live_res.json()
+        assert live_body["status"] == "success"
+        assert "sg-0123456789abcdef0" in live_body["message"]
+        assert "revoke-security-group-ingress" in live_body["artifacts"]["cli_command"]
+        mock_engine.revoke_security_group_ingress.assert_called_once_with("sg-0123456789abcdef0")
 
 
 class TestPaymentWebhooksIdempotency:
@@ -890,3 +1097,213 @@ class TestNotificationsGitHubAndAuditReports:
         # Invalid format rejected
         bad_fmt = tc.get("/api/reports/audit", params={"format": "xml"})
         assert bad_fmt.status_code == 400
+
+    def test_scans_drift_no_comparison_and_with_comparison(self, isolated_api):
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+
+        # 0 scans -> has_comparison=False
+        empty_res = tc.get("/api/scans/drift")
+        assert empty_res.status_code == 200
+        empty_body = empty_res.json()
+        assert empty_body["has_comparison"] is False
+        assert empty_body["latest_scan_id"] is None
+        assert empty_body["waste_delta"] == 0.0
+
+        t0 = datetime(2026, 12, 1, 10, 0, 0)
+        with SessionCls() as db:
+            db.add(
+                InfrastructureLog(
+                    scan_id="scan-prev",
+                    user_id=uid,
+                    region="us-east-1",
+                    findings=[
+                        {"id": "i-old", "res_type": "EC2", "issue": "Idle Instance", "save": 50.0},
+                        {"id": "vol-kept", "res_type": "EBS_Volume", "issue": "Unattached Volume", "save": 20.0},
+                    ],
+                    findings_count=2,
+                    timestamp=t0,
+                    status="completed",
+                )
+            )
+            db.commit()
+
+        # 1 scan -> has_comparison=False
+        one_res = tc.get("/api/scans/drift")
+        assert one_res.status_code == 200
+        one_body = one_res.json()
+        assert one_body["has_comparison"] is False
+        assert one_body["latest_scan_id"] == "scan-prev"
+        assert one_body["previous_scan_id"] is None
+        assert one_body["latest_monthly_waste"] == 70.0
+
+        # Add a failed scan (ignored) and a second completed scan
+        with SessionCls() as db:
+            db.add(
+                InfrastructureLog(
+                    scan_id="scan-failed-ignored",
+                    user_id=uid,
+                    region="us-east-1",
+                    findings=[],
+                    findings_count=0,
+                    timestamp=t0 + timedelta(hours=1),
+                    status="failed",
+                )
+            )
+            db.add(
+                InfrastructureLog(
+                    scan_id="scan-curr",
+                    user_id=uid,
+                    region="us-east-1",
+                    findings=[
+                        {"id": "vol-kept", "res_type": "EBS_Volume", "issue": "Unattached Volume", "save": 20.0},
+                        {"id": "sg-open", "res_type": "security_group", "issue": "Open Security Group Ingress", "save": 0.0},
+                        {"id": "nat-new", "res_type": "nat_gateway", "issue": "Idle NAT Gateway", "save": 32.40},
+                    ],
+                    findings_count=3,
+                    timestamp=t0 + timedelta(hours=2),
+                    status="completed",
+                )
+            )
+            db.commit()
+
+        drift_res = tc.get("/api/scans/drift")
+        assert drift_res.status_code == 200
+        drift = drift_res.json()
+        assert drift["has_comparison"] is True
+        assert drift["latest_scan_id"] == "scan-curr"
+        assert drift["previous_scan_id"] == "scan-prev"
+        assert drift["new_findings_count"] == 2
+        assert drift["resolved_findings_count"] == 1
+        assert drift["new_security_drift_count"] == 1
+        assert drift["previous_monthly_waste"] == 70.0
+        assert drift["latest_monthly_waste"] == 52.4
+        assert drift["waste_delta"] == -17.6
+        assert {f["id"] for f in drift["new_findings"]} == {"sg-open", "nat-new"}
+        assert [f["id"] for f in drift["resolved_findings"]] == ["i-old"]
+
+    def test_notification_digest_includes_drift_summary_when_has_comparison_true(self, isolated_api):
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+
+        t0 = datetime(2026, 12, 1, 10, 0, 0)
+        with SessionCls() as db:
+            db.add_all([
+                InfrastructureLog(
+                    scan_id="scan-digest-prev",
+                    user_id=uid,
+                    region="us-east-1",
+                    findings=[
+                        {"id": "i-resolved", "res_type": "EC2", "issue": "Idle Instance", "severity": "medium", "save": 40.0}
+                    ],
+                    findings_count=1,
+                    timestamp=t0,
+                    status="completed",
+                ),
+                InfrastructureLog(
+                    scan_id="scan-digest-curr",
+                    user_id=uid,
+                    region="us-east-1",
+                    findings=[
+                        {"id": "sg-new", "res_type": "security_group", "issue": "Open Security Group Ingress", "severity": "critical", "save": 0.0},
+                    ],
+                    findings_count=1,
+                    timestamp=t0 + timedelta(hours=1),
+                    status="completed",
+                ),
+                NotificationChannel(
+                    user_id=uid,
+                    channel_type="slack",
+                    webhook_url="https://hooks.slack.com/services/T00/B00/DRIFT",
+                    enabled=True,
+                ),
+            ])
+            db.commit()
+
+        public_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+        mock_http_client = MagicMock()
+        mock_http_client.post = AsyncMock(return_value=MagicMock(status_code=200))
+        mock_cm = MagicMock()
+        mock_cm.__aenter__ = AsyncMock(return_value=mock_http_client)
+        mock_cm.__aexit__ = AsyncMock(return_value=None)
+
+        with patch("app.socket.getaddrinfo", return_value=public_dns), \
+             patch("app.httpx.AsyncClient", return_value=mock_cm):
+            res = tc.post("/api/integrations/notifications/digest")
+
+        assert res.status_code == 200
+        assert res.json()["sent"] == 1
+        assert res.json()["scan_id"] == "scan-digest-curr"
+        posted_json = mock_http_client.post.call_args.kwargs["json"]
+        assert "New findings: 1" in posted_json["text"]
+        assert "Security drift: 1" in posted_json["text"]
+        assert "Resolved: 1" in posted_json["text"]
+        assert "Monthly waste delta: $-40.00" in posted_json["text"]
+
+    def test_audit_report_with_account_alias_and_default_fallback(self, isolated_api):
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+
+        with SessionCls() as db:
+            db.add(
+                AwsConnection(
+                    user_id=uid,
+                    external_id="ext-alias-1",
+                    role_arn="arn:aws:iam::123456789012:role/AliasRole",
+                    region="us-east-1",
+                    account_alias="prod-default-acct",
+                    is_default=True,
+                )
+            )
+            db.add(
+                InfrastructureLog(
+                    scan_id="scan-alias-1",
+                    user_id=uid,
+                    region="us-east-1",
+                    findings=[
+                        {
+                            "id": "sg-1",
+                            "res_type": "security_group",
+                            "issue": "Open Security Group Ingress",
+                            "severity": "critical",
+                            "cost": 0.0,
+                            "save": 0.0,
+                            "cli_command": "aws ec2 revoke-security-group-ingress --group-id sg-1",
+                        }
+                    ],
+                    findings_count=1,
+                    status="completed",
+                )
+            )
+            db.commit()
+
+        # Falls back to default AwsConnection.account_alias when query param omitted
+        json_default = tc.get("/api/reports/audit", params={"format": "json"})
+        assert json_default.status_code == 200
+        assert json_default.json()["account_alias"] == "prod-default-acct"
+
+        # Explicit account_alias overrides connection alias across json, markdown, html
+        json_explicit = tc.get(
+            "/api/reports/audit",
+            params={"format": "json", "account_alias": "staging-eu"},
+        )
+        assert json_explicit.status_code == 200
+        assert json_explicit.json()["account_alias"] == "staging-eu"
+
+        md_res = tc.get(
+            "/api/reports/audit",
+            params={"format": "markdown", "account_alias": "staging-eu"},
+        )
+        assert md_res.status_code == 200
+        assert "**Account:** `staging-eu`" in md_res.text
+
+        html_res = tc.get(
+            "/api/reports/audit",
+            params={"format": "html", "account_alias": '<script>alert("alias")</script>'},
+        )
+        assert html_res.status_code == 200
+        assert "<script>" not in html_res.text
+        assert "&lt;script&gt;alert(&quot;alias&quot;)&lt;/script&gt;" in html_res.text

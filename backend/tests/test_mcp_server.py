@@ -248,6 +248,76 @@ class TestMCPToolsInvocation:
         assert result_ec2["total_findings"] == 1
 
     @patch("mcp_server._resolve_aws_engine")
+    def test_tuff_audit_aws_sg_ai_and_all_scanners(self, mock_resolve_engine):
+        mock_engine = MagicMock()
+        mock_resolve_engine.return_value = mock_engine
+
+        sg_finding = {
+            "resource_id": "sg-001",
+            "resource_type": "security_group",
+            "issue": "Open Security Group Ingress",
+            "severity": "critical",
+            "estimated_monthly_savings": 0.0,
+        }
+        ai_finding = {
+            "resource_id": "ep-idle-1",
+            "resource_type": "sagemaker_endpoint",
+            "issue": "Idle AI Endpoint",
+            "severity": "high",
+            "estimated_monthly_savings": 730.0,
+        }
+        mock_engine.scan_open_security_groups.return_value = [sg_finding]
+        mock_engine.scan_idle_ai_endpoints.return_value = [ai_finding]
+
+        # services="sg" runs only security group scanner
+        res_sg = tuff_audit_aws(region="us-east-1", services="sg", include_global=True)
+        assert res_sg["total_findings"] == 1
+        assert res_sg["findings"][0]["resource_id"] == "sg-001"
+        mock_engine.scan_open_security_groups.assert_called_once()
+        mock_engine.scan_idle_ai_endpoints.assert_not_called()
+        mock_engine.scan_zombie_ec2.assert_not_called()
+        mock_engine.scan_public_s3.assert_not_called()
+
+        # services="ai" runs only AI endpoint scanner
+        mock_engine.reset_mock()
+        res_ai = tuff_audit_aws(region="us-east-1", services="ai", include_global=True)
+        assert res_ai["total_findings"] == 1
+        assert res_ai["findings"][0]["resource_id"] == "ep-idle-1"
+        assert res_ai["estimated_monthly_savings_usd"] == 730.0
+        mock_engine.scan_idle_ai_endpoints.assert_called_once()
+        mock_engine.scan_open_security_groups.assert_not_called()
+        mock_engine.scan_zombie_ec2.assert_not_called()
+        mock_engine.scan_public_s3.assert_not_called()
+
+        # services="all" invokes all 12 scanner groups (all regional + global scanners)
+        mock_engine.reset_mock()
+        scanner_names = [
+            "scan_zombie_ec2",
+            "scan_stopped_ec2",
+            "scan_scaling_candidates",
+            "scan_zombie_ebs",
+            "scan_rds",
+            "scan_vpc",
+            "scan_nat_gateways",
+            "scan_elastic_ips",
+            "scan_aged_snapshots",
+            "scan_idle_load_balancers",
+            "scan_cloudwatch_logs",
+            "scan_open_security_groups",
+            "scan_idle_ai_endpoints",
+            "scan_public_s3",
+        ]
+        for name in scanner_names:
+            getattr(mock_engine, name).return_value = []
+        mock_engine.scan_open_security_groups.return_value = [sg_finding]
+        mock_engine.scan_idle_ai_endpoints.return_value = [ai_finding]
+
+        res_all = tuff_audit_aws(region="us-east-1", services="all", include_global=True)
+        assert res_all["total_findings"] == 2
+        for name in scanner_names:
+            getattr(mock_engine, name).assert_called_once()
+
+    @patch("mcp_server._resolve_aws_engine")
     def test_tuff_audit_aws_deduplication(self, mock_resolve_engine):
         mock_engine = MagicMock()
         mock_resolve_engine.return_value = mock_engine
@@ -429,6 +499,39 @@ class TestMCPToolsInvocation:
         assert risks["high_count"] == 1
         assert risks["medium_count"] == 1
         assert risks["critical_risks"][0]["resource_id"] == "bucket-crit"
+
+    @patch("mcp_server.tuff_audit_aws")
+    def test_tuff_get_security_risks_includes_security_groups(self, mock_audit):
+        mock_audit.return_value = {
+            "region": "us-east-1",
+            "findings": [
+                {
+                    "resource_id": "sg-crit",
+                    "resource_type": "security_group",
+                    "severity": "critical",
+                    "issue": "Open Security Group Ingress",
+                },
+                {
+                    "resource_id": "sg-med",
+                    "resource_type": "security_group",
+                    "severity": "medium",
+                    "issue": "Open Security Group Ingress",
+                },
+                {
+                    "resource_id": "ec2-low",
+                    "resource_type": "ec2",
+                    "severity": "low",
+                    "issue": "Scaling Candidate",
+                },
+            ],
+        }
+
+        risks = tuff_get_security_risks(region="us-east-1")
+        assert risks["total_security_issues"] == 2
+        assert risks["critical_count"] == 1
+        assert risks["medium_count"] == 1
+        assert risks["critical_risks"][0]["resource_id"] == "sg-crit"
+        assert risks["other_risks"][0]["resource_id"] == "sg-med"
 
     @patch("mcp_server.tuff_audit_aws")
     def test_tuff_get_security_risks_error(self, mock_audit):
@@ -820,6 +923,40 @@ class TestMCPRemediateResource:
         res = tuff_remediate_resource("res-1", "unsupported_action", dry_run=False)
         assert res["status"] == "failed"
         assert "Unsupported action_type" in res["error"]
+
+    @patch("mcp_server._resolve_aws_engine")
+    def test_revoke_sg_ingress_dry_run_and_live_execution(self, mock_resolve_engine):
+        mock_engine = MagicMock(spec=AWSEngine)
+        mock_resolve_engine.return_value = mock_engine
+        mock_ec2 = MagicMock()
+        mock_engine.client.return_value = mock_ec2
+
+        # Pre-flight dry_run=True when SG exists
+        mock_ec2.describe_security_groups.return_value = {"SecurityGroups": [{"GroupId": "sg-open123"}]}
+        dry_res = tuff_remediate_resource("sg-open123", "revoke_sg_ingress", dry_run=True)
+        assert dry_res["dry_run"] is True
+        assert dry_res["status"] == "validated"
+        assert "revoke-security-group-ingress" in dry_res["artifacts"]["cli_command"]
+        mock_ec2.describe_security_groups.assert_called_once_with(GroupIds=["sg-open123"])
+        mock_engine.revoke_security_group_ingress.assert_not_called()
+
+        # Pre-flight dry_run=True when SG missing
+        mock_ec2.describe_security_groups.return_value = {"SecurityGroups": []}
+        dry_missing = tuff_remediate_resource("sg-missing", "revoke_sg_ingress", dry_run=True)
+        assert dry_missing["status"] == "failed"
+        assert "not found" in dry_missing["error"]
+
+        # Live execution with ALLOW_WRITE=True
+        mock_engine.revoke_security_group_ingress.return_value = (
+            "Revoked 1 exposed public ingress rule(s) from security group sg-open123."
+        )
+        with patch.object(mcp_server, "ALLOW_WRITE", True):
+            live_res = tuff_remediate_resource("sg-open123", "revoke_sg_ingress", dry_run=False)
+
+        assert live_res["dry_run"] is False
+        assert live_res["status"] == "executed"
+        assert "sg-open123" in live_res["message"]
+        mock_engine.revoke_security_group_ingress.assert_called_once_with("sg-open123")
 
 
 class TestMCPStreamableHttpAuth:

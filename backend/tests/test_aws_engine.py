@@ -990,3 +990,418 @@ class TestExtendedScannersAndRemediation:
         assert result["actions_count"] == 1
         assert result["policy"]["Statement"][0]["Action"] == ["rds:DescribeDBInstances"]
 
+
+class TestSecurityGroupAndAIEndpointScanners:
+    """Test security group exposure scanning/remediation, AI endpoint scanning, and artifacts."""
+
+    @pytest.fixture
+    def mock_engine(self):
+        with patch("aws_engine.boto3.Session"):
+            return AWSEngine(region="us-east-1")
+
+    def test_scan_open_security_groups_flags_ssh_rdp_all_traffic_and_ignores_restricted(self, mock_engine):
+        mock_ec2 = MagicMock()
+        mock_ec2.describe_security_groups.side_effect = [
+            {
+                "SecurityGroups": [
+                    {
+                        "GroupId": "sg-ssh-open",
+                        "GroupName": "bastion-ssh",
+                        "VpcId": "vpc-111",
+                        "IpPermissions": [
+                            {
+                                "IpProtocol": "tcp",
+                                "FromPort": 22,
+                                "ToPort": 22,
+                                "IpRanges": [{"CidrIp": "0.0.0.0/0"}],
+                            }
+                        ],
+                    },
+                    {
+                        "GroupId": "sg-rdp-ipv6",
+                        "GroupName": "win-rdp",
+                        "VpcId": "vpc-111",
+                        "IpPermissions": [
+                            {
+                                "IpProtocol": "tcp",
+                                "FromPort": 3389,
+                                "ToPort": 3389,
+                                "Ipv6Ranges": [{"CidrIpv6": "::/0"}],
+                            }
+                        ],
+                    },
+                    {
+                        "GroupId": "sg-restricted-internal",
+                        "GroupName": "internal-only",
+                        "VpcId": "vpc-111",
+                        "IpPermissions": [
+                            {
+                                "IpProtocol": "tcp",
+                                "FromPort": 22,
+                                "ToPort": 22,
+                                "IpRanges": [{"CidrIp": "10.0.0.0/8"}],
+                            },
+                            {
+                                "IpProtocol": "-1",
+                                "IpRanges": [{"CidrIp": "10.0.0.0/8"}],
+                            },
+                        ],
+                    },
+                ],
+                "NextToken": "page-2",
+            },
+            {
+                "SecurityGroups": [
+                    {
+                        "GroupId": "sg-all-traffic",
+                        "GroupName": "wide-open",
+                        "VpcId": "vpc-222",
+                        "IpPermissions": [
+                            {
+                                "IpProtocol": "-1",
+                                "IpRanges": [{"CidrIp": "0.0.0.0/0"}],
+                            }
+                        ],
+                    },
+                    {
+                        "GroupId": "sg-https-public",
+                        "GroupName": "web-public",
+                        "VpcId": "vpc-222",
+                        "IpPermissions": [
+                            {
+                                "IpProtocol": "tcp",
+                                "FromPort": 443,
+                                "ToPort": 443,
+                                "IpRanges": [{"CidrIp": "0.0.0.0/0"}],
+                            }
+                        ],
+                    },
+                ]
+            },
+        ]
+        mock_engine.client = MagicMock(return_value=mock_ec2)
+
+        findings = mock_engine.scan_open_security_groups()
+        assert len(findings) == 3
+
+        by_id = {f["resource_id"]: f for f in findings}
+        assert "sg-restricted-internal" not in by_id
+        assert "sg-https-public" not in by_id
+
+        ssh_finding = by_id["sg-ssh-open"]
+        assert ssh_finding["resource_type"] == "security_group"
+        assert ssh_finding["issue"] == "Open Security Group Ingress"
+        assert ssh_finding["severity"] == "high"
+        assert ssh_finding["actionable"] is True
+        assert ssh_finding["remediation_mode"] == "revoke_sg_ingress"
+        assert ssh_finding["metrics"]["primary_protocol"] == "tcp"
+        assert ssh_finding["metrics"]["primary_port"] == 22
+        assert ssh_finding["metrics"]["primary_cidr"] == "0.0.0.0/0"
+
+        rdp_finding = by_id["sg-rdp-ipv6"]
+        assert rdp_finding["severity"] == "high"
+        assert rdp_finding["metrics"]["primary_port"] == 3389
+        assert rdp_finding["metrics"]["primary_cidr"] == "::/0"
+
+        all_finding = by_id["sg-all-traffic"]
+        assert all_finding["severity"] == "critical"
+        assert all_finding["metrics"]["primary_protocol"] == "-1"
+        assert all_finding["metrics"]["primary_cidr"] == "0.0.0.0/0"
+
+    def test_revoke_security_group_ingress_explicit_and_autodiscovery_and_errors(self, mock_engine):
+        mock_ec2 = MagicMock()
+        mock_engine.client = MagicMock(return_value=mock_ec2)
+
+        # 1. Explicit IPv4 rule revocation
+        msg_v4 = mock_engine.revoke_security_group_ingress(
+            "sg-111", protocol="tcp", port=22, cidr="0.0.0.0/0"
+        )
+        assert "sg-111" in msg_v4
+        assert "port 22" in msg_v4
+        mock_ec2.revoke_security_group_ingress.assert_called_once_with(
+            GroupId="sg-111",
+            IpPermissions=[
+                {"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]}
+            ],
+        )
+
+        # 2. Explicit IPv6 rule revocation
+        mock_ec2.reset_mock()
+        msg_v6 = mock_engine.revoke_security_group_ingress(
+            "sg-222", protocol="tcp", port=3389, cidr="::/0"
+        )
+        assert "sg-222" in msg_v6
+        mock_ec2.revoke_security_group_ingress.assert_called_once_with(
+            GroupId="sg-222",
+            IpPermissions=[
+                {"IpProtocol": "tcp", "FromPort": 3389, "ToPort": 3389, "Ipv6Ranges": [{"CidrIpv6": "::/0"}]}
+            ],
+        )
+
+        # 3. Auto-discovery revocation of exposed rules
+        mock_ec2.reset_mock()
+        mock_ec2.describe_security_groups.return_value = {
+            "SecurityGroups": [
+                {
+                    "GroupId": "sg-auto",
+                    "IpPermissions": [
+                        {
+                            "IpProtocol": "tcp",
+                            "FromPort": 22,
+                            "ToPort": 22,
+                            "IpRanges": [{"CidrIp": "0.0.0.0/0"}, {"CidrIp": "10.0.0.0/8"}],
+                        },
+                        {
+                            "IpProtocol": "-1",
+                            "Ipv6Ranges": [{"CidrIpv6": "::/0"}],
+                        },
+                    ],
+                }
+            ]
+        }
+        msg_auto = mock_engine.revoke_security_group_ingress("sg-auto")
+        assert "Revoked 2 exposed public ingress rule(s)" in msg_auto
+        mock_ec2.describe_security_groups.assert_called_once_with(GroupIds=["sg-auto"])
+        mock_ec2.revoke_security_group_ingress.assert_called_once_with(
+            GroupId="sg-auto",
+            IpPermissions=[
+                {"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]},
+                {"IpProtocol": "-1", "Ipv6Ranges": [{"CidrIpv6": "::/0"}]},
+            ],
+        )
+
+        # 4. RuntimeError when no exposed rules exist
+        mock_ec2.reset_mock()
+        mock_ec2.describe_security_groups.return_value = {
+            "SecurityGroups": [
+                {
+                    "GroupId": "sg-safe",
+                    "IpPermissions": [
+                        {
+                            "IpProtocol": "tcp",
+                            "FromPort": 22,
+                            "ToPort": 22,
+                            "IpRanges": [{"CidrIp": "10.0.0.0/8"}],
+                        }
+                    ],
+                }
+            ]
+        }
+        with pytest.raises(RuntimeError, match="No exposed public SSH/RDP/all-traffic ingress rules"):
+            mock_engine.revoke_security_group_ingress("sg-safe")
+        mock_ec2.revoke_security_group_ingress.assert_not_called()
+
+        # 5. Empty group_id raises ValueError
+        with pytest.raises(ValueError, match="group_id must not be empty"):
+            mock_engine.revoke_security_group_ingress("")
+
+    def test_scan_idle_ai_endpoints_sagemaker_and_bedrock(self, mock_engine):
+        mock_sm = MagicMock()
+        mock_cw = MagicMock()
+        mock_bedrock = MagicMock()
+        now = datetime.now(timezone.utc)
+
+        mock_sm.list_endpoints.return_value = {
+            "Endpoints": [
+                {"EndpointName": "idle-gpu-ep", "CreationTime": now - timedelta(days=5)},
+                {"EndpointName": "idle-cpu-ep", "CreationTime": now - timedelta(days=5)},
+                {"EndpointName": "active-ep", "CreationTime": now - timedelta(days=5)},
+                {"EndpointName": "brand-new-ep", "CreationTime": now - timedelta(hours=2)},
+            ]
+        }
+
+        def sm_describe(EndpointName):
+            if EndpointName == "idle-gpu-ep":
+                return {
+                    "EndpointArn": "arn:aws:sagemaker:us-east-1:123456789012:endpoint/idle-gpu-ep",
+                    "CreationTime": now - timedelta(days=5),
+                    "ProductionVariants": [
+                        {"InstanceType": "ml.g5.xlarge", "CurrentInstanceCount": 1}
+                    ],
+                }
+            if EndpointName == "idle-cpu-ep":
+                return {
+                    "EndpointArn": "arn:aws:sagemaker:us-east-1:123456789012:endpoint/idle-cpu-ep",
+                    "CreationTime": now - timedelta(days=5),
+                    "ProductionVariants": [
+                        {"InstanceType": "ml.m5.large", "CurrentInstanceCount": 2}
+                    ],
+                }
+            if EndpointName == "active-ep":
+                return {
+                    "CreationTime": now - timedelta(days=5),
+                    "ProductionVariants": [
+                        {"InstanceType": "ml.m5.large", "CurrentInstanceCount": 1}
+                    ],
+                }
+            return {"CreationTime": now - timedelta(hours=2), "ProductionVariants": []}
+
+        mock_sm.describe_endpoint.side_effect = sm_describe
+
+        def cw_stats(**kwargs):
+            ep_name = kwargs["Dimensions"][0]["Value"]
+            if ep_name == "active-ep":
+                return {"Datapoints": [{"Sum": 42.0}]}
+            return {"Datapoints": [{"Sum": 0.0}]}
+
+        mock_cw.get_metric_statistics.side_effect = cw_stats
+
+        mock_bedrock.list_provisioned_model_throughputs.return_value = {
+            "provisionedModelSummaries": [
+                {
+                    "provisionedModelName": "claude-prov-1",
+                    "provisionedModelArn": "arn:aws:bedrock:us-east-1:123456789012:provisioned-model/abc123",
+                    "modelArn": "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-v2",
+                    "modelUnits": 2,
+                    "commitmentDuration": "OneMonth",
+                    "status": "InService",
+                },
+                {
+                    "provisionedModelName": "failed-prov",
+                    "status": "Failed",
+                },
+            ]
+        }
+
+        def client_side_effect(svc):
+            if svc == "sagemaker":
+                return mock_sm
+            if svc == "cloudwatch":
+                return mock_cw
+            if svc == "bedrock":
+                return mock_bedrock
+            return MagicMock()
+
+        mock_engine.client = MagicMock(side_effect=client_side_effect)
+
+        findings = mock_engine.scan_idle_ai_endpoints()
+        assert len(findings) == 3
+
+        by_id = {f["resource_id"]: f for f in findings}
+        assert "active-ep" not in by_id
+        assert "brand-new-ep" not in by_id
+        assert "failed-prov" not in by_id
+
+        gpu_ep = by_id["idle-gpu-ep"]
+        assert gpu_ep["resource_type"] == "sagemaker_endpoint"
+        assert gpu_ep["issue"] == "Idle AI Endpoint"
+        assert gpu_ep["estimated_monthly_cost"] == 730.0
+        assert gpu_ep["actionable"] is False
+
+        cpu_ep = by_id["idle-cpu-ep"]
+        assert cpu_ep["resource_type"] == "sagemaker_endpoint"
+        # 2 instances * $90.0 CPU estimate = $180.0
+        assert cpu_ep["estimated_monthly_cost"] == 180.0
+
+        bedrock_f = by_id["claude-prov-1"]
+        assert bedrock_f["resource_type"] == "bedrock_provisioned_model"
+        assert bedrock_f["issue"] == "Idle AI Endpoint"
+        assert bedrock_f["estimated_monthly_cost"] == 500.0
+        assert bedrock_f["metrics"]["model_units"] == 2
+        assert bedrock_f["actionable"] is False
+
+    def test_scan_idle_ai_endpoints_bedrock_client_error_graceful_fallback(self, mock_engine):
+        mock_sm = MagicMock()
+        mock_cw = MagicMock()
+        mock_bedrock = MagicMock()
+        now = datetime.now(timezone.utc)
+
+        mock_sm.list_endpoints.return_value = {
+            "Endpoints": [{"EndpointName": "idle-ep", "CreationTime": now - timedelta(days=3)}]
+        }
+        mock_sm.describe_endpoint.return_value = {
+            "CreationTime": now - timedelta(days=3),
+            "ProductionVariants": [{"InstanceType": "ml.g4dn.xlarge", "CurrentInstanceCount": 1}],
+        }
+        mock_cw.get_metric_statistics.return_value = {"Datapoints": []}
+        mock_bedrock.list_provisioned_model_throughputs.side_effect = ClientError(
+            {"Error": {"Code": "AccessDeniedException", "Message": "Bedrock not available"}},
+            "ListProvisionedModelThroughputs",
+        )
+
+        def client_side_effect(svc):
+            if svc == "sagemaker":
+                return mock_sm
+            if svc == "cloudwatch":
+                return mock_cw
+            if svc == "bedrock":
+                return mock_bedrock
+            return MagicMock()
+
+        mock_engine.client = MagicMock(side_effect=client_side_effect)
+
+        findings = mock_engine.scan_idle_ai_endpoints()
+        assert len(findings) == 1
+        assert findings[0]["resource_id"] == "idle-ep"
+        assert findings[0]["estimated_monthly_cost"] == 730.0
+
+    def test_generate_remediation_artifacts_for_sg_sagemaker_and_bedrock(self):
+        sg_ipv4 = generate_remediation_artifacts({
+            "resource_id": "sg-0abc123",
+            "resource_type": "security_group",
+            "issue": "Open Security Group Ingress",
+            "region": "us-west-2",
+            "metrics": {
+                "primary_protocol": "tcp",
+                "primary_port": 22,
+                "primary_cidr": "0.0.0.0/0",
+            },
+        })
+        assert "aws ec2 revoke-security-group-ingress --group-id sg-0abc123" in sg_ipv4["cli_command"]
+        assert "--protocol tcp --port 22 --cidr 0.0.0.0/0" in sg_ipv4["cli_command"]
+        assert 'resource "aws_security_group"' in sg_ipv4["terraform_diff"]
+        assert sg_ipv4["reversible"] is True
+
+        sg_ipv6 = generate_remediation_artifacts({
+            "resource_id": "sg-0ipv6",
+            "resource_type": "security_group",
+            "issue": "Open Security Group Ingress",
+            "region": "us-east-1",
+            "metrics": {
+                "primary_protocol": "tcp",
+                "primary_port": 3389,
+                "primary_cidr": "::/0",
+            },
+        })
+        assert "--ip-permissions" in sg_ipv6["cli_command"]
+        assert "::/0" in sg_ipv6["cli_command"]
+        assert "ipv6_cidr_blocks" in sg_ipv6["terraform_diff"]
+
+        sg_all = generate_remediation_artifacts({
+            "resource_id": "sg-0all",
+            "resource_type": "security_group",
+            "issue": "Open Security Group Ingress",
+            "region": "eu-west-1",
+            "metrics": {
+                "primary_protocol": "-1",
+                "primary_port": None,
+                "primary_cidr": "0.0.0.0/0",
+            },
+        })
+        assert "--protocol -1 --cidr 0.0.0.0/0" in sg_all["cli_command"]
+
+        sm = generate_remediation_artifacts({
+            "resource_id": "llm-endpoint-1",
+            "resource_type": "sagemaker_endpoint",
+            "issue": "Idle AI Endpoint",
+            "region": "us-east-1",
+        })
+        assert "aws sagemaker delete-endpoint --endpoint-name llm-endpoint-1" in sm["cli_command"]
+        assert 'resource "aws_sagemaker_endpoint"' in sm["terraform_diff"]
+        assert sm["reversible"] is False
+
+        bedrock = generate_remediation_artifacts({
+            "resource_id": "prov-claude",
+            "resource_type": "bedrock_provisioned_model",
+            "issue": "Idle AI Endpoint",
+            "region": "us-east-1",
+            "metrics": {
+                "provisioned_model_arn": "arn:aws:bedrock:us-east-1:123456789012:provisioned-model/xyz"
+            },
+        })
+        assert "aws bedrock delete-provisioned-model-throughput" in bedrock["cli_command"]
+        assert "arn:aws:bedrock:us-east-1:123456789012:provisioned-model/xyz" in bedrock["cli_command"]
+        assert 'resource "aws_bedrock_provisioned_model_throughput"' in bedrock["terraform_diff"]
+        assert bedrock["reversible"] is False
+
+
