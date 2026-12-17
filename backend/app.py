@@ -119,6 +119,50 @@ PLAN_CATALOG = {
     },
 }
 
+TIER_ENTITLEMENTS = {
+    "free": {
+        "max_aws_accounts": 1,
+        "ai_explanations_per_month": 15,
+        "github_pr": False,
+        "audit_reports": False,
+        "cloudtrail_iam": False,
+    },
+    "indie": {
+        "max_aws_accounts": 3,
+        "ai_explanations_per_month": 10000,
+        "github_pr": False,
+        "audit_reports": False,
+        "cloudtrail_iam": False,
+    },
+    "startup": {
+        "max_aws_accounts": 10,
+        "ai_explanations_per_month": 50000,
+        "github_pr": True,
+        "audit_reports": True,
+        "cloudtrail_iam": True,
+    },
+    "agency": {
+        "max_aws_accounts": 25,
+        "ai_explanations_per_month": 200000,
+        "github_pr": True,
+        "audit_reports": True,
+        "cloudtrail_iam": True,
+    },
+    "pro": {
+        "max_aws_accounts": 10,
+        "ai_explanations_per_month": 50000,
+        "github_pr": True,
+        "audit_reports": True,
+        "cloudtrail_iam": True,
+    },
+}
+
+
+def _entitlements_for(tier: str) -> dict:
+    """Return a copy of the feature and account entitlements for ``tier``."""
+    normalized = (tier or "free").strip().lower()
+    return dict(TIER_ENTITLEMENTS.get(normalized, TIER_ENTITLEMENTS["free"]))
+
 TUFF_AWS_ACCOUNT_ID = os.getenv("TUFF_AWS_ACCOUNT_ID", "000000000000").strip() or "000000000000"
 ALLOW_LIVE_DESTRUCTIVE = os.getenv("TUFF_ALLOW_LIVE_DESTRUCTIVE", "false").lower() == "true"
 
@@ -144,6 +188,7 @@ SUPPORTED_ACTIONS = {
     "stop_rds",
     "delete_rds",
     "secure_s3",
+    "revoke_sg_ingress",
     "set_log_retention",
     "release_eip",
     "delete_nat_gateway",
@@ -621,6 +666,19 @@ def _serialize_aws_connection(conn: AwsConnection) -> dict:
     }
 
 
+def _count_connected_aws_accounts(db: Session, user_id: str) -> int:
+    """Count AwsConnection rows with a non-empty IAM Role ARN for ``user_id``."""
+    return (
+        db.query(AwsConnection)
+        .filter(
+            AwsConnection.user_id == user_id,
+            AwsConnection.role_arn.isnot(None),
+            AwsConnection.role_arn != "",
+        )
+        .count()
+    )
+
+
 def _build_cloudformation_template(external_id: str, tuff_account_id: str) -> str:
     return f"""AWSTemplateFormatVersion: '2010-09-09'
 Description: Tuff minimal read-only cross-account IAM audit role
@@ -793,6 +851,8 @@ def sync_user_tier(current_user: dict = Depends(get_current_user), db: Session =
             "credits": user_record.credits,
             "user_id": user_record.user_id,
             "credits_per_finding": CREDITS_PER_FINDING,
+            "entitlements": _entitlements_for(user_record.subscription_tier),
+            "aws_accounts_count": _count_connected_aws_accounts(db, user_record.user_id),
         })
     except Exception:
         logger.exception("Failed to synchronize user profile")
@@ -841,6 +901,8 @@ def bootstrap_me(
                 "credits": user_record.credits,
                 "user_id": user_record.user_id,
                 "credits_per_finding": CREDITS_PER_FINDING,
+                "entitlements": _entitlements_for(user_record.subscription_tier),
+                "aws_accounts_count": _count_connected_aws_accounts(db, uid),
             }
 
         if "alerts" in requested:
@@ -1512,6 +1574,20 @@ def save_aws_connection(
             .first()
         )
         if conn is None:
+            user_record = _ensure_user(db, uid)
+            tier = (user_record.subscription_tier or "free").strip().lower()
+            limit = _entitlements_for(tier)["max_aws_accounts"]
+            if _count_connected_aws_accounts(db, uid) >= limit:
+                raise HTTPException(
+                    status_code=402,
+                    detail={
+                        "code": "TUFF_ACCOUNT_LIMIT_REACHED",
+                        "message": (
+                            f"Your {tier} plan allows up to {limit} connected AWS account(s). "
+                            "Upgrade to connect more accounts."
+                        ),
+                    },
+                )
             conn = (
                 db.query(AwsConnection)
                 .filter(AwsConnection.user_id == uid, AwsConnection.role_arn.is_(None))
@@ -1617,6 +1693,45 @@ def delete_aws_connection(
         logger.exception("Failed to delete AWS connection %s", connection_id)
         _safe_rollback(db)
         raise HTTPException(status_code=500, detail="Could not delete AWS connection.")
+
+
+@app.post("/api/aws/connection/{connection_id}/default")
+def set_default_aws_connection(
+    connection_id: int,
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Promote an existing configured AWS connection owned by the caller to be the default."""
+    uid = current_user["uid"]
+    try:
+        conn = (
+            db.query(AwsConnection)
+            .filter(AwsConnection.id == connection_id, AwsConnection.user_id == uid)
+            .first()
+        )
+        if conn is None:
+            raise HTTPException(status_code=404, detail="AWS connection not found.")
+        if not (conn.role_arn or "").strip():
+            raise HTTPException(status_code=400, detail="AWS connection does not have a Role ARN configured.")
+
+        db.query(AwsConnection).filter(
+            AwsConnection.user_id == uid,
+            AwsConnection.id != conn.id,
+        ).update({"is_default": False}, synchronize_session=False)
+        conn.is_default = True
+        conn.updated_at = utcnow()
+        db.commit()
+        db.refresh(conn)
+        return JSONResponse(content={
+            "status": "ok",
+            "connection": _serialize_aws_connection(conn),
+        })
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Failed to set default AWS connection %s", connection_id)
+        _safe_rollback(db)
+        raise HTTPException(status_code=500, detail="Could not set default AWS connection.")
 
 
 # ---------------------------------------------------------------------------
@@ -1949,6 +2064,7 @@ _ACTION_TO_RESOURCE_META = {
     "stop_rds": ("RDS", "Idle Database Instance"),
     "delete_rds": ("RDS", "Idle Database Instance"),
     "secure_s3": ("S3_Bucket", "Public Access Block Disabled"),
+    "revoke_sg_ingress": ("Security_Group", "Overly Permissive Ingress Rule"),
     "set_log_retention": ("cloudwatch_log_group", "Unbounded Log Retention"),
     "release_eip": ("elastic_ip", "Unattached Elastic IP"),
     "delete_nat_gateway": ("nat_gateway", "Idle NAT Gateway"),
@@ -2085,6 +2201,14 @@ def execute_remediation(
                 },
             )
             msg = f"Enabled Public Access Block on S3 bucket {resource_id}."
+
+        elif request.action_type == "revoke_sg_ingress":
+            result = aws_engine.revoke_security_group_ingress(resource_id)
+            msg = (
+                result
+                if isinstance(result, str) and result
+                else f"Revoked overly permissive ingress rules on security group {resource_id}."
+            )
 
         elif request.action_type == "scale_instance":
             aws_engine.assert_instance_stoppable(resource_id)
@@ -2270,6 +2394,135 @@ def get_scan_details(
     except Exception:
         logger.exception("Failed to retrieve scan details")
         raise HTTPException(status_code=500, detail="Could not load that scan.")
+
+
+def _finding_drift_key(finding: dict) -> tuple:
+    """Return a stable ``(resource_id, resource_type)`` tuple for scan-over-scan matching."""
+    return (
+        finding.get("id") or finding.get("resource_id"),
+        finding.get("type") or finding.get("res_type") or finding.get("resource_type"),
+    )
+
+
+def _is_security_drift_finding(finding: dict) -> bool:
+    """Return True if the finding represents S3, Security Group, or IAM security drift."""
+    rtype = str(
+        finding.get("type")
+        or finding.get("res_type")
+        or finding.get("resource_type")
+        or ""
+    ).lower()
+    rtype_spaced = rtype.replace("_", " ")
+    return (
+        "s3" in rtype_spaced
+        or "security group" in rtype_spaced
+        or "securitygroup" in rtype_spaced
+        or "iam" in rtype_spaced
+    )
+
+
+def _finding_monthly_waste(finding: dict) -> float:
+    """Extract estimated monthly USD waste from a finding dict, defaulting to ``0.0``."""
+    for key in ("save", "estimated_savings", "estimated_monthly_cost", "cost"):
+        if finding.get(key) is not None:
+            parsed = _parse_metric(finding.get(key))
+            if parsed is not None:
+                return parsed
+    return 0.0
+
+
+def _compute_scan_drift(db: Session, user_id: str) -> dict:
+    """Compare the user's two most recent completed/partial scans for drift and waste delta."""
+    logs = (
+        db.query(InfrastructureLog)
+        .filter(
+            InfrastructureLog.user_id == user_id,
+            InfrastructureLog.status.in_(["completed", "partial"]),
+        )
+        .order_by(InfrastructureLog.timestamp.desc(), InfrastructureLog.id.desc())
+        .limit(2)
+        .all()
+    )
+
+    if not logs:
+        return {
+            "has_comparison": False,
+            "latest_scan_id": None,
+            "previous_scan_id": None,
+            "latest_timestamp": None,
+            "previous_timestamp": None,
+            "new_findings_count": 0,
+            "resolved_findings_count": 0,
+            "new_security_drift_count": 0,
+            "latest_monthly_waste": 0.0,
+            "previous_monthly_waste": 0.0,
+            "waste_delta": 0.0,
+            "new_findings": [],
+            "resolved_findings": [],
+        }
+
+    latest_log = logs[0]
+    latest_findings = [f for f in (latest_log.findings or []) if isinstance(f, dict)]
+    latest_monthly_waste = round(sum(_finding_monthly_waste(f) for f in latest_findings), 2)
+
+    if len(logs) < 2:
+        return {
+            "has_comparison": False,
+            "latest_scan_id": latest_log.scan_id,
+            "previous_scan_id": None,
+            "latest_timestamp": format_datetime(latest_log.timestamp),
+            "previous_timestamp": None,
+            "new_findings_count": 0,
+            "resolved_findings_count": 0,
+            "new_security_drift_count": 0,
+            "latest_monthly_waste": latest_monthly_waste,
+            "previous_monthly_waste": 0.0,
+            "waste_delta": 0.0,
+            "new_findings": [],
+            "resolved_findings": [],
+        }
+
+    previous_log = logs[1]
+    prev_findings = [f for f in (previous_log.findings or []) if isinstance(f, dict)]
+    previous_monthly_waste = round(sum(_finding_monthly_waste(f) for f in prev_findings), 2)
+
+    prev_keys = {_finding_drift_key(f) for f in prev_findings}
+    latest_keys = {_finding_drift_key(f) for f in latest_findings}
+
+    new_findings = [f for f in latest_findings if _finding_drift_key(f) not in prev_keys]
+    resolved_findings = [f for f in prev_findings if _finding_drift_key(f) not in latest_keys]
+    new_security_drifts = [f for f in new_findings if _is_security_drift_finding(f)]
+    waste_delta = round(latest_monthly_waste - previous_monthly_waste, 2)
+
+    return {
+        "has_comparison": True,
+        "latest_scan_id": latest_log.scan_id,
+        "previous_scan_id": previous_log.scan_id,
+        "latest_timestamp": format_datetime(latest_log.timestamp),
+        "previous_timestamp": format_datetime(previous_log.timestamp),
+        "new_findings_count": len(new_findings),
+        "resolved_findings_count": len(resolved_findings),
+        "new_security_drift_count": len(new_security_drifts),
+        "latest_monthly_waste": latest_monthly_waste,
+        "previous_monthly_waste": previous_monthly_waste,
+        "waste_delta": waste_delta,
+        "new_findings": new_findings[:20],
+        "resolved_findings": resolved_findings[:20],
+    }
+
+
+@app.get("/api/scans/drift")
+def get_scan_drift(
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Compare the caller's two most recent completed/partial scans for drift and waste delta."""
+    try:
+        drift = _compute_scan_drift(db, current_user["uid"])
+        return JSONResponse(content={"status": "success", **drift})
+    except Exception:
+        logger.exception("Failed to compute scan drift for %s", current_user["uid"])
+        raise HTTPException(status_code=500, detail="Could not compute scan drift.")
 
 
 @app.get("/api/logs/execution")
@@ -2756,7 +3009,11 @@ def _serialize_notification_channel(channel: NotificationChannel) -> dict:
     }
 
 
-def _build_digest_payload(channel_type: str, log: Optional[InfrastructureLog]) -> dict:
+def _build_digest_payload(
+    channel_type: str,
+    log: Optional[InfrastructureLog],
+    drift: Optional[dict] = None,
+) -> dict:
     findings = (log.findings or []) if log and isinstance(log.findings, list) else []
     total_savings = round(
         sum(float(f.get("save") or 0) for f in findings if isinstance(f, dict)), 2
@@ -2776,6 +3033,15 @@ def _build_digest_payload(channel_type: str, log: Optional[InfrastructureLog]) -
         f"Tuff Drift Digest | Region: {region} | Findings: {len(findings)} | "
         f"Est. Monthly Savings: ${total_savings:.2f}"
     )
+    drift_line = ""
+    if drift and drift.get("has_comparison"):
+        drift_line = (
+            f"New findings: {drift['new_findings_count']} | "
+            f"Security drift: {drift['new_security_drift_count']} | "
+            f"Resolved: {drift['resolved_findings_count']} | "
+            f"Monthly waste delta: ${float(drift.get('waste_delta') or 0):.2f}"
+        )
+        summary_text = f"{summary_text} | {drift_line}"
 
     if channel_type == "discord":
         fields = [
@@ -2787,21 +3053,30 @@ def _build_digest_payload(channel_type: str, log: Optional[InfrastructureLog]) -
             for f in findings[:5]
             if isinstance(f, dict)
         ]
+        description = (
+            f"Scan `{scan_id}` in **{region}** found **{len(findings)}** "
+            f"issue(s) totaling **${total_savings:.2f}/mo** in potential savings."
+        )
+        if drift_line:
+            description = f"{description}\n{drift_line}"
         return {
             "content": summary_text,
             "embeds": [
                 {
                     "title": "Tuff FinOps Infrastructure Drift Digest",
-                    "description": (
-                        f"Scan `{scan_id}` in **{region}** found **{len(findings)}** "
-                        f"issue(s) totaling **${total_savings:.2f}/mo** in potential savings."
-                    ),
+                    "description": description,
                     "color": 0x10B981,
                     "fields": fields,
                 }
             ],
         }
 
+    section_text = (
+        f"*Scan:* `{scan_id}` | *Region:* `{region}`\n"
+        f"*Findings:* {len(findings)} | *Est. Savings:* `${total_savings:.2f}/mo`"
+    )
+    if drift_line:
+        section_text = f"{section_text}\n{drift_line}"
     blocks = [
         {
             "type": "header",
@@ -2811,10 +3086,7 @@ def _build_digest_payload(channel_type: str, log: Optional[InfrastructureLog]) -
             "type": "section",
             "text": {
                 "type": "mrkdwn",
-                "text": (
-                    f"*Scan:* `{scan_id}` | *Region:* `{region}`\n"
-                    f"*Findings:* {len(findings)} | *Est. Savings:* `${total_savings:.2f}/mo`"
-                ),
+                "text": section_text,
             },
         },
     ]
@@ -2935,13 +3207,14 @@ async def send_notification_digest(
             "message": "No enabled notification channels configured.",
         })
 
+    drift = _compute_scan_drift(db, uid)
     sent = 0
     failed = 0
     async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
         for channel in channels:
             try:
                 safe_url = _validate_webhook_url(channel.webhook_url)
-                payload = _build_digest_payload(channel.channel_type, latest_log)
+                payload = _build_digest_payload(channel.channel_type, latest_log, drift=drift)
                 resp = await client.post(safe_url, json=payload)
                 if resp.status_code < 400:
                     sent += 1
@@ -3115,6 +3388,7 @@ async def create_github_remediation_pr(
 def export_audit_report(
     format: str = Query("json"),
     brand_name: str = Query("Tuff FinOps", min_length=1, max_length=100),
+    account_alias: Optional[str] = Query(None, max_length=100),
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -3127,6 +3401,21 @@ def export_audit_report(
         )
 
     uid = current_user["uid"]
+    resolved_account_alias = account_alias.strip() if account_alias and account_alias.strip() else None
+    if not resolved_account_alias:
+        active_conn = (
+            db.query(AwsConnection)
+            .filter(
+                AwsConnection.user_id == uid,
+                AwsConnection.role_arn.isnot(None),
+                AwsConnection.role_arn != "",
+            )
+            .order_by(AwsConnection.is_default.desc(), AwsConnection.updated_at.desc())
+            .first()
+        )
+        if active_conn and active_conn.account_alias:
+            resolved_account_alias = active_conn.account_alias.strip() or None
+
     latest_log = (
         db.query(InfrastructureLog)
         .filter(InfrastructureLog.user_id == uid)
@@ -3152,6 +3441,7 @@ def export_audit_report(
     if fmt == "json":
         return JSONResponse(content={
             "brand_name": brand_name,
+            "account_alias": resolved_account_alias,
             "generated_at": generated_at,
             "scan_id": scan_id,
             "region": region,
@@ -3167,6 +3457,10 @@ def export_audit_report(
             f"# {brand_name} — Cloud FinOps Audit Report",
             "",
             f"- **Generated:** {generated_at}",
+        ]
+        if resolved_account_alias:
+            lines.append(f"- **Account:** `{resolved_account_alias}`")
+        lines.extend([
             f"- **Scan ID:** `{scan_id or 'none'}`",
             f"- **Region:** `{region}`",
             f"- **Total Findings:** {len(findings)}",
@@ -3175,7 +3469,7 @@ def export_audit_report(
             "",
             "## Findings",
             "",
-        ]
+        ])
         if not findings:
             lines.append("_No findings recorded yet._")
         else:
@@ -3192,6 +3486,11 @@ def export_audit_report(
         return PlainTextResponse(content="\n".join(lines), media_type="text/markdown")
 
     esc = lambda val: html.escape(str(val or ""), quote=True)
+    account_header = (
+        f" | <strong>Account:</strong> {esc(resolved_account_alias)}"
+        if resolved_account_alias
+        else ""
+    )
     rows_html = []
     for f in findings:
         rows_html.append(
@@ -3223,7 +3522,7 @@ def export_audit_report(
 </head>
 <body>
   <h1>{esc(brand_name)} — Cloud FinOps Audit Report</h1>
-  <p><strong>Generated:</strong> {esc(generated_at)} | <strong>Scan ID:</strong> <code>{esc(scan_id or 'none')}</code> | <strong>Region:</strong> {esc(region)}</p>
+  <p><strong>Generated:</strong> {esc(generated_at)}{account_header} | <strong>Scan ID:</strong> <code>{esc(scan_id or 'none')}</code> | <strong>Region:</strong> {esc(region)}</p>
   <p><strong>Total Findings:</strong> {len(findings)} | <strong>Current Monthly Cost:</strong> ${total_cost:.2f}/mo | <strong>Estimated Monthly Savings:</strong> ${total_savings:.2f}/mo</p>
   <table>
     <thead>
