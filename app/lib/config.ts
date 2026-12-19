@@ -49,7 +49,7 @@ export const devError = (message: string, error?: unknown) => {
 };
 
 const TECHNICAL_LEAK_PATTERN =
-  /traceback|exception|sqlalchemy|psycopg|operationalerror|programmingerror|relation\s+"|column\s+"|syntax\s+error|<!doctype|<html\b|botocore|boto3|clienterror|nocredentialserror|partialcredentialserror|signaturedoesnotmatch|invalidclienttokenid|expiredtoken|unauthorizedoperation|endpointconnectionerror|connecttimeouterror|readtimeouterror|paramvalidationerror|assumerole|firebase_project_id|encryption_key|database_url|tuff_aws_account_id|tuff_cfn_template_url|razorpay_key_secret|dodo_payments|openrouter_api_key|groq_api_key|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b|\bsk-[A-Za-z0-9_\-]{20,}\b|postgres(?:ql)?:\/\/|arn:aws[a-z-]*:iam::\d{12}:/i;
+  /traceback|exception|sqlalchemy|psycopg|operationalerror|programmingerror|relation\s+"|column\s+"|syntax\s+error|<!doctype|<html\b|botocore|boto3|clienterror|nocredentialserror|partialcredentialserror|signaturedoesnotmatch|invalidclienttokenid|expiredtoken|unauthorizedoperation|endpointconnectionerror|connecttimeouterror|readtimeouterror|paramvalidationerror|assumerole|firebase_project_id|encryption_key|database_url|tuff_aws_account_id|tuff_cfn_template_url|razorpay_key_secret|razorpay_webhook_secret|next_public_razorpay|dodo_payments|openrouter_api_key|groq_api_key|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b|\bsk-[A-Za-z0-9_\-]{20,}\b|postgres(?:ql)?:\/\/|arn:aws[a-z-]*:iam::\d{12}:/i;
 
 /**
  * Ensure an error string shown to non-technical users never exposes raw stack

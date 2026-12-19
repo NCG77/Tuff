@@ -188,7 +188,8 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
 
   if (!isOpen) return null;
 
-  const razorpayKey = process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID;
+  const razorpayKey = process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID?.trim() || '';
+  const hasValidRazorpayKey = /^rzp_(live|test)_/.test(razorpayKey);
 
   const handleDodoCheckout = async (tierId: PaidTierId, token: string) => {
     const res = await fetch(`${api.baseURL}/api/payments/dodo/checkout`, {
@@ -221,8 +222,8 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
 
   const handleRazorpayCheckout = async (tierId: PaidTierId, token: string) => {
     if (!user) return;
-    if (!razorpayKey) {
-      setError('Razorpay checkout is not configured for this deployment. Please contact support.');
+    if (!hasValidRazorpayKey) {
+      setError('INR checkout is not configured right now. Please try USD checkout or contact support.');
       setLoadingTier(null);
       return;
     }

@@ -1,6 +1,26 @@
 import type { NextConfig } from "next";
 
 const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+
+// Build-time guardrail: never allow Razorpay secrets to be exposed in client bundles.
+const forbiddenClientEnvVars = [
+  "NEXT_PUBLIC_RAZORPAY_KEY_SECRET",
+  "NEXT_PUBLIC_RAZORPAY_WEBHOOK_SECRET",
+  "NEXT_PUBLIC_RAZORPAY_SECRET",
+];
+for (const envName of forbiddenClientEnvVars) {
+  if (process.env[envName]?.trim()) {
+    throw new Error(
+      `${envName} must never be set with a NEXT_PUBLIC_ prefix. Keep Razorpay secrets on the backend only.`,
+    );
+  }
+}
+const publicRazorpayKey = process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID?.trim() || "";
+if (publicRazorpayKey && !/^rzp_(live|test)_/.test(publicRazorpayKey)) {
+  throw new Error(
+    "NEXT_PUBLIC_RAZORPAY_KEY_ID must be a publishable Razorpay Key ID starting with 'rzp_live_' or 'rzp_test_'. Do not place your Key Secret here.",
+  );
+}
 // next.config is evaluated at process start. If a parent shell left
 // NODE_ENV=production while running `next dev`, the CSP must still allow
 // eval or React / Firebase break in the browser.
