@@ -467,6 +467,18 @@ def _is_placeholder_value(value: str) -> bool:
 
 def validate_startup_security() -> None:
     """Fail closed in production when critical security settings are missing."""
+    # Never allow server-side Razorpay secrets to be prefixed for client bundles.
+    for forbidden in (
+        "NEXT_PUBLIC_RAZORPAY_KEY_SECRET",
+        "NEXT_PUBLIC_RAZORPAY_WEBHOOK_SECRET",
+        "NEXT_PUBLIC_RAZORPAY_SECRET",
+    ):
+        if os.getenv(forbidden, "").strip():
+            raise RuntimeError(
+                f"{forbidden} must never be configured as a client-exposed variable. "
+                "Use server-only RAZORPAY_KEY_SECRET and RAZORPAY_WEBHOOK_SECRET instead."
+            )
+
     if not IS_PRODUCTION:
         return
 
@@ -480,6 +492,31 @@ def validate_startup_security() -> None:
         raise RuntimeError(
             "DATABASE_URL must point to PostgreSQL (non-SQLite) when ENVIRONMENT=production."
         )
+
+    rzp_id = os.getenv("RAZORPAY_KEY_ID", "").strip()
+    rzp_secret = os.getenv("RAZORPAY_KEY_SECRET", "").strip()
+    rzp_webhook = os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip()
+
+    if bool(rzp_id) != bool(rzp_secret):
+        logger.error(
+            "Razorpay is partially configured in production: both RAZORPAY_KEY_ID "
+            "and RAZORPAY_KEY_SECRET must be set together."
+        )
+    elif rzp_id and rzp_secret:
+        if not rzp_id.startswith(("rzp_live_", "rzp_test_")):
+            logger.error(
+                "RAZORPAY_KEY_ID does not start with 'rzp_live_' or 'rzp_test_'; "
+                "verify you did not swap the Key ID and Key Secret."
+            )
+        elif rzp_id.startswith("rzp_test_"):
+            logger.warning(
+                "RAZORPAY_KEY_ID uses a test key (rzp_test_*) while ENVIRONMENT=production."
+            )
+        if _is_placeholder_value(rzp_webhook):
+            logger.warning(
+                "RAZORPAY_WEBHOOK_SECRET is missing or placeholder in production; "
+                "server-to-server payment confirmation (/api/webhooks/razorpay) is disabled."
+            )
 
 
 # ---------------------------------------------------------------------------

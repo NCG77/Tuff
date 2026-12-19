@@ -67,6 +67,7 @@ from security import (
     ENVIRONMENT,
     IS_PRODUCTION,
     CredentialDecryptionError,
+    _is_placeholder_value,
     decrypt_credential,
     get_current_user,
     is_trusted_sns_url,
@@ -85,7 +86,13 @@ import razorpay
 
 RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID", "").strip()
 RAZORPAY_KEY_SECRET = os.getenv("RAZORPAY_KEY_SECRET", "").strip()
-PAYMENTS_ENABLED = bool(RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET)
+PAYMENTS_ENABLED = bool(
+    RAZORPAY_KEY_ID
+    and RAZORPAY_KEY_SECRET
+    and not _is_placeholder_value(RAZORPAY_KEY_ID)
+    and not _is_placeholder_value(RAZORPAY_KEY_SECRET)
+    and RAZORPAY_KEY_ID.startswith(("rzp_live_", "rzp_test_"))
+)
 
 razorpay_client = (
     razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET)) if PAYMENTS_ENABLED else None
@@ -1266,11 +1273,26 @@ def verify_payment(
         raise HTTPException(status_code=502, detail="Could not verify the payment. Please contact support.")
 
     try:
-        # Confirm with Razorpay that the captured amount matches the order, so a
-        # tampered client cannot upgrade by paying less.
+        # Confirm with Razorpay that the captured amount, currency, order, and
+        # status match our server-side PaymentOrder so a tampered client cannot
+        # upgrade by paying less or replaying a failed/refunded payment.
         payment = razorpay_client.payment.fetch(req.razorpay_payment_id)
-        if int(payment.get("amount", 0)) < order.amount or payment.get("order_id") != order.order_id:
-            logger.warning("Payment %s does not match order %s", req.razorpay_payment_id, order.order_id)
+        paid_amount = int(payment.get("amount", 0))
+        paid_currency = str(payment.get("currency") or "").strip().upper()
+        paid_status = str(payment.get("status") or "").strip().lower()
+        if (
+            paid_amount < order.amount
+            or payment.get("order_id") != order.order_id
+            or (paid_currency and paid_currency != str(order.currency or "INR").upper())
+            or (paid_status and paid_status not in {"captured", "authorized"})
+        ):
+            logger.warning(
+                "Payment %s rejected for order %s (status=%s, currency=%s)",
+                req.razorpay_payment_id,
+                order.order_id,
+                paid_status or "unknown",
+                paid_currency or "unknown",
+            )
             raise HTTPException(status_code=400, detail="Payment does not match the order.")
     except HTTPException:
         raise
@@ -1467,7 +1489,7 @@ async def dodo_payments_webhook(request: Request, db: Session = Depends(get_db))
 async def razorpay_webhook(request: Request, db: Session = Depends(get_db)):
     """Handle Razorpay server-to-server webhooks with HMAC-SHA256 verification."""
     secret = os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip()
-    if not secret:
+    if not secret or _is_placeholder_value(secret):
         raise HTTPException(status_code=503, detail="Razorpay webhook verification is not configured.")
 
     raw_body = await request.body()
@@ -1526,6 +1548,31 @@ async def razorpay_webhook(request: Request, db: Session = Depends(get_db)):
                 .first()
             )
             if order is not None and order.status != "paid":
+                raw_amount = payment_entity.get("amount")
+                if raw_amount is None:
+                    raw_amount = order_entity.get("amount_paid", order_entity.get("amount"))
+                raw_currency = payment_entity.get("currency") or order_entity.get("currency")
+                amount_mismatch = False
+                if raw_amount is not None:
+                    try:
+                        amount_mismatch = int(raw_amount) < order.amount
+                    except (TypeError, ValueError):
+                        amount_mismatch = True
+                currency_mismatch = bool(
+                    raw_currency
+                    and str(raw_currency).strip().upper() != str(order.currency or "INR").upper()
+                )
+                if amount_mismatch or currency_mismatch:
+                    logger.warning(
+                        "Razorpay webhook event %s rejected for order %s (amount_mismatch=%s, currency_mismatch=%s)",
+                        provider_event_id,
+                        order.order_id,
+                        amount_mismatch,
+                        currency_mismatch,
+                    )
+                    db.commit()
+                    return {"status": "ignored", "event_id": provider_event_id}
+
                 tier, cycle = _parse_order_plan(
                     order.plan, fallback_tier=str(notes.get("tier") or "pro")
                 )
