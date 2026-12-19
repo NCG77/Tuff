@@ -25,6 +25,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 _HERE = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(_HERE, ".env.local"))
 load_dotenv(os.path.join(_HERE, ".env"))
+load_dotenv(os.path.join(_HERE, os.pardir, ".env"))
 
 logger = logging.getLogger(__name__)
 
@@ -107,9 +108,8 @@ if not _raw_encryption_key:
     if IS_PRODUCTION:
         logger.error("ENCRYPTION_KEY is not set. Credential decryption will fail.")
     logger.warning(
-        "ENCRYPTION_KEY is not set; credential decryption is disabled. "
-        "Set it in backend/.env (and NEXT_PUBLIC_ENCRYPTION_KEY in the frontend) "
-        "so that AWS keys are not handled in plaintext."
+        "ENCRYPTION_KEY is not set; legacy encrypted credential decryption is disabled. "
+        "Prefer cross-account IAM roles (sts:AssumeRole) for AWS connections."
     )
     ENCRYPTION_KEY: Optional[bytes] = None
 else:
@@ -137,14 +137,13 @@ def decrypt_credential(value: str, field_name: str = "credential") -> str:
     if not value.startswith(f"{_CIPHERTEXT_PREFIX}."):
         if IS_PRODUCTION:
             raise CredentialDecryptionError(
-                f"{field_name} was not encrypted by the Tuff client"
+                "Direct access keys are disabled here. Please connect using an AWS role instead."
             )
         return value
 
     if ENCRYPTION_KEY is None:
         raise CredentialDecryptionError(
-            "ENCRYPTION_KEY is not configured on the server, so encrypted "
-            "credentials cannot be read"
+            "Saved keys cannot be read right now. Please connect using an AWS role instead."
         )
 
     parts = value.split(".")
@@ -295,7 +294,7 @@ def get_current_user(
         logger.error("Rejecting authentication because FIREBASE_PROJECT_ID is not set.")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Server configuration error: FIREBASE_PROJECT_ID is not set.",
+            detail="Sign-in verification is temporarily unavailable. Please try again later or contact support.",
         )
 
     try:

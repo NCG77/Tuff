@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import logging
 import os
 import re
+import threading
 import time
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from dotenv import load_dotenv
@@ -291,6 +292,10 @@ def set_rls_user_context(db: Session, user_id: str) -> None:
         )
 
 
+_db_initialized = False
+_db_init_lock = threading.Lock()
+
+
 def init_db(max_retries: int = 3, retry_delay: float = 1.5):
     """Create tables if needed, retrying transient cold-wake errors (e.g. Neon).
 
@@ -298,6 +303,7 @@ def init_db(max_retries: int = 3, retry_delay: float = 1.5):
     backoff (``retry_delay * attempt`` seconds), then re-raises the error.
     Fails closed in production if the configured database is ephemeral SQLite.
     """
+    global _db_initialized
     env = os.getenv("ENVIRONMENT", "development").strip().lower()
     if env == "production" and DATABASE_URL.startswith("sqlite"):
         raise RuntimeError(
@@ -308,6 +314,7 @@ def init_db(max_retries: int = 3, retry_delay: float = 1.5):
     for attempt in range(1, attempts + 1):
         try:
             Base.metadata.create_all(bind=engine)
+            _db_initialized = True
             return
         except OperationalError as exc:
             if attempt >= attempts:
@@ -323,7 +330,26 @@ def init_db(max_retries: int = 3, retry_delay: float = 1.5):
             time.sleep(wait_seconds)
 
 
+def ensure_db_initialized() -> None:
+    """Lazily retry schema creation if startup ran while the database was waking up."""
+    if _db_initialized:
+        return
+    with _db_init_lock:
+        if _db_initialized:
+            return
+        init_db(max_retries=2, retry_delay=0.5)
+
+
 def get_db():
+    """Yield a SQLAlchemy session, lazily retrying schema creation if startup init failed."""
+    if not _db_initialized:
+        try:
+            ensure_db_initialized()
+        except Exception as exc:
+            logger.warning(
+                "Deferred database initialization failed: %s",
+                redact_db_credentials(str(exc)),
+            )
     db = SessionLocal()
     try:
         yield db

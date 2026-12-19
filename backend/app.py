@@ -20,11 +20,12 @@ import httpx
 import uvicorn
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import desc, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 from sqlalchemy.orm import Session
 
 logging.basicConfig(level=logging.INFO)
@@ -275,6 +276,199 @@ app.add_middleware(
     allow_credentials=True,
     allow_headers=["Authorization", "Content-Type"],
 )
+
+
+_SECRET_PATTERNS = (
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}\b"),
+    re.compile(r"(://)[^:@/\s]+:[^@/\s]+(@)"),
+)
+
+
+def _redact_secrets_in_text(text_value: str) -> str:
+    """Strip key-like tokens and credential URIs from log or stored error strings."""
+    cleaned = str(text_value or "")
+    for pat in _SECRET_PATTERNS:
+        if "://" in pat.pattern:
+            cleaned = pat.sub(r"\1***:***\2", cleaned)
+        else:
+            cleaned = pat.sub("[REDACTED]", cleaned)
+    return cleaned
+
+
+def _is_placeholder_aws_account_id(value: str) -> bool:
+    cleaned = (value or "").strip()
+    return (
+        len(cleaned) != 12
+        or not cleaned.isdigit()
+        or cleaned == "000000000000"
+    )
+
+
+def _aws_error_code(exc: Exception) -> str:
+    resp = getattr(exc, "response", None)
+    if isinstance(resp, dict):
+        err = resp.get("Error") or {}
+        if isinstance(err, dict):
+            return str(err.get("Code") or "").strip()
+    return ""
+
+
+def _is_fatal_aws_auth_error(exc: Exception) -> bool:
+    """True when retrying other AWS regions cannot succeed due to broken auth/role setup."""
+    from botocore.exceptions import NoCredentialsError, PartialCredentialsError
+
+    if isinstance(exc, (NoCredentialsError, PartialCredentialsError)):
+        return True
+    code = _aws_error_code(exc)
+    if code in {
+        "InvalidClientTokenId",
+        "SignatureDoesNotMatch",
+        "ExpiredToken",
+        "ExpiredTokenException",
+        "UnrecognizedClientException",
+        "AuthFailure",
+        "InvalidAccessKeyId",
+        "MissingAuthenticationToken",
+    }:
+        return True
+    # Only treat AccessDenied as fatal when it came from STS AssumeRole itself.
+    if code == "AccessDenied" and "assumerole" in str(exc).lower():
+        return True
+    return False
+
+
+def _humanize_aws_error(exc: Exception, action: str = "connect") -> str:
+    """Map AWS / botocore failures to plain-English copy without leaking internals."""
+    from botocore.exceptions import (
+        ConnectTimeoutError,
+        EndpointConnectionError,
+        NoCredentialsError,
+        ParamValidationError,
+        PartialCredentialsError,
+        ReadTimeoutError,
+    )
+
+    code = _aws_error_code(exc)
+    lowered = str(exc).lower()
+
+    if isinstance(exc, (NoCredentialsError, PartialCredentialsError)) or "unable to locate credentials" in lowered:
+        return (
+            "Tuff's AWS connection service isn't finished being set up yet. "
+            "Please try again later or contact support."
+        )
+
+    if code in {
+        "ExpiredToken",
+        "ExpiredTokenException",
+        "InvalidClientTokenId",
+        "InvalidAccessKeyId",
+        "SignatureDoesNotMatch",
+        "UnrecognizedClientException",
+        "AuthFailure",
+    }:
+        return (
+            "Your AWS sign-in details appear invalid or expired. "
+            "Please check your connection and try again."
+        )
+
+    if code in {"AccessDenied", "AccessDeniedException", "UnauthorizedOperation"} or "accessdenied" in lowered or "not authorized to perform" in lowered:
+        if action in {"connect", "verify"}:
+            return (
+                "AWS didn't let Tuff connect to that account. "
+                "Make sure your role allows access from Tuff and uses the exact External ID shown above."
+            )
+        if action == "iam":
+            return (
+                "Tuff doesn't have permission to review activity logs in your AWS account yet. "
+                "Update your AWS connection permissions and try again."
+            )
+        return (
+            "Tuff doesn't have permission to perform this step in your AWS account. "
+            "Check your AWS connection permissions and try again."
+        )
+
+    if code in {"OptInRequired", "RegionDisabledException"}:
+        return (
+            "That AWS region isn't turned on for your account yet. "
+            "Pick another region or enable it in your AWS account settings."
+        )
+
+    if code in {"Throttling", "ThrottlingException", "RequestLimitExceeded", "TooManyRequestsException"}:
+        return "AWS is temporarily busy. Please wait a minute and try again."
+
+    if isinstance(exc, (EndpointConnectionError, ConnectTimeoutError, ReadTimeoutError, TimeoutError)):
+        return "We couldn't reach AWS right now. Please check your connection and try again."
+
+    if isinstance(exc, ParamValidationError) or code in {"MalformedPolicyDocument", "ValidationError", "InvalidParameterValue", "InvalidParameterCombination"}:
+        return "Some of the AWS details didn't look right. Double-check your role and selected region, then try again."
+
+    if code == "VolumeInUse":
+        return "That storage volume is currently attached to a running server and can't be removed yet."
+    if code == "DependencyViolation":
+        return "This item is still linked to other resources in AWS and can't be changed yet."
+    if code in {"InvalidInstanceID.NotFound", "InvalidVolume.NotFound", "InvalidGroup.NotFound", "NoSuchBucket", "DBInstanceNotFound"}:
+        return "That item is no longer available in your AWS account. Run a fresh scan to update your list."
+
+    if action == "verify":
+        return (
+            "We couldn't verify access to that AWS account. "
+            "Double-check the Role details, region, and External ID, then try again."
+        )
+    if action == "scan":
+        return (
+            "We couldn't read your AWS account right now. "
+            "Double-check your connection and selected region, then try again."
+        )
+    if action == "iam":
+        return "We couldn't build the permission policy right now. Please try again in a moment."
+    if action == "execute":
+        return "We couldn't complete that change in AWS. Please check the Logs tab and try again."
+    return "We couldn't connect to AWS right now. Please try again in a moment."
+
+
+def _humanize_github_error(status_code: int, step: str) -> str:
+    if status_code == 401:
+        return "GitHub didn't accept your access token. Double-check it and try again."
+    if status_code == 403:
+        return f"Your GitHub token doesn't have permission to {step} in this repository."
+    if status_code == 404:
+        return f"We couldn't find that repository or branch on GitHub to {step}."
+    if status_code == 422:
+        return f"GitHub couldn't {step}. The branch or pull request may already exist."
+    return f"GitHub couldn't {step} right now. Please try again in a moment."
+
+
+def _is_db_unavailable_error(exc: Exception) -> bool:
+    return isinstance(exc, (OperationalError, ProgrammingError))
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(_: Request, exc: RequestValidationError):
+    """Return friendly validation errors without echoing raw user inputs (which may hold secrets)."""
+    friendly_messages = []
+    for err in exc.errors()[:5]:
+        loc = err.get("loc") or ()
+        field = str(loc[-1]) if loc else ""
+        msg = str(err.get("msg") or "Invalid value.").replace("Value error, ", "")
+        label = field.replace("_", " ").strip().capitalize()
+        if label and label.lower() not in {"body", "query", "path"}:
+            friendly_messages.append(f"{label}: {msg}")
+        else:
+            friendly_messages.append(msg)
+    detail = "; ".join(friendly_messages) if friendly_messages else "Please check your inputs and try again."
+    return JSONResponse(status_code=422, content={"detail": detail})
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    """Catch unexpected errors so stack traces and secrets never leak to the UI."""
+    logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Something went wrong on our side. Please try again in a moment."},
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -550,7 +744,7 @@ def _log_scan_failure(db: Session, scan_id: str, user_id: str, region: str, mess
                 findings=[],
                 findings_count=0,
                 status="failed",
-                error_message=message[:500],
+                error_message=_redact_secrets_in_text(message)[:500],
             )
         )
         db.commit()
@@ -635,7 +829,7 @@ def _resolve_aws_credentials(db: Session, user_id: str, request) -> dict:
 
     raise HTTPException(
         status_code=400,
-        detail="AWS credentials are required: connect an IAM Role ARN or provide AWS access and secret keys.",
+        detail="Please connect your AWS account first before running this action.",
     )
 
 
@@ -1496,7 +1690,12 @@ def get_aws_onboarding(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Return the user's server-generated ExternalId, CloudFormation Quick-Create URL, and saved IAM connections."""
+    """Return the user's server-generated ExternalId, CloudFormation template, onboarding readiness flag, Quick-Create URL, and saved IAM connections.
+
+    Sets ``onboarding_configured`` to ``True`` only when ``TUFF_CFN_TEMPLATE_URL`` is set
+    and ``TUFF_AWS_ACCOUNT_ID`` is a valid non-placeholder 12-digit ID; otherwise leaves
+    ``quick_create_url`` (and placeholder/invalid ``tuff_aws_account_id``) as ``""``.
+    """
     uid = current_user["uid"]
     tuff_account_id = os.getenv("TUFF_AWS_ACCOUNT_ID", "").strip() or TUFF_AWS_ACCOUNT_ID
 
@@ -1523,31 +1722,42 @@ def get_aws_onboarding(
 
         external_id = placeholder.external_id
         template = _build_cloudformation_template(external_id, tuff_account_id)
-        params = {
-            "stackName": "TuffReadOnlyAuditRole",
-            "param_TuffAwsAccountId": tuff_account_id,
-            "param_ExternalId": external_id,
-        }
         template_url = os.getenv("TUFF_CFN_TEMPLATE_URL", "").strip()
-        if template_url:
-            params["templateURL"] = template_url
-        quick_create_url = (
-            "https://console.aws.amazon.com/cloudformation/home?#/stacks/quickcreate?"
-            + urlencode(params)
+        onboarding_configured = bool(
+            template_url and not _is_placeholder_aws_account_id(tuff_account_id)
         )
+        if onboarding_configured:
+            params = {
+                "stackName": "TuffReadOnlyAuditRole",
+                "templateURL": template_url,
+                "param_TuffAwsAccountId": tuff_account_id,
+                "param_ExternalId": external_id,
+            }
+            quick_create_url = (
+                "https://console.aws.amazon.com/cloudformation/home?#/stacks/quickcreate?"
+                + urlencode(params)
+            )
+        else:
+            quick_create_url = ""
 
         configured = [_serialize_aws_connection(c) for c in connections if c.role_arn]
         return JSONResponse(content={
             "external_id": external_id,
-            "tuff_aws_account_id": tuff_account_id,
+            "tuff_aws_account_id": "" if _is_placeholder_aws_account_id(tuff_account_id) else tuff_account_id,
+            "onboarding_configured": onboarding_configured,
             "cloudformation_template": template,
             "quick_create_url": quick_create_url,
             "connections": configured,
         })
-    except Exception:
+    except Exception as exc:
         logger.exception("Failed to prepare AWS onboarding for %s", uid)
         _safe_rollback(db)
-        raise HTTPException(status_code=500, detail="Could not load AWS onboarding details.")
+        if _is_db_unavailable_error(exc):
+            raise HTTPException(
+                status_code=503,
+                detail="We couldn't reach our database right now. Please try again in a moment.",
+            )
+        raise HTTPException(status_code=500, detail="Could not load AWS setup details right now. Please try again.")
 
 
 @app.post("/api/aws/connection")
@@ -1621,10 +1831,11 @@ def save_aws_connection(
                 )
                 engine.client("sts").get_caller_identity()
             except Exception as exc:
+                logger.warning("Failed to verify IAM role assumption for %s: %s", uid, _redact_secrets_in_text(str(exc)))
                 _safe_rollback(db)
                 raise HTTPException(
                     status_code=400,
-                    detail=f"Failed to verify IAM role assumption: {exc}",
+                    detail=_humanize_aws_error(exc, action="verify"),
                 )
 
         if is_new:
@@ -1644,10 +1855,15 @@ def save_aws_connection(
         })
     except HTTPException:
         raise
-    except Exception:
+    except Exception as exc:
         logger.exception("Failed to save AWS connection for %s", uid)
         _safe_rollback(db)
-        raise HTTPException(status_code=500, detail="Could not save AWS role connection.")
+        if _is_db_unavailable_error(exc):
+            raise HTTPException(
+                status_code=503,
+                detail="We couldn't reach our database right now. Please try again in a moment.",
+            )
+        raise HTTPException(status_code=500, detail="Could not save your AWS connection right now. Please try again.")
 
 
 @app.delete("/api/aws/connection/{connection_id}")
@@ -1776,12 +1992,14 @@ def _list_enabled_regions(creds: dict) -> list:
         if regions:
             return regions
     except (ClientError, BotoCoreError) as e:
+        if _is_fatal_aws_auth_error(e):
+            raise
         code = ""
         if isinstance(e, ClientError):
             code = e.response.get("Error", {}).get("Code", "")
         logger.warning(
             "ec2:DescribeRegions unavailable (%s); falling back to botocore region list",
-            code or e,
+            code or type(e).__name__,
         )
 
     fallback = sorted(engine.session.get_available_regions("ec2") or [])
@@ -1845,6 +2063,7 @@ def analyze_infrastructure(
 
         raw_findings = []
         failed_regions = []
+        first_region_error: Optional[Exception] = None
         # Regions are scanned concurrently; sequentially walking ~17 regions
         # regularly exceeded the request timeout.
         with concurrent.futures.ThreadPoolExecutor(
@@ -1858,7 +2077,9 @@ def analyze_infrastructure(
                 try:
                     raw_findings.extend(future.result())
                 except Exception as e:
-                    logger.warning("Failed to scan region %s: %s", reg, e)
+                    logger.warning("Failed to scan region %s: %s", reg, _redact_secrets_in_text(str(e)))
+                    if first_region_error is None:
+                        first_region_error = e
                     failed_regions.append(reg)
 
         # Always run account-global scanners once, regardless of which region
@@ -1869,9 +2090,14 @@ def analyze_infrastructure(
             raw_findings.extend(global_findings)
 
         if failed_regions and len(failed_regions) == len(regions) and not raw_findings:
+            friendly = (
+                _humanize_aws_error(first_region_error, action="scan")
+                if first_region_error is not None
+                else "We couldn't read any of the selected AWS regions. Double-check your connection and permissions."
+            )
             raise HTTPException(
                 status_code=400,
-                detail="Tuff could not read any of the selected regions. Verify your credentials and IAM permissions.",
+                detail=friendly,
             )
 
         raw_findings = raw_findings[:MAX_FINDINGS_PER_SCAN]
@@ -1996,9 +2222,14 @@ def analyze_infrastructure(
     except Exception as e:
         logger.exception("Core infrastructure analysis failed for scan %s", scan_id)
         _log_scan_failure(db, scan_id, user_id, request.region, str(e))
+        if _is_fatal_aws_auth_error(e):
+            raise HTTPException(
+                status_code=400,
+                detail=_humanize_aws_error(e, action="scan"),
+            )
         raise HTTPException(
             status_code=500,
-            detail="The infrastructure scan could not be completed. Please try again.",
+            detail="We couldn't finish scanning your AWS account right now. Please try again in a moment.",
         )
 
 
@@ -2268,16 +2499,15 @@ def execute_remediation(
         logger.exception("Execution failed on resource %s", request.resource_id)
         _safe_rollback(db)
 
-        # AWS explains refusals precisely ("UnauthorizedOperation",
-        # "VolumeInUse"), which is exactly what the user needs to see.
-        # Pre-flight RuntimeErrors from Tuff should also reach the UI.
-        aws_message = getattr(e, "response", {}).get("Error", {}).get("Message") if hasattr(e, "response") else None
-        if aws_message:
-            user_message = aws_message
-        elif isinstance(e, RuntimeError):
-            user_message = str(e)
+        # Translate AWS refusals into safe, plain-English messages so internal
+        # ARNs, account IDs, or encoded IAM diagnostics never leak to the UI.
+        if isinstance(e, RuntimeError) and "deletion protection" in str(e).lower():
+            user_message = (
+                "This database has deletion protection turned on in AWS. "
+                "Turn it off in your AWS console first, then try again."
+            )
         else:
-            user_message = "The remediation could not be completed. Please check the Logs tab."
+            user_message = _humanize_aws_error(e, action="execute")
 
         try:
             db.add(
@@ -2285,7 +2515,11 @@ def execute_remediation(
                     user_id=user_id,
                     resource_id=request.resource_id,
                     action_type=request.action_type,
-                    result={"status": "failed", "error": str(e)[:1000], "timestamp": format_datetime(utcnow())},
+                    result={
+                        "status": "failed",
+                        "error": _redact_secrets_in_text(str(e))[:1000],
+                        "timestamp": format_datetime(utcnow()),
+                    },
                     execution_status="failed",
                 )
             )
@@ -2318,7 +2552,7 @@ def generate_least_privilege_iam_policy(
         logger.exception("Failed to generate least-privilege IAM policy")
         raise HTTPException(
             status_code=502,
-            detail=f"Could not generate least-privilege IAM policy: {exc}",
+            detail=_humanize_aws_error(exc, action="iam"),
         )
 
 
@@ -3290,7 +3524,7 @@ async def create_github_remediation_pr(
             if ref_resp.status_code >= 400:
                 raise HTTPException(
                     status_code=502,
-                    detail=f"GitHub could not resolve base branch '{base_branch}' ({ref_resp.status_code}).",
+                    detail=_humanize_github_error(ref_resp.status_code, "find that repository or branch"),
                 )
             base_sha = ref_resp.json()["object"]["sha"]
 
@@ -3302,7 +3536,7 @@ async def create_github_remediation_pr(
             if create_ref_resp.status_code >= 400:
                 raise HTTPException(
                     status_code=502,
-                    detail=f"GitHub could not create branch '{branch}' ({create_ref_resp.status_code}).",
+                    detail=_humanize_github_error(create_ref_resp.status_code, "create a branch"),
                 )
 
             existing_resp = await client.get(
@@ -3343,7 +3577,7 @@ async def create_github_remediation_pr(
             if put_resp.status_code >= 400:
                 raise HTTPException(
                     status_code=502,
-                    detail=f"GitHub could not commit file '{file_path}' ({put_resp.status_code}).",
+                    detail=_humanize_github_error(put_resp.status_code, "save the file"),
                 )
 
             pr_title = request.title or (
@@ -3368,7 +3602,7 @@ async def create_github_remediation_pr(
             if pr_resp.status_code >= 400:
                 raise HTTPException(
                     status_code=502,
-                    detail=f"GitHub could not open pull request ({pr_resp.status_code}).",
+                    detail=_humanize_github_error(pr_resp.status_code, "open the pull request"),
                 )
             pr_data = pr_resp.json()
             return JSONResponse(content={
