@@ -393,10 +393,12 @@ Creates a Dodo Payments hosted USD checkout session for `plan_tier` (`"indie"`, 
 Verifies Standard Webhooks (`webhook-id`, `webhook-timestamp`, `webhook-signature`) against `DODO_PAYMENTS_WEBHOOK_SECRET` and idempotently fulfills `payment.succeeded`, `subscription.active`, `subscription.renewed`, `checkout.completed`, and `checkout.session.completed`.
 
 ### `POST /api/user/credits/buy` & `POST /api/user/verify-payment`
-Creates and verifies INR/UPI Razorpay orders (`plan`: `"monthly" | "yearly"`, `tier`: `"indie" | "startup" | "agency" | "pro"`).
+Creates and verifies INR/UPI Razorpay orders (`plan`: `"monthly" | "yearly"`, `tier`: `"indie" | "startup" | "agency" | "pro"`). Both endpoints require `PAYMENTS_ENABLED` (`RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET` set to non-placeholder values, with `RAZORPAY_KEY_ID` starting with `rzp_live_` or `rzp_test_`).
+
+`POST /api/user/verify-payment` verifies the Razorpay signature and fetches the payment from Razorpay to cross-check `amount >= order.amount`, `order_id == order.order_id`, `currency` (when present, matching `order.currency`, default `"INR"`), and `status` (when present, `"captured"` or `"authorized"`). Mismatches return `400` (`"Payment does not match the order."`).
 
 ### `POST /api/webhooks/razorpay`
-Verifies `x-razorpay-signature` against `RAZORPAY_WEBHOOK_SECRET` and idempotently fulfills `payment.captured` and `order.paid`.
+Verifies `x-razorpay-signature` against `RAZORPAY_WEBHOOK_SECRET` (returns `503` if missing or a placeholder value) and idempotently fulfills `payment.captured` and `order.paid`. Before upgrading the user's tier or granting credits, cross-checks the event's `amount` (`payment.entity.amount`, falling back to `order.entity.amount_paid` / `order.entity.amount`) `>= order.amount` and `currency` (when present, matching `order.currency`, default `"INR"`). Mismatches (or non-numeric amounts) are recorded for idempotency and return `200` with `{"status": "ignored", "event_id": "<id>"}` without fulfilling the order.
 
 ### `POST /api/webhooks/aws`
 Requires `X-Tuff-Webhook-Secret` matching `AWS_WEBHOOK_SECRET` and query param `user_id`. Confirms trusted AWS SNS subscriptions (`https://sns.*.amazonaws.com`) and prunes findings for deleted EC2/EBS/RDS/S3/VPC resources.
