@@ -1,4 +1,4 @@
-from sqlalchemy import create_engine, Column, String, Float, DateTime, JSON, Integer, Boolean, Index, text
+from sqlalchemy import event, inspect, create_engine, Column, String, Float, DateTime, JSON, Integer, Boolean, Index, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
 from datetime import datetime, timezone
@@ -6,6 +6,8 @@ import logging
 import os
 import re
 import threading
+
+import socket
 import time
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from dotenv import load_dotenv
@@ -112,6 +114,43 @@ _connect_args, _engine_kwargs = build_engine_options(DATABASE_URL)
 
 engine = create_engine(DATABASE_URL, connect_args=_connect_args, **_engine_kwargs)
 
+def _neon_connector():
+    """Keep a short-lived last-known address for local DNS outages, scoped to one engine."""
+    cached = {}
+
+    def connect(dialect, connection_record, args, params):
+        host = params.get("host", "")
+        if not host.endswith(".neon.tech") or params.get("hostaddr") or "," in host:
+            return None
+        # Keep the original hostname for SNI and certificate verification.
+        import certifi
+        options = dict(params, sslmode="verify-full")
+        options.setdefault("sslrootcert", certifi.where())
+        for delay in (0, 0.25, 0.75):
+            if delay:
+                time.sleep(delay)
+            try:
+                addresses = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
+                address = addresses[0][4][0]
+                break
+            except socket.gaierror:
+                previous = cached.get(host)
+                if previous and time.monotonic() - previous[0] < 300:
+                    logger.warning("Neon DNS unavailable. Retrying with recent address and verified TLS.")
+                    return dialect.connect(*args, **options, hostaddr=previous[1])
+        else:
+            # Allow libpq a final lookup, including IPv6 on IPv6-only networks.
+            return dialect.connect(*args, **options)
+        connection = dialect.connect(*args, **options, hostaddr=address)
+        cached[host] = (time.monotonic(), address)
+        return connection
+
+    return connect
+
+
+if engine.dialect.name == "postgresql" and os.getenv("TUFF_NEON_DNS_RETRY") == "1":
+    event.listen(engine, "do_connect", _neon_connector())
+
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
@@ -132,11 +171,35 @@ class UserSubscription(Base):
     
     user_id = Column(String, primary_key=True, index=True)
     subscription_tier = Column(String, default="free", nullable=False)  
+    ai_month = Column(String, nullable=True)
+    ai_used = Column(Integer, nullable=True)
     razorpay_customer_id = Column(String, nullable=True)                  
     razorpay_subscription_id = Column(String, nullable=True)
+    billing_plan_id = Column(String)
+    billing_tier = Column(String)
+    billing_currency = Column(String)
+    billing_cycle = Column(String)
+    billing_status = Column(String)
+    paid_cycles = Column(Integer)
+    paid_until = Column(DateTime)
+    cancel_requested = Column(Boolean)
+
+    @property
+    def effective_tier(self):
+        if self.paid_until and self.paid_until <= utcnow():
+            return "free"
+        return self.subscription_tier
+
     credits = Column(Integer, default=1000, nullable=False)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     created_at = Column(DateTime, default=utcnow)
+
+
+class BillingPlan(Base):
+    __tablename__ = "razorpay_plans"
+
+    catalog_key = Column(String, primary_key=True)
+    plan_id = Column(String, nullable=False)
 
 
 class PaymentOrder(Base):
@@ -200,6 +263,8 @@ class InfrastructureLog(Base):
     scan_id = Column(String, nullable=False, unique=True, index=True)
     user_id = Column(String, nullable=False, index=True)
     region = Column(String, nullable=False)
+    # Older scans cannot be reliably assigned to a saved role.
+    role_arn = Column(String, nullable=True)
     findings = Column(JSON, nullable=False)
     findings_count = Column(Integer, default=0)
     timestamp = Column(DateTime, default=utcnow)
@@ -295,6 +360,30 @@ def set_rls_user_context(db: Session, user_id: str) -> None:
 _db_initialized = False
 _db_init_lock = threading.Lock()
 
+def _upgrade_scan_schema(connection):
+    """Add nullable fields for databases created before workspace isolation."""
+    inspector = inspect(connection)
+    for table, additions in (
+        ("infrastructure_logs", {"user_id": "VARCHAR", "role_arn": "VARCHAR"}),
+        ("alert_configs", {"user_id": "VARCHAR"}),
+        ("triggered_alerts", {"user_id": "VARCHAR"}),
+        ("user_subscriptions", {
+            "ai_month": "VARCHAR", "ai_used": "INTEGER",
+            "billing_plan_id": "VARCHAR", "billing_tier": "VARCHAR",
+            "billing_currency": "VARCHAR", "billing_cycle": "VARCHAR",
+            "billing_status": "VARCHAR", "paid_cycles": "INTEGER",
+            "paid_until": "TIMESTAMP", "cancel_requested": "BOOLEAN",
+            "razorpay_subscription_id": "VARCHAR", "razorpay_customer_id": "VARCHAR",
+        }),
+    ):
+        if not inspector.has_table(table):
+            continue
+        existing = {column["name"] for column in inspector.get_columns(table)}
+        for name, kind in additions.items():
+            if name not in existing:
+                guard = "IF NOT EXISTS " if connection.dialect.name == "postgresql" else ""
+                connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {guard}{name} {kind}"))
+
 
 def init_db(max_retries: int = 3, retry_delay: float = 1.5):
     """Create tables if needed, retrying transient cold-wake errors (e.g. Neon).
@@ -314,6 +403,8 @@ def init_db(max_retries: int = 3, retry_delay: float = 1.5):
     for attempt in range(1, attempts + 1):
         try:
             Base.metadata.create_all(bind=engine)
+            with engine.begin() as connection:
+                _upgrade_scan_schema(connection)
             _db_initialized = True
             return
         except OperationalError as exc:

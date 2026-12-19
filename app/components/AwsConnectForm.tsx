@@ -127,77 +127,49 @@ export default function AwsConnectForm({
     [user],
   );
 
-  const fetchOnboarding = useCallback(async (): Promise<AwsOnboardingData | null> => {
+  const requestOnboarding = useCallback(async (signal?: AbortSignal) => {
     if (!user) return null;
-    setLoadingOnboarding(true);
-    try {
-      const token = await user.getIdToken();
-      const res = await fetch(api.endpoints.awsOnboarding, {
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-      });
-      if (!res.ok) {
-        setError(
-          await extractErrorMessage(
-            res,
-            "We couldn't load your AWS setup details right now. Please try again.",
-          ),
-        );
+    const token = await user.getIdToken().catch(() => null);
+    if (signal?.aborted) return null;
+    if (!token) return { error: "Could not refresh your sign-in. Please sign in again." };
+    const res = await fetch(api.endpoints.awsOnboarding, {
+      signal,
+      headers: { Authorization: `Bearer ${token}` },
+    }).catch(() => null);
+    if (!res) return { error: networkErrorMessage() };
+    if (!res.ok) return { error: await extractErrorMessage(res, "Could not load AWS setup details.") };
+    const data: AwsOnboardingData = await res.json();
+    if (!data?.external_id || !Array.isArray(data.connections)) {
+      return { error: "Check that the API URL points to the Tuff backend." };
+    }
+    return { data };
+  }, [user]);
+
+  const fetchOnboarding = useCallback((signal?: AbortSignal): Promise<AwsOnboardingData | null> => {
+    return requestOnboarding(signal).then(result => {
+      if (!result || signal?.aborted) return null;
+      if (!result.data) {
+        setError(result.error);
         return null;
       }
-      const data = (await res.json()) as AwsOnboardingData;
-      applyOnboardingData(data);
-      return data;
-    } catch (err) {
-      devLog("Failed to load AWS onboarding data", err);
-      setError(networkErrorMessage());
+      applyOnboardingData(result.data);
+      return result.data;
+    }).catch(err => {
+      if (!signal?.aborted) {
+        devLog("Failed to load AWS onboarding data", err);
+        setError("Could not read AWS setup details. Check that the API URL points to Tuff.");
+      }
       return null;
-    } finally {
-      setLoadingOnboarding(false);
-    }
-  }, [user, applyOnboardingData]);
+    }).finally(() => {
+      if (!signal?.aborted) setLoadingOnboarding(false);
+    });
+  }, [requestOnboarding, applyOnboardingData]);
 
   useEffect(() => {
-    if (!user) return;
-    let cancelled = false;
-
-    const loadInitialOnboarding = async () => {
-      try {
-        const token = await user.getIdToken();
-        if (cancelled) return;
-        const res = await fetch(api.endpoints.awsOnboarding, {
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-        });
-        if (cancelled) return;
-        if (!res.ok) {
-          setError(
-            await extractErrorMessage(
-              res,
-              "We couldn't load your AWS setup details right now. Please try again.",
-            ),
-          );
-          return;
-        }
-        const data = (await res.json()) as AwsOnboardingData;
-        if (!cancelled) applyOnboardingData(data);
-      } catch (err) {
-        if (!cancelled) {
-          devLog("Failed to load AWS onboarding data", err);
-          setError(networkErrorMessage());
-        }
-      }
-    };
-
-    void loadInitialOnboarding();
-    return () => {
-      cancelled = true;
-    };
-  }, [user, applyOnboardingData]);
+    const controller = new AbortController();
+    void fetchOnboarding(controller.signal);
+    return () => controller.abort();
+  }, [fetchOnboarding]);
 
   useEffect(() => {
     if (!scanning) return;
@@ -256,7 +228,7 @@ export default function AwsConnectForm({
       notes.push(`Could not read: ${result.failed_regions.join(", ")}.`);
     }
     if (result?.deferred_count) {
-      notes.push(`${result.deferred_count} finding(s) need Pro for AI analysis.`);
+      notes.push(`${result.deferred_count} finding(s) used rule-based analysis after reaching the monthly AI limit.`);
     }
     setSuccess(notes.join(" "));
 
@@ -303,6 +275,7 @@ export default function AwsConnectForm({
           role_arn: trimmedArn,
           region,
           account_alias: trimmedAlias || undefined,
+          verify: true,
         }),
       });
 
@@ -337,10 +310,8 @@ export default function AwsConnectForm({
       });
       setPreferredRegion(region);
       setHasStoredConnection(true);
-      void fetchOnboarding().then((updated) => {
-        const nextCount = (updated?.connections ?? []).filter((c) => Boolean(c.role_arn)).length;
-        onConnectionChange?.(updated ? nextCount : undefined);
-      });
+      onConnectionChange?.();
+      void fetchOnboarding();
 
       const analyzeRes = await fetch(api.endpoints.analyze, {
         method: "POST",
@@ -693,13 +664,6 @@ export default function AwsConnectForm({
             )}
         </div>
 
-        {onboarding && onboarding.onboarding_configured === false && (
-          <p className={styles.onboardingStepDesc}>
-            One-click AWS setup is still finishing configuration on this server. You can
-            still copy the setup template below or try again shortly.
-          </p>
-        )}
-
         <div className={styles.externalIdGroup}>
           <label htmlFor="tuff-external-id" className={styles.awsLabel}>
             Server-Generated ExternalId (Read-Only)
@@ -730,6 +694,16 @@ export default function AwsConnectForm({
           </div>
         </div>
 
+        {onboarding && !onboarding.tuff_aws_account_id && (
+          <p className={styles.onboardingStepDesc} role="status">
+            AWS setup is incomplete. Set TUFF_AWS_ACCOUNT_ID on the Tuff backend before creating a role.
+          </p>
+        )}
+        {onboarding?.cloudformation_template && !onboarding.quick_create_url && (
+          <p className={styles.onboardingStepDesc}>
+            Copy the YAML below and upload it in AWS CloudFormation to create the stack.
+          </p>
+        )}
         <div className={styles.onboardingLinksRow}>
           {onboarding?.quick_create_url ? (
             <a
@@ -743,7 +717,7 @@ export default function AwsConnectForm({
           ) : (
             <button
               type="button"
-              onClick={fetchOnboarding}
+              onClick={() => { setError(""); setLoadingOnboarding(true); void fetchOnboarding(); }}
               disabled={loadingOnboarding}
               className={styles.copyChipBtn}
             >
@@ -852,66 +826,68 @@ export default function AwsConnectForm({
         )}
       </form>
 
-      <div className={styles.devFallbackSection}>
-        <button
-          type="button"
-          onClick={() => setShowDevFallback((prev) => !prev)}
-          aria-expanded={showDevFallback}
-          className={styles.devFallbackToggle}
-        >
-          <span>Local Dev Fallback (In-Memory Temporary Keys)</span>
-          <span>{showDevFallback ? "▲ Hide" : "▼ Expand"}</span>
-        </button>
+      {process.env.NODE_ENV === "development" && (
+        <div className={styles.devFallbackSection}>
+          <button
+            type="button"
+            onClick={() => setShowDevFallback((prev) => !prev)}
+            aria-expanded={showDevFallback}
+            className={styles.devFallbackToggle}
+          >
+            <span>Local Dev Fallback (In-Memory Temporary Keys)</span>
+            <span>{showDevFallback ? "▲ Hide" : "▼ Expand"}</span>
+          </button>
 
-        {showDevFallback && (
-          <div className={styles.devFallbackBody}>
-            <p className={styles.devFallbackNote}>
-              For local development without an IAM Role ARN only. Keys stay strictly in
-              process memory for this tab (never written to <code>sessionStorage</code> or{" "}
-              <code>localStorage</code>) and no client-side encryption key is used.
-            </p>
+          {showDevFallback && (
+            <div className={styles.devFallbackBody}>
+              <p className={styles.devFallbackNote}>
+                For local development without an IAM Role ARN only. Keys stay strictly in
+                process memory for this tab (never written to <code>sessionStorage</code> or{" "}
+                <code>localStorage</code>) and no client-side encryption key is used.
+              </p>
 
-            <div className={styles.awsForm}>
-              <label htmlFor="aws-dev-access-key" className={styles.awsLabel}>
-                Temporary AWS Access Key ID
-              </label>
-              <input
-                id="aws-dev-access-key"
-                type="text"
-                autoComplete="off"
-                spellCheck={false}
-                placeholder="AKIA... or ASIA..."
-                value={devAccessKey}
-                onChange={(e) => setDevAccessKey(e.target.value)}
-                className={styles.awsInput}
-              />
+              <div className={styles.awsForm}>
+                <label htmlFor="aws-dev-access-key" className={styles.awsLabel}>
+                  Temporary AWS Access Key ID
+                </label>
+                <input
+                  id="aws-dev-access-key"
+                  type="text"
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="AKIA... or ASIA..."
+                  value={devAccessKey}
+                  onChange={(e) => setDevAccessKey(e.target.value)}
+                  className={styles.awsInput}
+                />
 
-              <label htmlFor="aws-dev-secret-key" className={styles.awsLabel}>
-                Temporary AWS Secret Access Key
-              </label>
-              <input
-                id="aws-dev-secret-key"
-                type="password"
-                autoComplete="off"
-                spellCheck={false}
-                placeholder="••••••••••••••••••••"
-                value={devSecretKey}
-                onChange={(e) => setDevSecretKey(e.target.value)}
-                className={styles.awsInput}
-              />
+                <label htmlFor="aws-dev-secret-key" className={styles.awsLabel}>
+                  Temporary AWS Secret Access Key
+                </label>
+                <input
+                  id="aws-dev-secret-key"
+                  type="password"
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="••••••••••••••••••••"
+                  value={devSecretKey}
+                  onChange={(e) => setDevSecretKey(e.target.value)}
+                  className={styles.awsInput}
+                />
 
-              <button
-                type="button"
-                onClick={runDevKeysScan}
-                disabled={!canDevScan}
-                className={styles.copyChipBtn}
-              >
-                {scanning ? "SCANNING..." : "Scan with In-Memory Keys →"}
-              </button>
+                <button
+                  type="button"
+                  onClick={runDevKeysScan}
+                  disabled={!canDevScan}
+                  className={styles.copyChipBtn}
+                >
+                  {scanning ? "SCANNING..." : "Scan with In-Memory Keys →"}
+                </button>
+              </div>
             </div>
-          </div>
-        )}
-      </div>
+          )}
+        </div>
+      )}
 
       <p className={styles.awsFootnote}>
         Non-secret connection metadata (Role ARN, region, alias) is scoped to your

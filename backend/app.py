@@ -13,11 +13,12 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Literal, Optional
 from urllib.parse import urlencode, urlparse
 
 import httpx
 import uvicorn
+from botocore.exceptions import NoCredentialsError, PartialCredentialsError
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -54,6 +55,7 @@ from db import (
     ExecutionLog,
     InfrastructureLog,
     NotificationChannel,
+    BillingPlan,
     PaymentOrder,
     PaymentWebhookEvent,
     TriggeredAlert,
@@ -73,7 +75,6 @@ from security import (
     is_trusted_sns_url,
     rate_limit,
     validate_startup_security,
-    verify_dodo_webhook_signature,
     verify_razorpay_webhook_signature,
     verify_webhook_secret,
 )
@@ -91,6 +92,7 @@ PAYMENTS_ENABLED = bool(
     and RAZORPAY_KEY_SECRET
     and not _is_placeholder_value(RAZORPAY_KEY_ID)
     and not _is_placeholder_value(RAZORPAY_KEY_SECRET)
+    and not _is_placeholder_value(os.getenv("RAZORPAY_WEBHOOK_SECRET", ""))
     and RAZORPAY_KEY_ID.startswith(("rzp_live_", "rzp_test_"))
 )
 
@@ -99,14 +101,6 @@ razorpay_client = (
 )
 if not PAYMENTS_ENABLED:
     logger.warning("Razorpay keys are not configured; upgrade endpoints will return 503.")
-
-PLAN_PRICING_PAISE = {"monthly": 29900, "yearly": 339900}
-
-# Credits granted per plan. The yearly plan costs a little over 11 months of
-# the monthly one, so it grants a full 12 months of credits -- previously both
-# plans granted a flat 10,000, which meant a yearly subscriber paid 11x as much
-# for exactly the same allowance.
-PLAN_CREDIT_GRANT = {"monthly": 10_000, "yearly": 120_000}
 
 PLAN_CATALOG = {
     "indie": {
@@ -574,13 +568,24 @@ class AlertEvaluateRequest(BaseModel):
     findings: list = Field(default_factory=list, max_length=MAX_FINDINGS_PER_SCAN)
 
 
-class PaymentVerifyRequest(BaseModel):
+class LegacyOrderVerifyRequest(BaseModel):
     razorpay_order_id: str = Field(min_length=1, max_length=128)
     razorpay_payment_id: str = Field(min_length=1, max_length=128)
     razorpay_signature: str = Field(min_length=1, max_length=512)
 
 
-class BuyCreditsRequest(BaseModel):
+class PaymentVerifyRequest(BaseModel):
+    razorpay_subscription_id: str = Field(min_length=1, max_length=128)
+    razorpay_payment_id: str = Field(min_length=1, max_length=128)
+    razorpay_signature: str = Field(min_length=1, max_length=512)
+
+
+PURCHASABLE_CYCLES = ("monthly", "yearly")
+PURCHASABLE_TIERS = ("indie", "startup", "agency")
+
+
+class SubscriptionRequest(BaseModel):
+    currency: Literal["USD", "INR"] = "INR"
     plan: str = "monthly"
     tier: str = "indie"
 
@@ -588,37 +593,16 @@ class BuyCreditsRequest(BaseModel):
     @classmethod
     def check_plan(cls, value: str) -> str:
         value = (value or "").strip().lower()
-        if value not in PLAN_PRICING_PAISE:
-            raise ValueError(f"must be one of: {', '.join(PLAN_PRICING_PAISE)}")
+        if value not in PURCHASABLE_CYCLES:
+            raise ValueError(f"must be one of: {', '.join(PURCHASABLE_CYCLES)}")
         return value
 
     @field_validator("tier")
     @classmethod
     def check_tier(cls, value: str) -> str:
         value = (value or "").strip().lower()
-        if value not in PLAN_CATALOG:
-            raise ValueError(f"must be one of: {', '.join(PLAN_CATALOG)}")
-        return value
-
-
-class DodoCheckoutRequest(BaseModel):
-    plan_tier: str = "indie"
-    billing_cycle: str = "monthly"
-
-    @field_validator("plan_tier")
-    @classmethod
-    def check_plan_tier(cls, value: str) -> str:
-        value = (value or "").strip().lower()
-        if value not in PLAN_CATALOG:
-            raise ValueError(f"must be one of: {', '.join(PLAN_CATALOG)}")
-        return value
-
-    @field_validator("billing_cycle")
-    @classmethod
-    def check_billing_cycle(cls, value: str) -> str:
-        value = (value or "").strip().lower()
-        if value not in {"monthly", "yearly"}:
-            raise ValueError("must be either 'monthly' or 'yearly'")
+        if value not in PURCHASABLE_TIERS:
+            raise ValueError(f"must be one of: {', '.join(PURCHASABLE_TIERS)}")
         return value
 
 
@@ -631,7 +615,7 @@ class AwsConnectionRequest(BaseModel):
     @field_validator("region")
     @classmethod
     def check_region(cls, value: str) -> str:
-        return _validate_region(value)
+        return _validate_region(value, allow_all=True)
 
 
 class LeastPrivilegeRequest(BaseModel):
@@ -702,30 +686,55 @@ def _ensure_user(db: Session, user_id: str) -> UserSubscription:
         # default is missing on an older schema.
         record = UserSubscription(user_id=user_id, subscription_tier="free", credits=1000)
         db.add(record)
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            # Login sync and the onboarding dialog can provision the same UID concurrently.
+            db.rollback()
+            existing = db.get(UserSubscription, user_id)
+            if existing is None:
+                raise
+            return existing
         db.refresh(record)
         logger.info("Provisioned new user profile: %s", user_id)
     return record
 
 
-def _spend_credits(db: Session, user_id: str, amount: int) -> None:
-    """Deduct credits with a single conditional UPDATE.
+def _require_feature(db: Session, uid: str, feature: str) -> None:
+    tier = _ensure_user(db, uid).effective_tier
+    if not _entitlements_for(tier)[feature]:
+        raise HTTPException(status_code=402, detail={
+            "code": "TUFF_FEATURE_REQUIRES_UPGRADE",
+            "feature": feature,
+            "message": "This feature requires Startup or Agency.",
+        })
 
-    Read-modify-write on the ORM object lost concurrent updates when two scans
-    overlapped; doing the arithmetic in the database keeps the balance correct
-    and stops it going negative.
-    """
-    if amount <= 0:
-        return
-    db.execute(
-        text(
-            "UPDATE user_subscriptions "
-            "SET credits = GREATEST(credits - :amount, 0), updated_at = :now "
-            "WHERE user_id = :user_id"
-        ),
-        {"amount": amount, "now": utcnow(), "user_id": user_id},
+
+def _lock_subscription(db: Session, uid: str) -> UserSubscription:
+    # Serialize quota checks through commit, including across API workers.
+    return (
+        db.query(UserSubscription)
+        .filter_by(user_id=uid)
+        .populate_existing()
+        .with_for_update()
+        .one()
     )
-    db.commit()
+
+
+def _monthly_remaining(record: UserSubscription, month: str) -> int:
+    limit = _entitlements_for(record.effective_tier)["ai_explanations_per_month"]
+    used = (record.ai_used or 0) if record.ai_month == month else 0
+    return max(0, limit - used)
+
+
+def _ai_budget(record: UserSubscription, month: str) -> int:
+    remaining = _monthly_remaining(record, month)
+    if not remaining:
+        raise HTTPException(status_code=402, detail={
+            "code": "TUFF_CREDITS_EXHAUSTED",
+            "message": "Monthly AI limit reached. Run a scan with AI off or wait for the next UTC month.",
+        })
+    return remaining
 
 
 def _safe_rollback(db: Session) -> None:
@@ -782,6 +791,8 @@ def _resolve_aws_credentials(db: Session, user_id: str, request) -> dict:
     Never accepts a client-supplied external_id; external_id is always sourced
     from the server-side AwsConnection record owned by ``user_id``.
     """
+    if IS_PRODUCTION and (getattr(request, "aws_access_key", "") or getattr(request, "aws_secret_key", "")):
+        raise HTTPException(status_code=400, detail="Use a saved IAM role in production.")
     explicit_role = (getattr(request, "role_arn", None) or "").strip()
     if explicit_role:
         if not _ROLE_ARN_PATTERN.match(explicit_role):
@@ -797,9 +808,11 @@ def _resolve_aws_credentials(db: Session, user_id: str, request) -> dict:
             )
             .first()
         )
+        if conn is None:
+            raise HTTPException(status_code=403, detail="Connect this IAM role before using it.")
         return {
             "role_arn": explicit_role,
-            "external_id": conn.external_id if conn else "",
+            "external_id": conn.external_id,
             "aws_access_key": "",
             "aws_secret_key": "",
         }
@@ -1048,11 +1061,12 @@ def sync_user_tier(current_user: dict = Depends(get_current_user), db: Session =
         user_record = _ensure_user(db, current_user["uid"])
         return JSONResponse(content={
             "status": "synchronized",
-            "tier": user_record.subscription_tier,
+            "tier": user_record.effective_tier,
             "credits": user_record.credits,
             "user_id": user_record.user_id,
+            "ai_remaining": _monthly_remaining(user_record, utcnow().strftime("%Y-%m")),
             "credits_per_finding": CREDITS_PER_FINDING,
-            "entitlements": _entitlements_for(user_record.subscription_tier),
+            "entitlements": _entitlements_for(user_record.effective_tier),
             "aws_accounts_count": _count_connected_aws_accounts(db, user_record.user_id),
         })
     except Exception:
@@ -1098,11 +1112,12 @@ def bootstrap_me(
         if "profile" in requested:
             user_record = _ensure_user(db, uid)
             payload["profile"] = {
-                "tier": user_record.subscription_tier,
+                "tier": user_record.effective_tier,
                 "credits": user_record.credits,
                 "user_id": user_record.user_id,
+                "ai_remaining": _monthly_remaining(user_record, utcnow().strftime("%Y-%m")),
                 "credits_per_finding": CREDITS_PER_FINDING,
-                "entitlements": _entitlements_for(user_record.subscription_tier),
+                "entitlements": _entitlements_for(user_record.effective_tier),
                 "aws_accounts_count": _count_connected_aws_accounts(db, uid),
             }
 
@@ -1171,70 +1186,135 @@ def bootstrap_me(
         return JSONResponse(content=payload)
     except HTTPException:
         raise
+    except OperationalError as exc:
+        _safe_rollback(db)
+        logger.warning("Dashboard database operation failed (%s)", type(exc.orig).__name__)
+        raise HTTPException(503, "The dashboard database is temporarily unavailable. Please refresh shortly.") from exc
     except Exception:
         logger.exception("Failed to bootstrap user profile")
         _safe_rollback(db)
         raise HTTPException(status_code=500, detail="Could not load your dashboard data.")
 
 
-@app.post("/api/user/credits/buy")
-def create_razorpay_order(
-    request: BuyCreditsRequest,
-    current_user: dict = Depends(rate_limit(10, 300, "buy")),
-    db: Session = Depends(get_db),
-):
-    if not PAYMENTS_ENABLED:
-        raise HTTPException(status_code=503, detail="Payments are not configured on this deployment.")
+_TERMINAL = {"completed", "expired", "cancelled"}
 
-    user_id = current_user["uid"]
-    tier = request.tier
-    plan_cycle = request.plan
-    amount = PLAN_CATALOG[tier][plan_cycle]["inr_paise"]
-    stored_plan = plan_cycle if tier == "pro" else f"{tier}:{plan_cycle}"
 
+def _gateway(operation, *args):
+    if razorpay_client is None:
+        raise HTTPException(503, "Razorpay subscriptions are not configured.")
     try:
-        order = razorpay_client.order.create({
-            "amount": amount,
-            "currency": "INR",
-            "receipt": f"tuff_{uuid.uuid4().hex[:16]}",
-            "payment_capture": 1,
-            "notes": {"user_id": user_id, "plan": plan_cycle, "tier": tier},
-        })
-    except Exception:
-        logger.exception("Failed to create Razorpay order for %s", user_id)
-        raise HTTPException(status_code=502, detail="Could not start checkout. Please try again.")
+        return operation(*args, timeout=10)
+    except Exception as exc:
+        logger.warning("Razorpay request failed (%s)", type(exc).__name__)
+        raise HTTPException(502, "Razorpay could not complete the request. Please retry.") from exc
 
+
+def _plan_id(db, req):
+    amount = PLAN_CATALOG[req.tier][req.plan]["usd_cents" if req.currency == "USD" else "inr_paise"]
+    key = f"{RAZORPAY_KEY_ID}:{req.tier}:{req.plan}:{req.currency}:{amount}"
+    cached = db.get(BillingPlan, key)
+    if cached:
+        return cached.plan_id
+    plan = _gateway(razorpay_client.plan.create, {
+        "period": req.plan, "interval": 1,
+        "item": {"name": f"Tuff {req.tier.title()} {req.plan}",
+                 "amount": amount, "currency": req.currency},
+    })
     try:
-        # Recording the order server-side is what lets verification confirm the
-        # payment belongs to this user, was for this amount, and has not
-        # already been redeemed.
-        db.add(
-            PaymentOrder(
-                order_id=order["id"],
-                user_id=user_id,
-                plan=stored_plan,
-                amount=amount,
-                currency="INR",
-                status="created",
-            )
-        )
+        with db.begin_nested():
+            db.add(BillingPlan(catalog_key=key, plan_id=plan["id"]))
+    except IntegrityError:
+        # Another customer requested the same plan concurrently.
+        return db.get(BillingPlan, key).plan_id
+    return plan["id"]
+
+
+def _reconcile(user):
+    """Use Razorpay's current billing counter even for late or replayed events."""
+    if not razorpay_client:
+        raise HTTPException(503, "Razorpay subscriptions are not configured.")
+    sub = _gateway(razorpay_client.subscription.fetch, user.razorpay_subscription_id)
+    if (sub["id"] != user.razorpay_subscription_id or sub["plan_id"] != user.billing_plan_id
+            or sub.get("quantity") != 1):
+        raise HTTPException(502, "Subscription does not match the original checkout.")
+    count = sub.get("paid_count") or 0
+    if count < (user.paid_cycles or 0):
+        raise HTTPException(502, "Subscription update is still pending.")
+    user.billing_status = sub["status"]
+    user.razorpay_customer_id = sub.get("customer_id") or user.razorpay_customer_id
+    if count > (user.paid_cycles or 0):
+        if not sub.get("current_end"):
+            raise HTTPException(502, "Awaiting Razorpay billing period.")
+        user.paid_until = datetime.fromtimestamp(sub["current_end"], timezone.utc).replace(tzinfo=None)
+        user.subscription_tier = user.billing_tier
+        grant = PLAN_CATALOG[user.billing_tier][user.billing_cycle]["credits"]
+        user.credits += grant * (count - (user.paid_cycles or 0))
+        user.paid_cycles = count
+
+
+def _billing_info(user):
+    return {
+        "status": user.billing_status, "cancel_requested": bool(user.cancel_requested),
+        "paid_until": format_datetime(user.paid_until), "plan": user.billing_cycle,
+        "has_access": bool(user.paid_until and user.paid_until > utcnow()),
+        "currency": user.billing_currency, "tier": user.billing_tier,
+    }
+
+
+@app.get("/api/subscriptions")
+def subscription_status(current_user: dict = Depends(rate_limit(30, 60, "billing-status")),
+                        db: Session = Depends(get_db)):
+    user = db.get(UserSubscription, current_user["uid"])
+    if not user or not user.billing_plan_id:
+        return {"status": None}
+    if user.billing_status not in _TERMINAL:
+        user = _lock_subscription(db, user.user_id)
+        _reconcile(user)
         db.commit()
-    except Exception:
-        logger.exception("Failed to persist Razorpay order %s", order.get("id"))
-        _safe_rollback(db)
-        raise HTTPException(status_code=500, detail="Could not start checkout. Please try again.")
-
-    return JSONResponse(
-        content={"order_id": order["id"], "amount": amount, "currency": "INR", "tier": tier}
-    )
+    return _billing_info(user)
 
 
-@app.post("/api/user/verify-payment")
-def verify_payment(
-    req: PaymentVerifyRequest,
-    current_user: dict = Depends(rate_limit(20, 300, "verify")),
-    db: Session = Depends(get_db),
-):
+@app.post("/api/subscriptions")
+def create_subscription(req: SubscriptionRequest, current_user: dict = Depends(rate_limit(10, 300, "buy")),
+                        db: Session = Depends(get_db)):
+    if not razorpay_client:
+        raise HTTPException(503, "Configure Razorpay keys and the webhook secret before checkout.")
+    uid = current_user["uid"]
+    _ensure_user(db, uid)
+    user = _lock_subscription(db, uid)
+    if user.razorpay_subscription_id:
+        if not user.billing_plan_id:
+            raise HTTPException(409, "Contact support to review your existing subscription.")
+        _reconcile(user)
+        db.commit()
+        user = _lock_subscription(db, uid)
+        if user.billing_status == "created":
+            if (user.billing_tier, user.billing_cycle, user.billing_currency) == (req.tier, req.plan, req.currency):
+                return {"subscription_id": user.razorpay_subscription_id, "key": RAZORPAY_KEY_ID}
+            raise HTTPException(409, "Cancel your unfinished checkout before choosing another plan.")
+        if user.billing_status not in _TERMINAL or (user.paid_until and user.paid_until > utcnow()):
+            raise HTTPException(409, "You already have a subscription. Check its status before subscribing again.")
+
+    plan_id = _plan_id(db, req)
+    sub = _gateway(razorpay_client.subscription.create, {
+        "plan_id": plan_id, "quantity": 1, "customer_notify": True,
+        "total_count": 120 if req.plan == "monthly" else 10,
+        "expire_by": int(time.time()) + 1800,
+    })
+    user.razorpay_subscription_id = sub["id"]
+    user.billing_plan_id = plan_id
+    user.billing_tier = req.tier
+    user.billing_currency = req.currency
+    user.billing_cycle = req.plan
+    user.billing_status = "created"
+    user.paid_cycles = 0
+    user.cancel_requested = False
+    db.commit()
+    return {"subscription_id": sub["id"], "key": RAZORPAY_KEY_ID}
+
+
+def _verify_legacy_order(req: LegacyOrderVerifyRequest, current_user: dict, db: Session):
+    """Complete an outstanding order issued before subscription checkout."""
     if not PAYMENTS_ENABLED:
         raise HTTPException(status_code=503, detail="Payments are not configured on this deployment.")
 
@@ -1255,7 +1335,7 @@ def verify_payment(
     if order.status == "paid":
         # Idempotent: replaying a completed payment must not grant credits again.
         user_record = _ensure_user(db, user_id)
-        return {"status": "success", "tier": user_record.subscription_tier, "credits": user_record.credits}
+        return {"status": "success", "tier": user_record.effective_tier, "credits": user_record.credits}
 
     try:
         razorpay_client.utility.verify_payment_signature({
@@ -1276,15 +1356,15 @@ def verify_payment(
         # Confirm with Razorpay that the captured amount, currency, order, and
         # status match our server-side PaymentOrder so a tampered client cannot
         # upgrade by paying less or replaying a failed/refunded payment.
-        payment = razorpay_client.payment.fetch(req.razorpay_payment_id)
+        payment = _gateway(razorpay_client.payment.fetch, req.razorpay_payment_id)
         paid_amount = int(payment.get("amount", 0))
         paid_currency = str(payment.get("currency") or "").strip().upper()
         paid_status = str(payment.get("status") or "").strip().lower()
         if (
             paid_amount < order.amount
             or payment.get("order_id") != order.order_id
-            or (paid_currency and paid_currency != str(order.currency or "INR").upper())
-            or (paid_status and paid_status not in {"captured", "authorized"})
+            or paid_currency != str(order.currency or "INR").upper()
+            or paid_status != "captured"
         ):
             logger.warning(
                 "Payment %s rejected for order %s (status=%s, currency=%s)",
@@ -1296,9 +1376,8 @@ def verify_payment(
             raise HTTPException(status_code=400, detail="Payment does not match the order.")
     except HTTPException:
         raise
-    except Exception:
-        # A fetch failure should not block a cryptographically valid payment.
-        logger.warning("Could not fetch payment %s for cross-check", req.razorpay_payment_id, exc_info=True)
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(502, "Could not confirm payment details. Please retry.") from exc
 
     try:
         tier, cycle = _parse_order_plan(order.plan, fallback_tier="pro")
@@ -1324,175 +1403,60 @@ def verify_payment(
     return {"status": "success", "tier": tier, "credits": user_record.credits}
 
 
-@app.post("/api/payments/dodo/checkout")
-async def create_dodo_checkout(
-    request: DodoCheckoutRequest,
-    current_user: dict = Depends(rate_limit(10, 300, "buy")),
-):
-    """Create a hosted Dodo Payments USD checkout session for the authenticated user."""
-    api_key = os.getenv("DODO_PAYMENTS_API_KEY", "").strip()
-    product_env_key = f"DODO_PRODUCT_ID_{request.plan_tier.upper()}_{request.billing_cycle.upper()}"
-    product_id = os.getenv(product_env_key, "").strip()
-    if not api_key or not product_id:
-        raise HTTPException(
-            status_code=503,
-            detail="Dodo Payments is not configured for this plan on this deployment.",
-        )
-
-    base_url = os.getenv(
-        "DODO_PAYMENTS_BASE_URL",
-        "https://test.dodopayments.com" if not IS_PRODUCTION else "https://live.dodopayments.com",
-    ).strip().rstrip("/")
-    return_url = os.getenv("FRONTEND_URL", "http://localhost:3000").split(",")[0].strip()
-
+@app.post("/api/user/verify-payment")
+def verify_payment(req: PaymentVerifyRequest | LegacyOrderVerifyRequest, current_user: dict = Depends(rate_limit(15, 300, "verify")),
+                   db: Session = Depends(get_db)):
+    if isinstance(req, LegacyOrderVerifyRequest):
+        return _verify_legacy_order(req, current_user, db)
+    if not razorpay_client:
+        raise HTTPException(503, "Payments are not configured.")
+    uid = current_user["uid"]
+    user = db.query(UserSubscription).filter_by(user_id=uid).with_for_update().first()
+    if not user or not user.billing_plan_id or user.razorpay_subscription_id != req.razorpay_subscription_id:
+        raise HTTPException(404, "Subscription not found.")
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
-            resp = await client.post(
-                f"{base_url}/checkouts",
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "product_cart": [{"product_id": product_id, "quantity": 1}],
-                    "metadata": {
-                        "user_id": current_user["uid"],
-                        "plan_tier": request.plan_tier,
-                        "billing_cycle": request.billing_cycle,
-                    },
-                    "return_url": return_url,
-                },
-            )
-    except Exception:
-        logger.exception("Failed to reach Dodo Payments API")
-        raise HTTPException(status_code=502, detail="Could not start Dodo checkout session.")
-
-    if resp.status_code >= 400:
-        logger.warning("Dodo checkout returned %s", resp.status_code)
-        raise HTTPException(status_code=502, detail="Could not create Dodo checkout session.")
-
-    data = resp.json()
-    return {
-        "checkout_url": data.get("checkout_url") or data.get("url"),
-        "session_id": data.get("session_id") or data.get("id"),
-    }
+        razorpay_client.utility.verify_subscription_payment_signature({
+            "razorpay_subscription_id": user.razorpay_subscription_id,
+            "razorpay_payment_id": req.razorpay_payment_id,
+            "razorpay_signature": req.razorpay_signature,
+        })
+    except razorpay.errors.SignatureVerificationError:
+        raise HTTPException(400, "Invalid subscription signature.")
+    _reconcile(user)
+    db.commit()
+    if not user.paid_cycles or user.effective_tier == "free":
+        return JSONResponse(status_code=202, content={"status": "pending"})
+    return {"status": "success", "tier": user.effective_tier, "credits": user.credits}
 
 
-@app.post("/api/webhooks/dodo")
-async def dodo_payments_webhook(request: Request, db: Session = Depends(get_db)):
-    """Handle Dodo Payments webhooks using Standard Webhooks signature verification."""
-    secret = os.getenv("DODO_PAYMENTS_WEBHOOK_SECRET", "").strip()
-    if not secret:
-        raise HTTPException(status_code=503, detail="Dodo webhook verification is not configured.")
+@app.post("/api/subscriptions/cancel")
+def cancel_subscription(current_user: dict = Depends(rate_limit(10, 300, "cancel")),
+                        db: Session = Depends(get_db)):
+    user = db.query(UserSubscription).filter_by(user_id=current_user["uid"]).with_for_update().first()
+    if not user or not user.billing_plan_id:
+        raise HTTPException(404, "Subscription not found.")
+    _reconcile(user)
+    if user.billing_status not in _TERMINAL and not user.cancel_requested:
+        result = _gateway(razorpay_client.subscription.cancel, user.razorpay_subscription_id,
+                          {"cancel_at_cycle_end": user.billing_status == "active"})
+        user.billing_status = result["status"]
+        user.cancel_requested = True
+    db.commit()
+    return _billing_info(user)
 
-    raw_body = await request.body()
-    webhook_id = request.headers.get("webhook-id", "")
-    webhook_timestamp = request.headers.get("webhook-timestamp", "")
-    webhook_signature = request.headers.get("webhook-signature", "")
 
-    if not verify_dodo_webhook_signature(
-        raw_body, webhook_id, webhook_timestamp, webhook_signature, secret
-    ):
-        raise HTTPException(status_code=401, detail="Invalid Dodo webhook signature.")
-
-    try:
-        payload = json.loads(raw_body.decode("utf-8"))
-    except Exception:
-        raise HTTPException(status_code=400, detail="Webhook body must be valid JSON.")
-
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="Webhook body must be a JSON object.")
-
-    provider_event_id = webhook_id.strip() or str(payload.get("id") or "").strip()
-    if not provider_event_id:
-        provider_event_id = f"dodo_{hashlib.sha256(raw_body).hexdigest()}"
-
-    event_type = str(payload.get("type") or payload.get("event_type") or "unknown").strip()
-    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
-    metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
-    if not metadata and isinstance(payload.get("metadata"), dict):
-        metadata = payload.get("metadata")
-
-    user_id = (metadata.get("user_id") or data.get("user_id") or payload.get("user_id") or None)
-    if isinstance(user_id, str):
-        user_id = user_id.strip() or None
-    else:
-        user_id = None
-
-    raw_tier = str(metadata.get("plan_tier") or "indie").strip().lower()
-    plan_tier = raw_tier if raw_tier in PLAN_CATALOG else "indie"
-    raw_cycle = str(metadata.get("billing_cycle") or "monthly").strip().lower()
-    billing_cycle = raw_cycle if raw_cycle in {"monthly", "yearly"} else "monthly"
-
-    existing = (
-        db.query(PaymentWebhookEvent)
-        .filter(PaymentWebhookEvent.provider_event_id == provider_event_id)
-        .first()
-    )
-    if existing is not None:
-        return {"status": "duplicate", "event_id": provider_event_id}
-
-    try:
-        db.add(
-            PaymentWebhookEvent(
-                provider="dodo",
-                provider_event_id=provider_event_id,
-                event_type=event_type,
-                user_id=user_id,
-                payload_hash=hashlib.sha256(raw_body).hexdigest(),
-            )
-        )
-
-        if (
-            event_type in {
-                "payment.succeeded",
-                "subscription.active",
-                "subscription.renewed",
-                "checkout.completed",
-                "checkout.session.completed",
-            }
-            and user_id
-        ):
-            user_record = (
-                db.query(UserSubscription)
-                .filter(UserSubscription.user_id == user_id)
-                .first()
-            )
-            if user_record is None:
-                user_record = UserSubscription(
-                    user_id=user_id,
-                    subscription_tier=plan_tier,
-                    credits=1000 + PLAN_CATALOG[plan_tier][billing_cycle]["credits"],
-                )
-                db.add(user_record)
-            else:
-                user_record.subscription_tier = plan_tier
-                user_record.credits = (
-                    (user_record.credits or 0)
-                    + PLAN_CATALOG[plan_tier][billing_cycle]["credits"]
-                )
-                user_record.updated_at = utcnow()
-
-        db.commit()
-    except IntegrityError:
-        _safe_rollback(db)
-        return {"status": "duplicate", "event_id": provider_event_id}
-    except Exception:
-        logger.exception("Failed processing Dodo webhook event %s", provider_event_id)
-        _safe_rollback(db)
-        raise HTTPException(status_code=500, detail="Could not process Dodo webhook.")
-
-    return {"status": "processed", "event_id": provider_event_id, "event_type": event_type}
+async def _webhook_body(request: Request):
+    return await request.body()
 
 
 @app.post("/api/webhooks/razorpay")
-async def razorpay_webhook(request: Request, db: Session = Depends(get_db)):
+def razorpay_webhook(request: Request, db: Session = Depends(get_db),
+                     raw_body: bytes = Depends(_webhook_body)):
     """Handle Razorpay server-to-server webhooks with HMAC-SHA256 verification."""
     secret = os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip()
     if not secret or _is_placeholder_value(secret):
         raise HTTPException(status_code=503, detail="Razorpay webhook verification is not configured.")
 
-    raw_body = await request.body()
     signature = request.headers.get("x-razorpay-signature", "")
     if not verify_razorpay_webhook_signature(raw_body, signature, secret):
         raise HTTPException(status_code=401, detail="Invalid Razorpay webhook signature.")
@@ -1540,7 +1504,16 @@ async def razorpay_webhook(request: Request, db: Session = Depends(get_db)):
         )
         db.add(webhook_event)
 
-        if event_type in {"payment.captured", "order.paid"} and order_id:
+        if event_type.startswith("subscription."):
+            sub_id = ((payload_obj.get("subscription") or {}).get("entity") or {}).get("id")
+            if not sub_id:
+                raise HTTPException(400, "Missing subscription ID.")
+            user = db.query(UserSubscription).filter_by(razorpay_subscription_id=sub_id).with_for_update().one_or_none()
+            if user and user.billing_plan_id:
+                webhook_event.user_id = user.user_id
+                _reconcile(user)
+
+        elif event_type in {"payment.captured", "order.paid"} and order_id:
             order = (
                 db.query(PaymentOrder)
                 .filter(PaymentOrder.order_id == order_id)
@@ -1552,16 +1525,11 @@ async def razorpay_webhook(request: Request, db: Session = Depends(get_db)):
                 if raw_amount is None:
                     raw_amount = order_entity.get("amount_paid", order_entity.get("amount"))
                 raw_currency = payment_entity.get("currency") or order_entity.get("currency")
-                amount_mismatch = False
-                if raw_amount is not None:
-                    try:
-                        amount_mismatch = int(raw_amount) < order.amount
-                    except (TypeError, ValueError):
-                        amount_mismatch = True
-                currency_mismatch = bool(
-                    raw_currency
-                    and str(raw_currency).strip().upper() != str(order.currency or "INR").upper()
-                )
+                try:
+                    amount_mismatch = int(raw_amount) < order.amount
+                except (TypeError, ValueError):
+                    amount_mismatch = True
+                currency_mismatch = str(raw_currency or "").strip().upper() != str(order.currency).upper()
                 if amount_mismatch or currency_mismatch:
                     logger.warning(
                         "Razorpay webhook event %s rejected for order %s (amount_mismatch=%s, currency_mismatch=%s)",
@@ -1604,8 +1572,13 @@ async def razorpay_webhook(request: Request, db: Session = Depends(get_db)):
                     user_record.updated_at = utcnow()
 
         db.commit()
+    except HTTPException:
+        _safe_rollback(db)
+        raise
     except IntegrityError:
         _safe_rollback(db)
+        if not db.query(PaymentWebhookEvent).filter_by(provider_event_id=provider_event_id).first():
+            raise
         return {"status": "duplicate", "event_id": provider_event_id}
     except Exception:
         logger.exception("Failed processing Razorpay webhook event %s", provider_event_id)
@@ -1747,6 +1720,9 @@ def get_aws_onboarding(
     tuff_account_id = os.getenv("TUFF_AWS_ACCOUNT_ID", "").strip() or TUFF_AWS_ACCOUNT_ID
 
     try:
+        # Concurrent onboarding requests must return the same ExternalId.
+        _ensure_user(db, uid)
+        _lock_subscription(db, uid)
         connections = (
             db.query(AwsConnection)
             .filter(AwsConnection.user_id == uid)
@@ -1768,32 +1744,29 @@ def get_aws_onboarding(
             db.refresh(placeholder)
 
         external_id = placeholder.external_id
-        template = _build_cloudformation_template(external_id, tuff_account_id)
+        if _is_placeholder_aws_account_id(tuff_account_id):
+            tuff_account_id = ""
+        template = _build_cloudformation_template(external_id, tuff_account_id) if tuff_account_id else ""
         template_url = os.getenv("TUFF_CFN_TEMPLATE_URL", "").strip()
-        onboarding_configured = bool(
-            template_url and not _is_placeholder_aws_account_id(tuff_account_id)
-        )
-        if onboarding_configured:
-            params = {
-                "stackName": "TuffReadOnlyAuditRole",
-                "templateURL": template_url,
-                "param_TuffAwsAccountId": tuff_account_id,
-                "param_ExternalId": external_id,
-            }
+        quick_create_url = ""
+        if tuff_account_id and template_url.startswith("https://"):
             quick_create_url = (
                 "https://console.aws.amazon.com/cloudformation/home?#/stacks/quickcreate?"
-                + urlencode(params)
+                + urlencode({
+                    "stackName": "TuffReadOnlyAuditRole",
+                    "param_TuffAwsAccountId": tuff_account_id,
+                    "param_ExternalId": external_id,
+                    "templateURL": template_url,
+                })
             )
-        else:
-            quick_create_url = ""
 
         configured = [_serialize_aws_connection(c) for c in connections if c.role_arn]
         return JSONResponse(content={
             "external_id": external_id,
-            "tuff_aws_account_id": "" if _is_placeholder_aws_account_id(tuff_account_id) else tuff_account_id,
-            "onboarding_configured": onboarding_configured,
+            "tuff_aws_account_id": tuff_account_id,
             "cloudformation_template": template,
             "quick_create_url": quick_create_url,
+            "onboarding_configured": bool(quick_create_url),
             "connections": configured,
         })
     except Exception as exc:
@@ -1823,6 +1796,8 @@ def save_aws_connection(
         )
 
     alias = request.account_alias.strip() if request.account_alias else None
+    _ensure_user(db, uid)
+    user_record = _lock_subscription(db, uid)
 
     try:
         conn = (
@@ -1831,8 +1806,7 @@ def save_aws_connection(
             .first()
         )
         if conn is None:
-            user_record = _ensure_user(db, uid)
-            tier = (user_record.subscription_tier or "free").strip().lower()
+            tier = (user_record.effective_tier or "free").strip().lower()
             limit = _entitlements_for(tier)["max_aws_accounts"]
             if _count_connected_aws_accounts(db, uid) >= limit:
                 raise HTTPException(
@@ -1872,11 +1846,14 @@ def save_aws_connection(
         if request.verify:
             try:
                 engine = AWSEngine(
-                    region=request.region,
+                    region="us-east-1" if request.region == "all" else request.region,
                     role_arn=role_arn,
                     external_id=conn.external_id,
                 )
                 engine.client("sts").get_caller_identity()
+            except (NoCredentialsError, PartialCredentialsError) as exc:
+                _safe_rollback(db)
+                raise HTTPException(503, "The Tuff backend needs an AWS identity to assume this role.") from exc
             except Exception as exc:
                 logger.warning("Failed to verify IAM role assumption for %s: %s", uid, _redact_secrets_in_text(str(exc)))
                 _safe_rollback(db)
@@ -2076,25 +2053,9 @@ def analyze_infrastructure(
     creds = _resolve_aws_credentials(db, user_id, request)
 
     user_record = _ensure_user(db, user_id)
-    user_tier = (user_record.subscription_tier or "free").lower().strip()
-    available_credits = user_record.credits or 0
-
-    # Free accounts get a hard budget in AI mode. Deterministic mode costs 0 credits.
-    if request.use_ai and user_tier == "free":
-        affordable = available_credits // CREDITS_PER_FINDING
-        if affordable < 1:
-            raise HTTPException(
-                status_code=402,
-                detail={
-                    "code": "TUFF_CREDITS_EXHAUSTED",
-                    "message": (
-                        "You have used all your free AI credits. "
-                        "Upgrade to Pro to continue analysing findings."
-                    ),
-                },
-            )
-    else:
-        affordable = MAX_FINDINGS_PER_SCAN
+    user_tier = (user_record.effective_tier or "free").lower().strip()
+    if request.use_ai:
+        _ai_budget(user_record, utcnow().strftime("%Y-%m"))
 
     logger.info(
         "Starting cloud audit region=%s scan=%s tier=%s use_ai=%s",
@@ -2148,6 +2109,11 @@ def analyze_infrastructure(
             )
 
         raw_findings = raw_findings[:MAX_FINDINGS_PER_SCAN]
+        affordable = MAX_FINDINGS_PER_SCAN
+        if request.use_ai:
+            user_record = _lock_subscription(db, user_id)
+            month = utcnow().strftime("%Y-%m")
+            affordable = _ai_budget(user_record, month)
         analyzable = raw_findings[:affordable]
         deferred = raw_findings[affordable:]
 
@@ -2214,41 +2180,30 @@ def analyze_infrastructure(
             minimal_findings.append(_build_minimal_finding(finding, analysis))
 
         for finding in deferred:
-            payload = _build_finding_payload(
-                finding,
-                {
-                    "explanation": "Upgrade to Pro to run AI analysis on this finding.",
-                    "business_impact": "Not analysed — you have reached your free credit limit.",
-                    "recommended_action": finding.get("recommendation", "Investigate resource configuration."),
-                    "priority": finding.get("severity", "medium"),
-                    "estimated_savings": finding.get("estimated_monthly_cost", 0),
-                },
-                request.region,
-            )
+            analysis, _ = deterministic_explain_finding(finding)
+            payload = _build_finding_payload(finding, analysis, request.region)
             payload["requires_upgrade"] = True
             ai_evaluated_queue.append(payload)
+            minimal_findings.append(_build_minimal_finding(finding, analysis))
 
-        _spend_credits(db, user_id, credits_used)
+        if request.use_ai:
+            if user_record.ai_month != month:
+                user_record.ai_month = month
+                user_record.ai_used = 0
+            user_record.ai_used = (user_record.ai_used or 0) + len(results) - degraded
+            user_record.credits = max(0, user_record.credits - credits_used)
 
-        try:
-            db.add(
-                InfrastructureLog(
-                    scan_id=scan_id,
-                    user_id=user_id,
-                    region=request.region,
-                    findings=minimal_findings,
-                    findings_count=len(minimal_findings),
-                    status="completed" if not failed_regions else "partial",
-                    error_message=(
-                        f"Could not scan: {', '.join(failed_regions)}" if failed_regions else None
-                    ),
-                )
-            )
-            db.commit()
-        except Exception:
-            logger.exception("Failed to log scan %s", scan_id)
-            _safe_rollback(db)
-
+        db.add(InfrastructureLog(
+            scan_id=scan_id,
+            user_id=user_id,
+            role_arn=creds["role_arn"] or None,
+            region=request.region,
+            findings=minimal_findings,
+            findings_count=len(minimal_findings),
+            status="completed" if not failed_regions else "partial",
+            error_message=f"Could not scan: {', '.join(failed_regions)}" if failed_regions else None,
+        ))
+        db.commit()
         db.refresh(user_record)
         return JSONResponse(content={
             "status": "success",
@@ -2318,7 +2273,7 @@ def _build_minimal_finding(finding: dict, analysis: dict) -> dict:
         "uid": finding_uid(finding["resource_id"], finding["issue"]),
         "res_type": finding["resource_type"],
         "issue": finding["issue"],
-        "severity": finding["severity"],
+        "severity": finding.get("severity") or "medium",
         "region": finding.get("region", ""),
         "cost": finding.get("estimated_monthly_cost", 0),
         "save": analysis.get("estimated_savings", 0),
@@ -2585,6 +2540,7 @@ def generate_least_privilege_iam_policy(
     db: Session = Depends(get_db),
 ):
     """Synthesize a CloudTrail-derived least-privilege IAM policy and validate it with AWS Access Analyzer."""
+    _require_feature(db, current_user["uid"], "cloudtrail_iam")
     creds = _resolve_aws_credentials(db, current_user["uid"], request)
     try:
         aws_engine = _build_aws_engine(creds, request.region)
@@ -2712,19 +2668,29 @@ def _finding_monthly_waste(finding: dict) -> float:
     return 0.0
 
 
-def _compute_scan_drift(db: Session, user_id: str) -> dict:
-    """Compare the user's two most recent completed/partial scans for drift and waste delta."""
-    logs = (
+def _active_connection(db: Session, uid: str):
+    return (
+        db.query(AwsConnection)
+        .filter_by(user_id=uid, is_default=True)
+        .filter(AwsConnection.role_arn.isnot(None), AwsConnection.role_arn != "")
+        .order_by(AwsConnection.updated_at.desc())
+        .first()
+    )
+
+
+def _workspace_scans(db: Session, uid: str, connection):
+    return (
         db.query(InfrastructureLog)
         .filter(
-            InfrastructureLog.user_id == user_id,
+            InfrastructureLog.user_id == uid,
+            InfrastructureLog.role_arn == (connection.role_arn if connection else None),
             InfrastructureLog.status.in_(["completed", "partial"]),
         )
         .order_by(InfrastructureLog.timestamp.desc(), InfrastructureLog.id.desc())
-        .limit(2)
-        .all()
     )
 
+
+def _compute_scan_drift(logs: list[InfrastructureLog]) -> dict:
     if not logs:
         return {
             "has_comparison": False,
@@ -2799,7 +2765,9 @@ def get_scan_drift(
 ):
     """Compare the caller's two most recent completed/partial scans for drift and waste delta."""
     try:
-        drift = _compute_scan_drift(db, current_user["uid"])
+        uid = current_user["uid"]
+        logs = _workspace_scans(db, uid, _active_connection(db, uid)).limit(2).all()
+        drift = _compute_scan_drift(logs)
         return JSONResponse(content={"status": "success", **drift})
     except Exception:
         logger.exception("Failed to compute scan drift for %s", current_user["uid"])
@@ -3466,14 +3434,15 @@ async def send_notification_digest(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Dispatch a summary digest of the caller's latest infrastructure scan to enabled webhook channels."""
-    uid = current_user["uid"]
-    latest_log = (
-        db.query(InfrastructureLog)
-        .filter(InfrastructureLog.user_id == uid)
-        .order_by(InfrastructureLog.timestamp.desc())
-        .first()
-    )
+    return await _dispatch_digest(db, current_user["uid"])
+
+
+async def _dispatch_digest(db: Session, uid: str, expected_scan_id: Optional[str] = None):
+    """Skip a scheduled delivery if the workspace or latest scan changed."""
+    logs = _workspace_scans(db, uid, _active_connection(db, uid)).limit(2).all()
+    latest_log = logs[0] if logs else None
+    if expected_scan_id and (not latest_log or latest_log.scan_id != expected_scan_id):
+        raise RuntimeError("Workspace changed before digest delivery.")
     channels = (
         db.query(NotificationChannel)
         .filter(NotificationChannel.user_id == uid, NotificationChannel.enabled == True)  # noqa: E712
@@ -3488,7 +3457,7 @@ async def send_notification_digest(
             "message": "No enabled notification channels configured.",
         })
 
-    drift = _compute_scan_drift(db, uid)
+    drift = _compute_scan_drift(logs)
     sent = 0
     failed = 0
     async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
@@ -3521,8 +3490,10 @@ async def send_notification_digest(
 async def create_github_remediation_pr(
     request: GitHubPRRequest,
     current_user: dict = Depends(rate_limit(10, 300, "github_pr")),
+    db: Session = Depends(get_db),
 ):
     """Create a branch, commit a Terraform HCL remediation diff, and open a GitHub Pull Request."""
+    _require_feature(db, current_user["uid"], "github_pr")
     repo = (request.repo or "").strip()
     if not _GITHUB_REPO_PATTERN.match(repo):
         raise HTTPException(
@@ -3682,27 +3653,12 @@ def export_audit_report(
         )
 
     uid = current_user["uid"]
-    resolved_account_alias = account_alias.strip() if account_alias and account_alias.strip() else None
-    if not resolved_account_alias:
-        active_conn = (
-            db.query(AwsConnection)
-            .filter(
-                AwsConnection.user_id == uid,
-                AwsConnection.role_arn.isnot(None),
-                AwsConnection.role_arn != "",
-            )
-            .order_by(AwsConnection.is_default.desc(), AwsConnection.updated_at.desc())
-            .first()
-        )
-        if active_conn and active_conn.account_alias:
-            resolved_account_alias = active_conn.account_alias.strip() or None
-
-    latest_log = (
-        db.query(InfrastructureLog)
-        .filter(InfrastructureLog.user_id == uid)
-        .order_by(InfrastructureLog.timestamp.desc())
-        .first()
+    _require_feature(db, uid, "audit_reports")
+    connection = _active_connection(db, uid)
+    resolved_account_alias = (account_alias or "").strip() or (
+        connection.account_alias if connection else None
     )
+    latest_log = _workspace_scans(db, uid, connection).first()
     findings = (
         [f for f in (latest_log.findings or []) if isinstance(f, dict)]
         if latest_log
@@ -3835,7 +3791,6 @@ def health_check():
         "version": "1.0.0",
         "ai_configured": ai_configured(),
         "payments_configured": PAYMENTS_ENABLED,
-        "dodo_configured": bool(os.getenv("DODO_PAYMENTS_API_KEY", "").strip()),
         "live_destructive_enabled": _is_live_destructive_allowed(),
     }
 

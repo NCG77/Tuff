@@ -77,7 +77,7 @@ export function loadAwsConnection(userId: string): AwsConnectionMeta | null {
  * Never written to `sessionStorage` or `localStorage`.
  */
 export function setDevSessionKeys(keys: DevSessionKeys | null): void {
-  if (!keys) {
+  if (process.env.NODE_ENV !== "development" || !keys) {
     devSessionKeysInMemory = null;
     return;
   }
@@ -90,7 +90,7 @@ export function setDevSessionKeys(keys: DevSessionKeys | null): void {
 
 /** Retrieve in-memory-only local dev AWS keys, if configured for this page load. */
 export function getDevSessionKeys(): DevSessionKeys | null {
-  return devSessionKeysInMemory;
+  return process.env.NODE_ENV === "development" ? devSessionKeysInMemory : null;
 }
 
 /** Remove every stored AWS connection and wipe in-memory dev keys. */
@@ -115,6 +115,22 @@ export function purgeLegacyCredentials(): void {
   if (typeof window === "undefined") return;
   try {
     window.localStorage.removeItem(LEGACY_STORAGE_KEY);
+  } catch {
+    // Session storage may still be available.
+  }
+  try {
+    const storage = window.sessionStorage;
+    storage.removeItem(LEGACY_STORAGE_KEY);
+    for (let index = storage.length - 1; index >= 0; index--) {
+      const key = storage.key(index);
+      if (!key?.startsWith(STORAGE_PREFIX)) continue;
+      const meta = loadAwsConnection(key.slice(STORAGE_PREFIX.length));
+      if (meta && !validateRoleArn(meta.roleArn)) {
+        storage.setItem(key, JSON.stringify(meta));
+      } else {
+        storage.removeItem(key);
+      }
+    }
   } catch {
     // Ignore.
   }

@@ -147,9 +147,9 @@ class TestNewModelsAndRlsContext:
 
     def test_payment_webhook_event_model_and_idempotency_key(self, memory_session):
         ev = db_module.PaymentWebhookEvent(
-            provider="dodo",
+            provider="razorpay",
             provider_event_id="evt_abc_123",
-            event_type="payment.succeeded",
+            event_type="subscription.charged",
             user_id="user-1",
             payload_hash="sha256hex",
         )
@@ -162,12 +162,12 @@ class TestNewModelsAndRlsContext:
             .first()
         )
         assert fetched is not None
-        assert fetched.provider == "dodo"
+        assert fetched.provider == "razorpay"
 
         dup = db_module.PaymentWebhookEvent(
-            provider="dodo",
+            provider="razorpay",
             provider_event_id="evt_abc_123",
-            event_type="payment.succeeded",
+            event_type="subscription.charged",
             payload_hash="sha256hex",
         )
         memory_session.add(dup)
@@ -203,3 +203,49 @@ class TestNewModelsAndRlsContext:
         sql_arg, params_arg = mock_db.execute.call_args[0]
         assert "set_config('app.current_user_id'" in str(sql_arg)
         assert params_arg == {"uid": "user-pg-42"}
+
+
+def test_existing_scans_remain_unassigned_after_repeat_upgrade():
+    engine = create_engine("sqlite:///:memory:")
+    with engine.begin() as connection:
+        connection.exec_driver_sql("CREATE TABLE infrastructure_logs (scan_id VARCHAR)")
+        connection.exec_driver_sql("CREATE TABLE user_subscriptions (user_id VARCHAR)")
+        connection.exec_driver_sql("INSERT INTO infrastructure_logs VALUES ('prior')")
+        for table in ("alert_configs", "triggered_alerts"):
+            connection.exec_driver_sql(f"CREATE TABLE {table} (id INTEGER)")
+            connection.exec_driver_sql(f"INSERT INTO {table} VALUES (1)")
+        db_module._upgrade_scan_schema(connection)
+        db_module._upgrade_scan_schema(connection)
+        assert connection.exec_driver_sql(
+            "SELECT scan_id, user_id, role_arn FROM infrastructure_logs"
+        ).one() == ("prior", None, None)
+        for table in ("alert_configs", "triggered_alerts"):
+            assert connection.exec_driver_sql(f"SELECT id, user_id FROM {table}").one() == (1, None)
+        assert connection.exec_driver_sql("SELECT ai_month, ai_used FROM user_subscriptions").all() == []
+
+def test_neon_dns_fallback_verifies_hostname_and_expires():
+    connect = db_module._neon_connector()
+    dialect = MagicMock()
+    params = {"host": "ep-example.neon.tech", "sslmode": "require"}
+    addr = [(2, 1, 6, "", ("192.0.2.1", 0))]
+    failure = db_module.socket.gaierror("DNS failed")
+    with (
+        patch.object(db_module.socket, "getaddrinfo", side_effect=[addr, failure, failure, failure, failure]),
+        patch.object(db_module.time, "monotonic", side_effect=[0, 30, 301, 302, 303]),
+        patch.object(db_module.time, "sleep"),
+    ):
+        connect(dialect, None, [], params)
+        connect(dialect, None, [], params)
+        options = dialect.connect.call_args.kwargs
+        assert options["hostaddr"] == "192.0.2.1"
+        assert options["host"] == params["host"]
+        assert options["sslmode"] == "verify-full"
+        assert "hostaddr" not in params
+        connect(dialect, None, [], params)
+        assert "hostaddr" not in dialect.connect.call_args.kwargs
+
+
+def test_neon_dns_preserves_explicit_addresses_and_non_neon_hosts():
+    connect = db_module._neon_connector()
+    assert connect(None, None, [], {"host": "localhost"}) is None
+    assert connect(None, None, [], {"host": "ep-example.neon.tech", "hostaddr": "192.0.2.2"}) is None

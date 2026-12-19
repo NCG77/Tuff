@@ -17,28 +17,25 @@ type TierId = 'free' | 'indie' | 'startup' | 'agency';
 type PaidTierId = Exclude<TierId, 'free'>;
 
 interface RazorpayPaymentResponse {
-  razorpay_order_id: string;
+  razorpay_subscription_id: string;
   razorpay_payment_id: string;
   razorpay_signature: string;
 }
 
 interface RazorpayCheckoutOptions {
   key: string;
-  amount: number;
-  currency: string;
   name: string;
   description: string;
-  order_id: string;
+  subscription_id: string;
   prefill?: { email?: string };
   theme?: { color?: string };
   modal?: { ondismiss?: () => void };
   handler: (response: RazorpayPaymentResponse) => Promise<void> | void;
 }
 
-interface RazorpayOrderResponse {
-  amount: number;
-  currency: string;
-  order_id: string;
+interface SubscriptionResponse {
+  key: string;
+  subscription_id: string;
 }
 
 interface RazorpayVerifyResponse {
@@ -46,8 +43,14 @@ interface RazorpayVerifyResponse {
   tier?: string;
 }
 
-interface DodoCheckoutResponse {
-  checkout_url?: string;
+interface BillingInfo {
+  status: string | null;
+  cancel_requested: boolean;
+  paid_until?: string;
+  has_access: boolean;
+  tier: PaidTierId;
+  plan: BillingCycle;
+  currency: Currency;
 }
 
 interface TierConfig {
@@ -82,7 +85,7 @@ const TIERS: TierConfig[] = [
     },
     features: [
       '1 AWS account',
-      'Manual scans across 10 AWS services',
+      'Manual scans across 12 AWS services',
       '15 AI explanations / mo',
       'CLI & Terraform Fix-as-a-PR diffs',
       'Unlimited local uvx tuff-mcp',
@@ -100,10 +103,10 @@ const TIERS: TierConfig[] = [
     },
     features: [
       'Up to 3 AWS accounts',
-      'Daily automated scans',
+      'Scheduled scans via cron',
       'Slack & Discord waste alerts',
-      'Unlimited ZDR AI analysis',
-      '90-day scan & savings history',
+      '10,000 AI explanations per month',
+      'Scan history and cost drift',
     ],
     ctaLabel: 'Choose Indie',
   },
@@ -117,10 +120,10 @@ const TIERS: TierConfig[] = [
     },
     features: [
       'Up to 10 AWS accounts',
-      '5 team seats',
+      '50,000 AI explanations per month',
       'GitHub Fix-as-a-PR automation',
       'CloudTrail least-privilege IAM + Access Analyzer',
-      '1-year compliance audit trail',
+      'Branded audit exports',
     ],
     ctaLabel: 'Choose Startup',
   },
@@ -134,8 +137,8 @@ const TIERS: TierConfig[] = [
     },
     features: [
       'Up to 25 client AWS accounts',
-      'Client-isolated workspaces (RLS)',
-      'White-label Agency PDF audit reports',
+      '200,000 AI explanations per month',
+      'Branded HTML, Markdown and JSON reports',
       'Everything in Startup / Team',
     ],
     ctaLabel: 'Choose Agency',
@@ -164,7 +167,56 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
   const [currency, setCurrency] = useState<Currency>('USD');
   const [selectedTier, setSelectedTier] = useState<PaidTierId>('indie');
 
-  const isLoading = loadingTier !== null;
+  const [billing, setBilling] = useState<BillingInfo | null>(null);
+  const [cancelling, setCancelling] = useState(false);
+  const isLoading = loadingTier !== null || cancelling;
+  const ended = !billing?.status || ['completed', 'cancelled', 'expired'].includes(billing.status);
+  const paidThrough = billing?.paid_until ? new Date(billing.paid_until) : null;
+  const subscribed = (!ended && billing?.status !== 'created') || billing?.has_access;
+
+  const fetchBilling = useCallback(async (signal?: AbortSignal): Promise<BillingInfo | null> => {
+    if (!user) return null;
+    const token = await user.getIdToken();
+    const res = await fetch(api.endpoints.subscriptions, {
+      signal, cache: 'no-store', headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) throw new Error('Subscription status unavailable');
+    return res.json();
+  }, [user]);
+
+  const refreshBilling = useCallback((signal?: AbortSignal) => {
+    return fetchBilling(signal).then(info => {
+      if (!signal?.aborted) setBilling(info);
+    }).catch(() => {
+      if (!signal?.aborted) setError('Could not refresh billing status. Reopen plans to retry.');
+    });
+  }, [fetchBilling]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const controller = new AbortController();
+    void refreshBilling(controller.signal);
+    return () => controller.abort();
+  }, [isOpen, refreshBilling]);
+
+  const cancel = async () => {
+    if (!user || !window.confirm(billing?.status === 'created'
+      ? 'Discard this unfinished checkout?' : 'Stop automatic renewal? Access continues through the paid period.')) return;
+    setCancelling(true);
+    setError(null);
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch(`${api.endpoints.subscriptions}/cancel`, {
+        method: 'POST', headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return setError(await extractErrorMessage(res, 'Could not cancel. Please retry.'));
+      setBilling(await res.json());
+    } catch {
+      setError(networkErrorMessage());
+    } finally {
+      setCancelling(false);
+    }
+  };
 
   const handleClose = useCallback(() => {
     if (isLoading) return;
@@ -188,46 +240,8 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
 
   if (!isOpen) return null;
 
-  const razorpayKey = process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID?.trim() || '';
-  const hasValidRazorpayKey = /^rzp_(live|test)_/.test(razorpayKey);
-
-  const handleDodoCheckout = async (tierId: PaidTierId, token: string) => {
-    const res = await fetch(`${api.baseURL}/api/payments/dodo/checkout`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        plan_tier: tierId,
-        billing_cycle: billingCycle,
-      }),
-    });
-
-    if (!res.ok) {
-      setError(await extractErrorMessage(res, 'Could not start global checkout. Please try again.'));
-      setLoadingTier(null);
-      return;
-    }
-
-    const data = (await res.json()) as DodoCheckoutResponse;
-    if (!data?.checkout_url) {
-      setError('Checkout URL missing from server response. Please try again.');
-      setLoadingTier(null);
-      return;
-    }
-
-    window.location.assign(data.checkout_url);
-  };
-
   const handleRazorpayCheckout = async (tierId: PaidTierId, token: string) => {
     if (!user) return;
-    if (!hasValidRazorpayKey) {
-      setError('INR checkout is not configured right now. Please try USD checkout or contact support.');
-      setLoadingTier(null);
-      return;
-    }
-
     const sdkLoaded = await loadScript(RAZORPAY_SDK);
     if (!sdkLoaded) {
       setError('Could not load the payment provider. Check your connection or any ad blockers.');
@@ -240,32 +254,35 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
       Authorization: `Bearer ${token}`,
     };
 
-    const orderRes = await fetch(`${api.baseURL}/api/user/credits/buy`, {
+    const checkoutRes = await fetch(api.endpoints.subscriptions, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ plan: billingCycle, tier: tierId }),
+      body: JSON.stringify({ plan: billingCycle, tier: tierId, currency }),
     });
 
-    if (!orderRes.ok) {
-      setError(await extractErrorMessage(orderRes, 'Could not start checkout. Please try again.'));
+    if (!checkoutRes.ok) {
+      setError(await extractErrorMessage(checkoutRes, 'Could not start checkout. Please try again.'));
       setLoadingTier(null);
       return;
     }
 
-    const orderData = (await orderRes.json()) as RazorpayOrderResponse;
+    const subscription = (await checkoutRes.json()) as SubscriptionResponse;
+    if (!/^rzp_(live|test)_/.test(subscription.key) || !subscription.subscription_id) {
+      setError('Invalid checkout configuration. Please contact support.');
+      setLoadingTier(null);
+      return;
+    }
     const tierMeta = TIERS.find((t) => t.id === tierId);
 
     const paymentObject = new window.Razorpay({
-      key: razorpayKey,
-      amount: orderData.amount,
-      currency: orderData.currency,
+      key: subscription.key,
       name: 'Tuff',
       description: `Tuff ${tierMeta?.name ?? tierId} (${billingCycle})`,
-      order_id: orderData.order_id,
+      subscription_id: subscription.subscription_id,
       prefill: { email: user.email || '' },
       theme: { color: '#745638' },
       modal: {
-        ondismiss: () => setLoadingTier(null),
+        ondismiss: () => { setLoadingTier(null); void refreshBilling(); },
       },
       handler: async (response: RazorpayPaymentResponse) => {
         try {
@@ -273,12 +290,17 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
             method: 'POST',
             headers,
             body: JSON.stringify({
-              razorpay_order_id: response.razorpay_order_id,
+              razorpay_subscription_id: response.razorpay_subscription_id,
               razorpay_payment_id: response.razorpay_payment_id,
               razorpay_signature: response.razorpay_signature,
             }),
           });
 
+          if (verifyRes.status === 202) {
+            setError('Awaiting payment confirmation. Refresh your dashboard shortly. Please do not pay again.');
+            void refreshBilling();
+            return;
+          }
           if (!verifyRes.ok) {
             setError(
               await extractErrorMessage(
@@ -322,11 +344,7 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
 
     try {
       const token = await user.getIdToken();
-      if (currency === 'USD') {
-        await handleDodoCheckout(tierId, token);
-      } else {
-        await handleRazorpayCheckout(tierId, token);
-      }
+      await handleRazorpayCheckout(tierId, token);
     } catch (e) {
       devError('Payment initialisation failed', e);
       setError(networkErrorMessage());
@@ -361,7 +379,7 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
 
         <div className="tuff-pricing-header">
           <h2 id="pricing-title" className="tuff-pricing-title">
-            Value-Anchored Plans
+            Plans and billing
           </h2>
           <p className="tuff-pricing-subtitle">
             Start free with local <code>uvx tuff-mcp</code>, or automate AWS waste detection across
@@ -399,7 +417,7 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
                 className={`tuff-pill-btn ${currency === 'USD' ? 'is-active' : ''}`}
               >
                 <Globe size={13} aria-hidden="true" />
-                <span>USD (Global — Dodo MoR)</span>
+                <span>USD (International cards)</span>
               </button>
               <button
                 type="button"
@@ -408,11 +426,26 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
                 className={`tuff-pill-btn ${currency === 'INR' ? 'is-active' : ''}`}
               >
                 <IndianRupee size={13} aria-hidden="true" />
-                <span>INR (India — UPI/Cards)</span>
+                <span>INR (India)</span>
               </button>
             </div>
           </div>
         </div>
+
+        {billing?.status && (!ended || subscribed) && (
+          <div className="tuff-pricing-footer" role="status">
+            <span>
+              {billing.tier} · {billing.currency} · {billing.plan} · {billing.status}
+              {paidThrough && ` · Paid through ${paidThrough.toLocaleDateString()}`}
+              {billing.cancel_requested && ' · Renewal off'}
+            </span>
+            {!ended && !billing.cancel_requested && (
+              <button className="tuff-pill-btn" type="button" disabled={isLoading} onClick={cancel}>
+                {billing.status === 'created' ? 'Discard checkout' : 'Cancel renewal'}
+              </button>
+            )}
+          </div>
+        )}
 
         {error && (
           <div className="tuff-pricing-error" role="alert">
@@ -472,7 +505,7 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
 
                 <button
                   type="button"
-                  disabled={isLoading}
+                  disabled={isLoading || (isPaid && Boolean(subscribed))}
                   onClick={(e) => {
                     e.stopPropagation();
                     void handleSelectTier(tier.id);
@@ -491,9 +524,7 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
         <div className="tuff-pricing-footer">
           <ShieldCheck size={14} aria-hidden="true" />
           <span>
-            {currency === 'USD'
-              ? 'Global tax & checkout handled by Dodo Payments (Merchant of Record). Zero static AWS keys stored.'
-              : 'Domestic UPI, cards & netbanking handled by Razorpay. Tuff never sees your card details.'}
+            Razorpay bills {billingCycle} for up to 10 years. Cancel renewal here anytime.
           </span>
         </div>
       </div>

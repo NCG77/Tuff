@@ -186,6 +186,7 @@ export default function MainPage() {
   const [useAi, setUseAi] = useState(true);
 
   const [tier, setTier] = useState<string>("free");
+  const [aiRemaining, setAiRemaining] = useState<number | null>(null);
   const [credits, setCredits] = useState<number>(0);
   const [entitlements, setEntitlements] = useState<TierEntitlements | null>(null);
   const [awsAccountsCount, setAwsAccountsCount] = useState<number>(0);
@@ -244,7 +245,6 @@ export default function MainPage() {
           if (typeof cached.awsAccountsCount === "number") {
             setAwsAccountsCount(cached.awsAccountsCount);
           }
-          return;
         }
       }
 
@@ -274,6 +274,7 @@ export default function MainPage() {
               : typeof data.aws_accounts_count === "number"
                 ? data.aws_accounts_count
                 : 0;
+          setAiRemaining(data.profile?.ai_remaining ?? null);
           setTier(tierValue);
           setCredits(creditsValue);
           setEntitlements(entitlementsValue);
@@ -304,7 +305,7 @@ export default function MainPage() {
     return () => {
       cancelled = true;
     };
-  }, [user?.uid, profileVersion]);
+  }, [user, profileVersion]);
 
   // Alerts tab (and after a scan): load configs + history in one bootstrap call.
   useEffect(() => {
@@ -361,7 +362,7 @@ export default function MainPage() {
     return () => {
       cancelled = true;
     };
-  }, [user?.uid, activeTab, findings.length, alertsLoadedFor]);
+  }, [user, activeTab, findings.length, alertsLoadedFor]);
 
   // Logs tab only.
   useEffect(() => {
@@ -413,7 +414,7 @@ export default function MainPage() {
     return () => {
       cancelled = true;
     };
-  }, [user?.uid, activeTab, logsLoadedFor]);
+  }, [user, activeTab, logsLoadedFor]);
 
   const activeFindings = useMemo(
     () => findings.filter((f) => !dismissed.has(f.uid)),
@@ -517,24 +518,7 @@ export default function MainPage() {
     return () => clearTimeout(timer);
   }, [notice]);
 
-  const fetchDriftSummary = useCallback(async () => {
-    if (!user) return;
-    try {
-      const token = await user.getIdToken();
-      const res = await fetch(api.endpoints.scansDrift, {
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-      });
-      if (!res.ok) return;
-      const data = (await res.json()) as ScanDriftSummary;
-      setDriftSummary(data);
-    } catch (err) {
-      devLog("Failed to load scan drift summary", err);
-    }
-  }, [user]);
-
+  const [driftVersion, setDriftVersion] = useState(0);
   useEffect(() => {
     if (!user) return;
     let cancelled = false;
@@ -565,10 +549,15 @@ export default function MainPage() {
     return () => {
       cancelled = true;
     };
-  }, [user]);
+  }, [user, driftVersion]);
 
   const handleConnectionChange = useCallback(
     (nextCount?: number) => {
+      setDriftSummary(null);
+      setDriftVersion((version) => version + 1);
+      setFindings([]);
+      setSelectedFinding(null);
+      setCostTabScanned(false);
       if (typeof nextCount === "number") {
         setAwsAccountsCount(nextCount);
       }
@@ -600,9 +589,10 @@ export default function MainPage() {
           ? `Scan complete — ${liveData.length} finding(s) need review.`
           : "Scan complete — no waste or exposure detected.",
       );
-      void fetchDriftSummary();
+      setDriftVersion((version) => version + 1);
+      setProfileVersion((version) => version + 1);
     },
-    [fetchDriftSummary],
+    [],
   );
 
   const handleApprove = async (
@@ -1092,24 +1082,22 @@ export default function MainPage() {
           </div>
           <div className={styles.topbarRight}>
             <div className={styles.topbarPlanWrap}>
-              <div className={styles.planBadge} title={`${credits} AI credits remaining`}>
+              <div className={styles.planBadge} title="AI explanations remaining this UTC month">
                 <div
                   className={tier !== "free" ? `${styles.planDot} ${styles.planDotPro}` : styles.planDot}
                 />
                 <span className={styles.planName}>{tier} Plan</span>
                 <span className={styles.creditsBadge}>
-                  {credits.toLocaleString()} Credits
+                  {aiRemaining === null ? "..." : aiRemaining.toLocaleString()} AI left
                 </span>
               </div>
-              {tier !== "pro" && tier !== "agency" && (
-                <button
-                  type="button"
-                  onClick={() => setIsPricingModalOpen(true)}
-                  className={styles.upgradeBtn}
-                >
-                  Upgrade
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => setIsPricingModalOpen(true)}
+                className={styles.upgradeBtn}
+              >
+                {tier === "free" ? "Upgrade" : "Manage billing"}
+              </button>
             </div>
             <ThemeToggle />
           </div>
@@ -1246,7 +1234,7 @@ export default function MainPage() {
         onSuccess={(newCredits, newTier) => {
           setCredits(newCredits);
           setTier(newTier);
-          setNotice("You're on Tuff Pro. Enjoy your extra AI credits.");
+          setNotice(`Your Tuff ${newTier} plan is active.`);
           if (user?.uid) {
             clearDashboardCache(user.uid);
             writeDashboardCache<ProfileSlice>(user.uid, "profile", {

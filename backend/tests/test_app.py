@@ -1,6 +1,5 @@
 """Unit tests for backend FastAPI application endpoints, models, and utility functions."""
 
-import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
@@ -27,7 +26,7 @@ import app as app_module
 from app import (
     ActionLogRequest,
     AlertConfigRequest,
-    BuyCreditsRequest,
+    SubscriptionRequest,
     ExecuteRequest,
     ScanRequest,
     _validate_region,
@@ -189,13 +188,17 @@ class TestAppRequestModels:
             )
 
     def test_buy_credits_request(self):
-        req = BuyCreditsRequest(plan="monthly")
+        with pytest.raises(ValidationError):
+            SubscriptionRequest(tier="pro")
+        with pytest.raises(ValidationError):
+            SubscriptionRequest(currency="EUR")
+        req = SubscriptionRequest(plan="monthly")
         assert req.plan == "monthly"
-        req_year = BuyCreditsRequest(plan="yearly")
+        req_year = SubscriptionRequest(plan="yearly")
         assert req_year.plan == "yearly"
 
         with pytest.raises(ValidationError, match="must be one of"):
-            BuyCreditsRequest(plan="weekly")
+            SubscriptionRequest(plan="weekly")
 
     def test_action_log_request(self):
         req = ActionLogRequest(
@@ -285,10 +288,123 @@ def isolated_api(request):
         eng.dispose()
 
 
+@pytest.fixture
+def startup_api(isolated_api):
+    with isolated_api["session_cls"]() as db:
+        db.add(UserSubscription(user_id=isolated_api["uid"], subscription_tier="startup"))
+        db.commit()
+    return isolated_api
+
+
+@pytest.mark.parametrize("tier", ["free", "indie"])
+def test_restricted_features_require_upgrade(isolated_api, tier):
+    with isolated_api["session_cls"]() as db:
+        db.add(UserSubscription(user_id=isolated_api["uid"], subscription_tier=tier))
+        db.commit()
+    client = isolated_api["client"]
+    for response in (
+        client.get("/api/reports/audit"),
+        client.post("/api/iam/least-privilege", json={}),
+        client.post("/api/integrations/github/pr", json={}),
+    ):
+        assert response.status_code == 402
+        assert response.json()["detail"]["code"] == "TUFF_FEATURE_REQUIRES_UPGRADE"
+
+
+def test_monthly_allowance_resets_and_includes_paid_plans():
+    for tier, limit in (("free", 15), ("indie", 10000), ("pro", 50000), ("agency", 200000)):
+        user = UserSubscription(subscription_tier=tier, ai_used=limit, ai_month="2026-12")
+        assert app_module._monthly_remaining(user, "2026-12") == 0
+        assert app_module._monthly_remaining(user, "2027-01") == limit
+
+
+def test_scan_budget_counts_only_ai_and_preserves_deferred_findings(isolated_api):
+    uid = isolated_api["uid"]
+    client = isolated_api["client"]
+    role = "arn:aws:iam::123456789012:role/Audit"
+    with isolated_api["session_cls"]() as db:
+        db.add(UserSubscription(user_id=uid, subscription_tier="free", credits=0,
+                                ai_month=app_module.utcnow().strftime("%Y-%m"), ai_used=14))
+        db.add(AwsConnection(user_id=uid, role_arn=role, external_id="test", is_default=True))
+        db.commit()
+    findings = [
+        {"resource_id": name, "resource_type": "EBS_Volume", "issue": "Unattached Volume",
+         "estimated_monthly_cost": 12, "region": "us-east-1", "metrics": {}}
+        for name in ("vol-aaa", "vol-bbb")
+    ]
+    with (
+        patch("app._scan_region", return_value=findings),
+        patch("app._scan_global_resources", return_value=[]),
+        patch("app.ai_configured", return_value=True),
+        patch("app.explain_finding", return_value=({"priority": "high"}, 100)) as explain,
+    ):
+        request = {"role_arn": role, "region": "us-east-1"}
+        result = client.post("/api/analyze", json=request)
+        assert result.status_code == 200, result.text
+        assert result.json()["deferred_count"] == 1
+        assert client.post("/api/analyze", json=request).status_code == 402
+        assert client.post("/api/analyze", json={**request, "use_ai": False}).status_code == 200
+        explain.assert_called_once()
+    with isolated_api["session_cls"]() as db:
+        assert db.query(UserSubscription).one().ai_used == 15
+        assert db.query(InfrastructureLog).filter_by(role_arn=role, findings_count=2).count() == 2
+
+
+def test_production_rejects_browser_keys_and_unsaved_roles(isolated_api):
+    client = isolated_api["client"]
+    with patch("app.IS_PRODUCTION", True):
+        response = client.post("/api/analyze", json={
+            "aws_access_key": "example", "aws_secret_key": "example",
+            "use_ai": False, "region": "us-east-1",
+        })
+        assert response.status_code == 400
+        response = client.post("/api/analyze", json={
+            "role_arn": "arn:aws:iam::123456789012:role/Unregistered",
+            "use_ai": False, "region": "us-east-1",
+        })
+        assert response.status_code == 403
+
+
+def test_workspace_reports_and_drift_ignore_other_roles_and_failed_scans(startup_api):
+    uid = startup_api["uid"]
+    role = "arn:aws:iam::123456789012:role/RoleA"
+    with startup_api["session_cls"]() as db:
+        db.add(AwsConnection(user_id=uid, role_arn=role, external_id="test", is_default=True))
+        for scan_id, arn, status in (
+            ("a", role, "completed"), ("b", role + "B", "completed"),
+            ("unknown", None, "completed"), ("failed", role, "failed"),
+        ):
+            db.add(InfrastructureLog(user_id=uid, role_arn=arn, scan_id=scan_id,
+                                     region="us-east-1", findings=[], status=status))
+        db.commit()
+    client = startup_api["client"]
+    assert client.get("/api/reports/audit").json()["scan_id"] == "a"
+    assert client.get("/api/scans/drift").json()["has_comparison"] is False
+    assert client.post("/api/integrations/notifications/digest").json()["scan_id"] == "a"
+
+
 class TestAwsOnboardingAndConnections:
     """Test /api/aws/onboarding and /api/aws/connection endpoints."""
 
-    def test_aws_onboarding_generates_and_reuses_external_id(self, isolated_api):
+    def test_unconfigured_onboarding_skips_invalid_stack(self, isolated_api, monkeypatch):
+        monkeypatch.setenv("TUFF_AWS_ACCOUNT_ID", "000000000000")
+        data = isolated_api["client"].get("/api/aws/onboarding").json()
+        assert data["external_id"]
+        assert not data["quick_create_url"] and not data["cloudformation_template"]
+        assert not data["tuff_aws_account_id"]
+
+    def test_missing_identity_does_not_save_connection(self, isolated_api):
+        tc = isolated_api["client"]
+        arn = "arn:aws:iam::123456789012:role/VerifyRole"
+        with patch("app.AWSEngine", side_effect=app_module.NoCredentialsError()) as engine:
+            res = tc.post("/api/aws/connection", json={"role_arn": arn, "region": "all", "verify": True})
+        assert engine.call_args.kwargs["region"] == "us-east-1"
+        assert res.status_code == 503
+        assert tc.get("/api/aws/onboarding").json()["connections"] == []
+
+    def test_aws_onboarding_generates_and_reuses_external_id(self, isolated_api, monkeypatch):
+        monkeypatch.setenv("TUFF_AWS_ACCOUNT_ID", "123456789012")
+        monkeypatch.setenv("TUFF_CFN_TEMPLATE_URL", "https://example.org/template.yaml")
         tc = isolated_api["client"]
 
         res1 = tc.get("/api/aws/onboarding")
@@ -297,7 +413,7 @@ class TestAwsOnboardingAndConnections:
         assert data1["external_id"]
         assert "sts:ExternalId" in data1["cloudformation_template"]
         assert data1["external_id"] in data1["cloudformation_template"]
-        assert "quick_create_url" in data1
+        assert data1["onboarding_configured"] and "templateURL=" in data1["quick_create_url"]
         assert data1["connections"] == []
 
         # Second call reuses the placeholder external_id
@@ -380,12 +496,12 @@ class TestAwsOnboardingAndConnections:
         assert cfg["tuff_aws_account_id"] == "123456789012"
         assert "templateURL=" in cfg["quick_create_url"]
 
-    def test_aws_errors_are_human_friendly_and_redact_secrets(self, isolated_api):
+    def test_aws_errors_are_human_friendly_and_redact_secrets(self, startup_api):
         from botocore.exceptions import ClientError, NoCredentialsError
 
-        tc = isolated_api["client"]
-        uid = isolated_api["uid"]
-        SessionCls = isolated_api["session_cls"]
+        tc = startup_api["client"]
+        uid = startup_api["uid"]
+        SessionCls = startup_api["session_cls"]
 
         # Verify secret redactor masks key-like tokens and DB URIs
         redacted = app_module._redact_secrets_in_text(
@@ -746,7 +862,8 @@ class TestAnalyzeExecuteAndIamRoutes:
         mock_engine.assert_volume_deletable.assert_called_once_with("vol-123456")
         mock_engine.client.assert_not_called()
 
-    def test_iam_least_privilege_endpoint(self, isolated_api):
+    def test_iam_least_privilege_endpoint(self, startup_api):
+        isolated_api = startup_api
         tc = isolated_api["client"]
         uid = isolated_api["uid"]
         SessionCls = isolated_api["session_cls"]
@@ -853,70 +970,79 @@ class TestAnalyzeExecuteAndIamRoutes:
         mock_engine.revoke_security_group_ingress.assert_called_once_with("sg-0123456789abcdef0")
 
 
+@pytest.fixture()
+def gateway(monkeypatch):
+    client = app_module.razorpay.Client(auth=("rzp_test_dummy", "test_secret"))
+    monkeypatch.setattr(app_module, "razorpay_client", client)
+    monkeypatch.setattr(app_module, "RAZORPAY_KEY_ID", "rzp_test_dummy")
+    monkeypatch.setenv("RAZORPAY_WEBHOOK_SECRET", "test_webhook")
+    client.plan.create = MagicMock(return_value={"id": "plan_1"})
+    client.subscription.create = MagicMock(return_value={"id": "sub_1"})
+    client.subscription.fetch = MagicMock(return_value={
+        "id": "sub_1", "plan_id": "plan_1", "quantity": 1, "status": "created", "paid_count": 0,
+    })
+    client.subscription.cancel = MagicMock(return_value={"status": "active"})
+    return client
+
+
+@pytest.mark.parametrize("tier,usd,inr", [
+    ("indie", (1900, 19000), (99900, 999900)),
+    ("startup", (4900, 49000), (299900, 2999900)),
+    ("agency", (12900, 129000), (799900, 7999900)),
+])
+@pytest.mark.parametrize("currency", ["USD", "INR"])
+@pytest.mark.parametrize("cycle", ["monthly", "yearly"])
+def test_checkout_prices(isolated_api, gateway, tier, usd, inr, currency, cycle):
+    tc = isolated_api["client"]
+    payload = {"tier": tier, "plan": cycle, "currency": currency}
+    for _ in range(2):
+        res = tc.post("/api/subscriptions", json=payload)
+        assert res.json() == {"key": "rzp_test_dummy", "subscription_id": "sub_1"}
+    gateway.subscription.create.assert_called_once()
+    plan = gateway.plan.create.call_args.args[0]
+    assert plan["period"] == cycle and plan["interval"] == 1
+    assert plan["item"]["currency"] == currency
+    assert plan["item"]["amount"] == (usd if currency == "USD" else inr)[cycle == "yearly"]
+    assert gateway.subscription.create.call_args.args[0]["total_count"] == (120 if cycle == "monthly" else 10)
+
+
+def test_recurring_subscription(isolated_api, gateway):
+    tc = isolated_api["client"]
+    assert tc.post("/api/subscriptions", json={"currency": "USD"}).status_code == 200
+    verify = "/api/user/verify-payment"
+    payload = {"razorpay_subscription_id": "sub_other", "razorpay_payment_id": "pay_1",
+               "razorpay_signature": "invalid"}
+    assert tc.post(verify, json=payload).status_code == 404
+    payload["razorpay_subscription_id"] = "sub_1"
+    assert tc.post(verify, json=payload).status_code == 400
+    payload["razorpay_signature"] = hmac.new(b"test_secret", b"pay_1|sub_1", hashlib.sha256).hexdigest()
+    assert tc.post(verify, json=payload).status_code == 202
+    sub = gateway.subscription.fetch.return_value
+    sub.update(status="active", paid_count=1, current_end=int(time.time()) + 86400)
+    for _ in range(2):
+        assert tc.post(verify, json=payload).json()["credits"] == 26000
+    assert tc.post("/api/subscriptions", json={}).status_code == 409
+    sub.update(paid_count=2, current_end=int(time.time()) + 2 * 86400)
+    body = json.dumps({"event": "subscription.charged", "payload": {
+        "subscription": {"entity": {"id": "sub_1"}}}}).encode()
+    sig = hmac.new(b"test_webhook", body, hashlib.sha256).hexdigest()
+    for event, expected in [("evt1", "processed"), ("evt1", "duplicate"), ("evt2", "processed")]:
+        result = tc.post("/api/webhooks/razorpay", content=body, headers={
+            "x-razorpay-signature": sig, "x-razorpay-event-id": event})
+        assert result.json()["status"] == expected
+    assert tc.post("/api/user/sync").json()["credits"] == 51000
+    assert tc.post("/api/subscriptions/cancel").json()["cancel_requested"]
+    gateway.subscription.cancel.assert_called_once_with("sub_1", {"cancel_at_cycle_end": True}, timeout=10)
+    sub.update(status="cancelled")
+    assert tc.get("/api/subscriptions").json()["status"] == "cancelled"
+    assert tc.post("/api/user/sync").json()["tier"] == "indie"
+    with isolated_api["session_cls"]() as db:
+        db.get(UserSubscription, isolated_api["uid"]).paid_until = datetime.now(timezone.utc) - timedelta(days=1)
+        db.commit()
+    assert tc.post("/api/user/sync").json()["tier"] == "free"
+
+
 class TestPaymentWebhooksIdempotency:
-    """Test /api/webhooks/dodo and /api/webhooks/razorpay verification and idempotency."""
-
-    def test_dodo_webhook_processes_once_and_deduplicates_replay(self, isolated_api):
-        tc = isolated_api["client"]
-        uid = isolated_api["uid"]
-        SessionCls = isolated_api["session_cls"]
-
-        raw_secret = b"dodo_test_signing_key_bytes_32"
-        secret = "whsec_" + base64.b64encode(raw_secret).decode("ascii")
-        webhook_id = "msg_dodo_evt_001"
-        ts = str(int(time.time()))
-        body_bytes = json.dumps({
-            "id": webhook_id,
-            "type": "payment.succeeded",
-            "data": {
-                "metadata": {
-                    "user_id": uid,
-                    "plan_tier": "startup",
-                    "billing_cycle": "monthly",
-                }
-            },
-        }).encode("utf-8")
-
-        signed = f"{webhook_id}.{ts}.{body_bytes.decode('utf-8')}".encode("utf-8")
-        sig = "v1," + base64.b64encode(
-            hmac.new(raw_secret, signed, hashlib.sha256).digest()
-        ).decode("ascii")
-
-        headers = {
-            "webhook-id": webhook_id,
-            "webhook-timestamp": ts,
-            "webhook-signature": sig,
-            "Content-Type": "application/json",
-        }
-
-        with patch.dict(os.environ, {"DODO_PAYMENTS_WEBHOOK_SECRET": secret}, clear=False):
-            # Bad signature -> 401
-            bad_res = tc.post(
-                "/api/webhooks/dodo",
-                content=body_bytes,
-                headers={**headers, "webhook-signature": "v1,bad=="},
-            )
-            assert bad_res.status_code == 401
-
-            # First valid delivery -> processed
-            res1 = tc.post("/api/webhooks/dodo", content=body_bytes, headers=headers)
-            assert res1.status_code == 200
-            assert res1.json()["status"] == "processed"
-
-            # Replay delivery -> duplicate
-            res2 = tc.post("/api/webhooks/dodo", content=body_bytes, headers=headers)
-            assert res2.status_code == 200
-            assert res2.json()["status"] == "duplicate"
-
-        with SessionCls() as db:
-            sub = db.query(UserSubscription).filter_by(user_id=uid).first()
-            assert sub is not None
-            assert sub.subscription_tier == "startup"
-            # Granted exactly once: 1000 base + 100,000 startup monthly
-            assert sub.credits == 101_000
-            events = db.query(PaymentWebhookEvent).filter_by(provider_event_id=webhook_id).all()
-            assert len(events) == 1
-
     def test_razorpay_webhook_processes_once_and_deduplicates_replay(self, isolated_api):
         tc = isolated_api["client"]
         uid = isolated_api["uid"]
@@ -944,6 +1070,8 @@ class TestPaymentWebhooksIdempotency:
                 "payment": {
                     "entity": {
                         "id": "pay_rzp_999",
+                        "amount": 99900,
+                        "currency": "INR",
                         "order_id": "order_rzp_123",
                         "notes": {"user_id": uid, "tier": "indie"},
                     }
@@ -1099,6 +1227,18 @@ class TestPaymentWebhooksIdempotency:
             )
         assert res_status.status_code == 400
 
+        mock_rzp.payment.fetch.side_effect = TimeoutError()
+        with patch.object(app_module, "PAYMENTS_ENABLED", True), patch.object(app_module, "razorpay_client", mock_rzp):
+            unavailable = tc.post("/api/user/verify-payment", json={
+                "razorpay_order_id": "order_rzp_verify_1",
+                "razorpay_payment_id": "pay_123",
+                "razorpay_signature": "sig_123",
+            })
+        assert unavailable.status_code == 502
+        with SessionCls() as db:
+            assert db.get(PaymentOrder, "order_rzp_verify_1").status == "created"
+            assert db.get(UserSubscription, uid).credits == 1000
+
 
 class TestNotificationsGitHubAndAuditReports:
     """Test notification SSRF protection, digest delivery, GitHub PR validation, and HTML report escaping."""
@@ -1194,7 +1334,8 @@ class TestNotificationsGitHubAndAuditReports:
         posted_json = mock_http_client.post.call_args.kwargs["json"]
         assert "Tuff Drift Digest" in posted_json["text"]
 
-    def test_github_pr_validation_and_success(self, isolated_api):
+    def test_github_pr_validation_and_success(self, startup_api):
+        isolated_api = startup_api
         tc = isolated_api["client"]
 
         # Invalid repo format
@@ -1291,7 +1432,8 @@ class TestNotificationsGitHubAndAuditReports:
         assert ok_body["pr_number"] == 42
         assert ok_body["pr_url"] == "https://github.com/acme/infra/pull/42"
 
-    def test_audit_report_html_escapes_untrusted_fields(self, isolated_api):
+    def test_audit_report_html_escapes_untrusted_fields(self, startup_api):
+        isolated_api = startup_api
         tc = isolated_api["client"]
         uid = isolated_api["uid"]
         SessionCls = isolated_api["session_cls"]
@@ -1482,7 +1624,8 @@ class TestNotificationsGitHubAndAuditReports:
         assert "Resolved: 1" in posted_json["text"]
         assert "Monthly waste delta: $-40.00" in posted_json["text"]
 
-    def test_audit_report_with_account_alias_and_default_fallback(self, isolated_api):
+    def test_audit_report_with_account_alias_and_default_fallback(self, startup_api):
+        isolated_api = startup_api
         tc = isolated_api["client"]
         uid = isolated_api["uid"]
         SessionCls = isolated_api["session_cls"]
@@ -1501,6 +1644,7 @@ class TestNotificationsGitHubAndAuditReports:
             db.add(
                 InfrastructureLog(
                     scan_id="scan-alias-1",
+                    role_arn="arn:aws:iam::123456789012:role/AliasRole",
                     user_id=uid,
                     region="us-east-1",
                     findings=[
@@ -1547,3 +1691,26 @@ class TestNotificationsGitHubAndAuditReports:
         assert html_res.status_code == 200
         assert "<script>" not in html_res.text
         assert "&lt;script&gt;alert(&quot;alias&quot;)&lt;/script&gt;" in html_res.text
+
+
+def test_scheduled_scan_requires_paid_role_and_uses_no_ai(isolated_api):
+    from scheduled_scan import run_scheduled_scan
+
+    uid = isolated_api["uid"]
+    with isolated_api["session_cls"]() as db:
+        user = UserSubscription(user_id=uid, subscription_tier="free")
+        db.add(user)
+        db.commit()
+        with pytest.raises(ValueError, match="paid"):
+            run_scheduled_scan(db, uid)
+        user.subscription_tier = "indie"
+        db.commit()
+        with pytest.raises(ValueError, match="default AWS role"):
+            run_scheduled_scan(db, uid)
+        role = "arn:aws:iam::123456789012:role/Scheduled"
+        db.add(AwsConnection(user_id=uid, role_arn=role, external_id="timer", is_default=True))
+        db.commit()
+        with patch("app._scan_region", return_value=[]), patch("app._scan_global_resources", return_value=[]):
+            scan_id = run_scheduled_scan(db, uid, send_digest=True)
+        assert db.query(InfrastructureLog).filter_by(scan_id=scan_id).one().role_arn == role
+        assert not user.ai_used

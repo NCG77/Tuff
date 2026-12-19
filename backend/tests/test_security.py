@@ -26,10 +26,26 @@ from security import (
     is_trusted_sns_url,
     SlidingWindowLimiter,
     validate_startup_security,
-    verify_dodo_webhook_signature,
     verify_mcp_bearer_token,
     verify_razorpay_webhook_signature,
 )
+
+
+@pytest.mark.parametrize("error, expected", [
+    (security.TransportError("offline"), 503),
+    (ValueError("expired"), 401),
+])
+def test_firebase_verification_failure_status(error, expected, monkeypatch):
+    monkeypatch.setattr(security, "FIREBASE_PROJECT_ID", "test-project")
+    monkeypatch.setattr(security, "_firebase_admin_ready", True)
+    credentials = security.HTTPAuthorizationCredentials(scheme="Bearer", credentials="test-failure")
+    with (
+        patch.object(security.firebase_auth, "verify_id_token", side_effect=RuntimeError("no ADC")),
+        patch.object(security, "_verify_with_google_certs", side_effect=error),
+        pytest.raises(security.HTTPException) as rejected,
+    ):
+        security.get_current_user(credentials)
+    assert rejected.value.status_code == expected
 
 
 def _encrypt_for_test(plaintext: str, key_bytes: bytes) -> str:
@@ -142,55 +158,6 @@ class TestSlidingWindowLimiter:
 
 
 class TestPaymentWebhookSignatures:
-    """Test Dodo Standard Webhooks and Razorpay HMAC-SHA256 signature verification."""
-
-    def test_verify_dodo_webhook_signature_whsec_valid_and_invalid(self):
-        raw_secret = b"super_secret_dodo_signing_key_32b"
-        secret = "whsec_" + base64.b64encode(raw_secret).decode("ascii")
-        payload = b'{"type":"payment.succeeded","data":{"id":"pay_1"}}'
-        webhook_id = "msg_12345"
-        ts = str(int(time.time()))
-
-        signed_content = f"{webhook_id}.{ts}.{payload.decode('utf-8')}".encode("utf-8")
-        expected_b64 = base64.b64encode(
-            hmac.new(raw_secret, signed_content, hashlib.sha256).digest()
-        ).decode("ascii")
-
-        assert verify_dodo_webhook_signature(
-            payload, webhook_id, ts, f"v1,{expected_b64}", secret
-        ) is True
-
-        # Multiple space-separated signatures (key rotation)
-        assert verify_dodo_webhook_signature(
-            payload, webhook_id, ts, f"v1,invalid== v1,{expected_b64}", secret
-        ) is True
-
-        # Wrong signature rejected
-        assert verify_dodo_webhook_signature(
-            payload, webhook_id, ts, "v1,wrongsig==", secret
-        ) is False
-
-        # Expired timestamp rejected
-        stale_ts = str(int(time.time()) - 1000)
-        assert verify_dodo_webhook_signature(
-            payload, webhook_id, stale_ts, f"v1,{expected_b64}", secret, tolerance_seconds=300
-        ) is False
-
-        # Missing fields rejected
-        assert verify_dodo_webhook_signature(payload, "", ts, f"v1,{expected_b64}", secret) is False
-
-    def test_verify_dodo_webhook_signature_raw_secret(self):
-        secret = "plain-webhook-secret"
-        payload = b'{"event":"test"}'
-        webhook_id = "msg_raw_1"
-        ts = str(int(time.time()))
-        signed_content = f"{webhook_id}.{ts}.{payload.decode('utf-8')}".encode("utf-8")
-        sig = base64.b64encode(
-            hmac.new(secret.encode("utf-8"), signed_content, hashlib.sha256).digest()
-        ).decode("ascii")
-
-        assert verify_dodo_webhook_signature(payload, webhook_id, ts, f"v1,{sig}", secret) is True
-
     def test_verify_razorpay_webhook_signature(self):
         secret = "rzp_live_webhook_secret"
         payload = b'{"event":"payment.captured"}'

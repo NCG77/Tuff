@@ -34,7 +34,6 @@ cp .env.example .env.local
 **Required & Key Variables:**
 - `NEXT_PUBLIC_API_URL` - Backend API URL (default: `http://localhost:8000`)
 - `NEXT_PUBLIC_FIREBASE_API_KEY`, `NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN`, `NEXT_PUBLIC_FIREBASE_PROJECT_ID`, `NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET`, `NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID`, `NEXT_PUBLIC_FIREBASE_APP_ID` - Firebase web app config
-- `NEXT_PUBLIC_RAZORPAY_KEY_ID` - Razorpay publishable key ID starting with `rzp_live_` or `rzp_test_` (optional if India INR/UPI billing is unused; global USD billing uses backend-created Dodo Payments hosted checkouts). Never expose Razorpay secrets via `NEXT_PUBLIC_*` — `next.config.ts` fails the build if `NEXT_PUBLIC_RAZORPAY_KEY_SECRET`, `NEXT_PUBLIC_RAZORPAY_WEBHOOK_SECRET`, or `NEXT_PUBLIC_RAZORPAY_SECRET` is set, or if a non-empty `NEXT_PUBLIC_RAZORPAY_KEY_ID` lacks an `rzp_live_` / `rzp_test_` prefix.
 
 > **Zero-Custody AWS Onboarding:** Tuff connects to AWS using Cross-Account IAM Roles (`sts:AssumeRole` + server-generated per-tenant `ExternalId`) over HTTPS. Client-side symmetric encryption (`NEXT_PUBLIC_ENCRYPTION_KEY`) has been completely removed so no static AWS credentials are ever stored in the browser bundle or browser storage.
 
@@ -87,12 +86,8 @@ cp .env.example .env
 - `TUFF_CFN_TEMPLATE_URL` - Optional hosted S3 URL for the AWS CloudFormation Quick-Create onboarding template. Required (alongside a valid `TUFF_AWS_ACCOUNT_ID`) for `GET /api/aws/onboarding` to set `onboarding_configured: true` and populate `quick_create_url`; otherwise `quick_create_url` is `""`.
 - `TUFF_ALLOW_LIVE_DESTRUCTIVE` - Safety gate for live destructive remediations (`false` by default; see [Safety Gates](#live-destructive-remediation-gate-tuff_allow_live_destructive))
 - `GROQ_API_KEY` / `OPENROUTER_API_KEY` - AI provider key(s) for ZDR AI insights (`GROQ_API_KEY` alone is enough for local/dev; OpenRouter requests enforce `provider: {"zdr": true, "data_collection": "deny"}`)
-- `DODO_PAYMENTS_API_KEY` - API key for global USD Merchant-of-Record billing via Dodo Payments
-- `DODO_PAYMENTS_BASE_URL` - Optional Dodo API base URL override (defaults to `https://test.dodopayments.com` when `ENVIRONMENT!=production` and `https://live.dodopayments.com` when `ENVIRONMENT=production`)
-- `DODO_PAYMENTS_WEBHOOK_SECRET` - Standard Webhooks signing secret (`whsec_...` or raw secret) for `POST /api/webhooks/dodo`
-- `DODO_PRODUCT_ID_*` - Dodo product IDs per tier and billing cycle: `DODO_PRODUCT_ID_INDIE_MONTHLY`, `DODO_PRODUCT_ID_INDIE_YEARLY`, `DODO_PRODUCT_ID_STARTUP_MONTHLY`, `DODO_PRODUCT_ID_STARTUP_YEARLY`, `DODO_PRODUCT_ID_AGENCY_MONTHLY`, `DODO_PRODUCT_ID_AGENCY_YEARLY`
-- `RAZORPAY_KEY_ID` / `RAZORPAY_KEY_SECRET` - Optional Razorpay billing credentials for India INR/UPI checkout. `PAYMENTS_ENABLED` stays `false` if either value is missing/placeholder or if `RAZORPAY_KEY_ID` does not start with `rzp_live_` or `rzp_test_`. Startup fails unconditionally if `NEXT_PUBLIC_RAZORPAY_KEY_SECRET`, `NEXT_PUBLIC_RAZORPAY_WEBHOOK_SECRET`, or `NEXT_PUBLIC_RAZORPAY_SECRET` is set; in `ENVIRONMENT=production`, `validate_startup_security()` logs an error if keys are partially configured or lack a valid prefix, and warns on `rzp_test_*` keys or a missing/placeholder `RAZORPAY_WEBHOOK_SECRET`.
-- `RAZORPAY_WEBHOOK_SECRET` - HMAC-SHA256 webhook secret for `POST /api/webhooks/razorpay` (placeholder values are rejected with HTTP `503`)
+- `RAZORPAY_KEY_ID` / `RAZORPAY_KEY_SECRET` - Backend credentials for both USD and INR subscriptions. Only non-placeholder credentials with an `rzp_live_` or `rzp_test_` key ID and a configured webhook secret enable checkout. Server startup and frontend builds reject client-exposed Razorpay secrets.
+- `RAZORPAY_WEBHOOK_SECRET` - HMAC-SHA256 webhook secret for `POST /api/webhooks/razorpay`
 - `TUFF_MCP_ALLOW_WRITE` - MCP server mutation gate (`false` by default; `true` or `--allow-write` required for live MCP remediations)
 - `TUFF_MCP_BEARER_TOKEN` - Shared bearer token for MCP `streamable-http` transport (alternative to Firebase ID tokens; optionally pair with `TUFF_MCP_USER_ID`)
 - `ENCRYPTION_KEY` - Optional/legacy backend-only 16+ character AES key if local dev key-based fallback is used on `/api/analyze` or `/api/execute` (not required for startup and no longer paired with `NEXT_PUBLIC_ENCRYPTION_KEY`)
@@ -193,16 +188,15 @@ python apply_rls.py --revert
 
 ## Billing Webhooks & Safety Gates
 
-### Dodo Payments & Razorpay Webhooks
-Tuff uses server-to-server webhooks with idempotent event logging in the `payment_webhook_events` table (`provider_event_id` unique constraint) to avoid duplicate credit grants:
+### Razorpay subscriptions
 
-- **Dodo Payments (`POST /api/webhooks/dodo`):**
-  - Verifies Standard Webhooks headers (`webhook-id`, `webhook-timestamp` with ±300s tolerance, and `webhook-signature` `v1,<base64>` HMAC-SHA256) against `DODO_PAYMENTS_WEBHOOK_SECRET` (supports `whsec_`-prefixed base64 secrets or raw UTF-8 secrets).
-  - Processes `payment.succeeded`, `subscription.active`, `subscription.renewed`, `checkout.completed`, and `checkout.session.completed` events using `metadata.user_id`, `metadata.plan_tier`, and `metadata.billing_cycle`.
-  - Configure `DODO_PAYMENTS_API_KEY`, `DODO_PAYMENTS_WEBHOOK_SECRET`, the `DODO_PRODUCT_ID_<TIER>_<CYCLE>` variables, and optionally `DODO_PAYMENTS_BASE_URL` in `backend/.env`.
-- **Razorpay (`POST /api/webhooks/razorpay`):**
-  - Verifies the `x-razorpay-signature` header using HMAC-SHA256 over the raw request body against `RAZORPAY_WEBHOOK_SECRET` (returns HTTP `503` if unset or a placeholder value).
-  - Handles `payment.captured` and `order.paid` events with row-level locking (`FOR UPDATE`) on `payment_orders` so an order is never credited twice across client verification and webhook delivery, and cross-checks `amount` and `currency` against the server-side `PaymentOrder` before granting credits or tier upgrades (mismatches return `{"status": "ignored", "event_id": "..."}` without fulfilling the order).
+1. Enable Subscriptions and request international card activation for USD. Use a separate database and API credentials for test and live modes.
+2. Configure all three `RAZORPAY_*` values from `backend/.env.example` in the backend. Generate a separate random webhook secret. The frontend gets the public key ID from authenticated checkout. Keep both secrets server-side.
+3. In the same dashboard mode, register `https://YOUR-API-HOST/api/webhooks/razorpay` with that webhook secret. Subscribe to all subscription events, especially `subscription.charged`, `subscription.activated`, `subscription.pending`, `subscription.halted`, `subscription.paused`, `subscription.resumed`, `subscription.cancelled` and `subscription.completed`. Use a public HTTPS tunnel for local test delivery. Keep order.paid and payment.captured for outstanding legacy orders.
+4. Restart the backend with schema creation permissions. It adds billing columns and caches plans in `razorpay_plans`. A plan is created on first checkout for each tier, cycle, currency, amount and key ID. No manual plan IDs are required.
+5. Test both currencies and cycles, verify webhook delivery and cancel from Manage billing. Checkout expires after 30 minutes. Subscriptions run for up to 120 monthly or 10 yearly charges. The signed callback and webhooks reconcile Razorpay's paid count under a row lock. Access lasts through the paid period. Plan changes require waiting until the previous subscription ends.
+
+Review existing external subscriptions before cutover. Existing mandates cannot be transferred by changing code. Coordinate cancellation and reauthorization to avoid duplicate charges, and review legacy paid accounts without expiry dates. Review international tax and invoicing responsibilities before going live.
 
 ### Live Destructive Remediation Gate (`TUFF_ALLOW_LIVE_DESTRUCTIVE`)
 - In `backend/app.py`, destructive actions (`delete_instance`, `delete_volume`, `delete_vpc`, `delete_rds`, `delete_nat_gateway`) are gated behind `TUFF_ALLOW_LIVE_DESTRUCTIVE` (defaults to `false`).
@@ -219,14 +213,14 @@ Tuff uses server-to-server webhooks with idempotent event logging in the `paymen
 ### Vercel (Recommended for Frontend)
 1. Push your code to GitHub
 2. Connect your repository to Vercel
-3. Add environment variables in Vercel settings (`NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_FIREBASE_*`, `NEXT_PUBLIC_RAZORPAY_KEY_ID`) for **Production** (and **Preview** if you want live auth/API access on preview URLs)
+3. Add environment variables in Vercel settings (`NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_FIREBASE_*`) for **Production** (and **Preview** if you want live auth/API access on preview URLs)
 4. Deploy
 
 *Preview Build Behavior:* If `NEXT_PUBLIC_FIREBASE_API_KEY` or `NEXT_PUBLIC_FIREBASE_PROJECT_ID` is omitted in a Vercel Preview environment (such as automated Dependabot PR previews), `app/lib/firebase.ts` skips Firebase initialization (`app = null`, `auth = null`) and `AuthProvider` (`app/context/AuthContext.tsx`) resolves `loading = false` with `user = null` so Next.js prerendering succeeds instead of failing with `auth/invalid-api-key`. Interactive sign-in remains unavailable until Firebase config variables are present.
 
 ### Render / Backend Hosting
 1. Create a Web Service pointing to `backend/` (start command: `uvicorn app:app --host 0.0.0.0 --port $PORT`)
-2. Set `DATABASE_URL` (your Neon connection string with `?sslmode=require`), `ENVIRONMENT=production`, `FIREBASE_PROJECT_ID`, `TUFF_AWS_ACCOUNT_ID`, `TUFF_ALLOW_LIVE_DESTRUCTIVE=false`, `FRONTEND_URL` (exact comma-separated frontend origin(s), no wildcards), AI provider key (`GROQ_API_KEY` / `OPENROUTER_API_KEY`), and billing secrets (`DODO_PAYMENTS_*`, `RAZORPAY_*`)
+2. Set `DATABASE_URL` (your Neon connection string with `?sslmode=require`), `ENVIRONMENT=production`, `FIREBASE_PROJECT_ID`, `TUFF_AWS_ACCOUNT_ID`, `TUFF_ALLOW_LIVE_DESTRUCTIVE=false`, `FRONTEND_URL` (exact comma-separated frontend origin(s), no wildcards), AI provider key (`GROQ_API_KEY` / `OPENROUTER_API_KEY`), and billing secrets (`RAZORPAY_*`)
 3. Deploy and verify `GET /api/health`
 
 ### Docker
@@ -323,3 +317,14 @@ No hardcoded URLs in component code!
 - [FastAPI Deployment](https://fastapi.tiangolo.com/deployment/)
 - [Vercel Configuration](https://vercel.com/docs)
 - [Environment Variables Best Practices](https://12factor.net/config)
+
+
+### Scheduled scans
+
+For an opted-in paid workspace, schedule the following command from the repository root on the backend host using its Python environment. Replace `USER_UID` with the owner’s Firebase UID.
+
+```sh
+python backend/scheduled_scan.py --user-id USER_UID --digest
+```
+
+Use cron expression `0 6 * * *` for daily scans or `0 6 * * 1` for Mondays at 06:00 in the scheduler’s timezone. Configure one job per owner with overlapping runs disabled. The job reads the default role and region at start and runs with AI off. Omit `--digest` to save the scan without notifying enabled channels.

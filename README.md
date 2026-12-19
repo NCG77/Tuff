@@ -25,14 +25,14 @@ Tuff connects to your AWS environment via short-lived cross-account IAM roles (`
 
 ## 💳 Pricing (2026 Plans)
 
-Global USD billing is powered by **Dodo Payments (Merchant of Record)** and India INR/UPI billing by **Razorpay**:
+Razorpay handles monthly and yearly subscriptions in USD and INR.
 
 | Plan | USD (Monthly / Yearly) | INR (Monthly / Yearly) | Highlights |
 | --- | --- | --- | --- |
 | **Free / Local MCP** | `$0` | `₹0` | 1 AWS account, manual scans across 12 AWS services, 15 AI explanations/mo, CLI & Terraform Fix-as-a-PR diffs, unlimited local `uvx tuff-mcp` |
-| **Indie / Builder** | `$19/mo` · `$190/yr` | `₹999/mo` · `₹9,999/yr` | Up to 3 AWS accounts, daily automated scans, Slack & Discord waste alerts, unlimited ZDR AI analysis, 90-day history |
-| **Startup / Team** | `$49/mo` · `$490/yr` | `₹2,999/mo` · `₹29,999/yr` | Up to 10 AWS accounts, 5 team seats, GitHub Fix-as-a-PR automation, CloudTrail least-privilege IAM + Access Analyzer, 1-year audit trail |
-| **Agency / Consultant** | `$129/mo` · `$1,290/yr` | `₹7,999/mo` · `₹79,999/yr` | Up to 25 client AWS accounts, client-isolated workspaces (RLS), white-label Agency PDF/HTML/Markdown audit reports, everything in Startup |
+| **Indie / Builder** | `$19/mo` · `$190/yr` | `₹999/mo` · `₹9,999/yr` | Up to 3 AWS accounts, scheduled scans via cron, Slack & Discord waste alerts, 10,000 AI explanations per month |
+| **Startup / Team** | `$49/mo` · `$490/yr` | `₹2,999/mo` · `₹29,999/yr` | Up to 10 AWS accounts, 50,000 AI explanations per month, GitHub Fix-as-a-PR automation, CloudTrail least-privilege IAM + Access Analyzer, branded audit exports |
+| **Agency / Consultant** | `$129/mo` · `$1,290/yr` | `₹7,999/mo` · `₹79,999/yr` | Up to 25 client AWS accounts, 200,000 AI explanations per month, branded HTML/JSON/Markdown reports, everything in Startup |
 
 ## 🚀 Quick Start
 
@@ -49,7 +49,7 @@ uvicorn app:app --reload
 
 ### 2. Frontend Setup
 ```bash
-cp .env.example .env.local # Configure NEXT_PUBLIC_API_URL, Firebase credentials, & optional Razorpay key
+cp .env.example .env.local # Configure NEXT_PUBLIC_API_URL, Firebase credentials
 npm install
 npm run dev
 ```
@@ -76,12 +76,12 @@ TUFF_MCP_BEARER_TOKEN="your-secret-token" uvx --from ./backend tuff-mcp --transp
 - **Frontend:** Next.js, React, TypeScript, Tailwind CSS, Firebase Auth
 - **Backend:** Python 3.11+, FastAPI, PostgreSQL (Neon Serverless PostgreSQL with Row-Level Security & local SQLite fallback), SQLAlchemy
 - **Cloud & Security:** AWS SDK (Boto3 STS `AssumeRole`, CloudTrail, IAM Access Analyzer), Zero Data Retention AI (OpenRouter ZDR / Groq ZDR)
-- **Billing:** Dodo Payments (Global USD MoR) & Razorpay (India INR/UPI)
+- **Billing:** Razorpay Subscriptions (USD and INR)
 - **Tooling & CI:** `uv` / `uvx` (`backend/pyproject.toml`), Neon CLI config (`neon.ts`), GitHub Actions (`.github/workflows/ci.yml`)
 
 ## Documentation
 
-- [SETUP.md](SETUP.md) — Production deployment, environment variables, Dodo/Razorpay webhooks, `TUFF_ALLOW_LIVE_DESTRUCTIVE`, and PostgreSQL RLS setup
+- [SETUP.md](SETUP.md) — Production deployment, environment variables, Razorpay webhooks, `TUFF_ALLOW_LIVE_DESTRUCTIVE`, and PostgreSQL RLS setup
 - [MCP_SETUP.md](MCP_SETUP.md) — `uvx tuff-mcp` (`backend/pyproject.toml`), `--allow-write` gate, `ToolAnnotations`, and Bearer-authenticated `streamable-http` transport
 - [docs/API.md](docs/API.md) — FastAPI REST endpoint schemas, auth headers, response payloads, error codes, and cURL examples
 

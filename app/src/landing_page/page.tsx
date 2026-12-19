@@ -394,8 +394,8 @@ export default function LandingPage() {
               <div className="phase-title">Ingestion</div>
               <div className="phase-desc">
                 Zero-custody sts:AssumeRole with per-tenant ExternalId runs read-only boto3 calls
-                across 10 AWS services &amp; resources (EC2, EBS, S3, VPC, RDS, NAT Gateways,
-                Elastic IPs, Snapshots, ELB, CloudWatch Logs).
+                across 12 AWS services &amp; resources (EC2, EBS, S3, VPC, RDS, NAT Gateways,
+                Elastic IPs, Snapshots, ELB, CloudWatch Logs, security groups, and AI endpoints).
               </div>
             </div>
             <div className="phase">

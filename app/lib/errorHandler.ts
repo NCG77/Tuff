@@ -33,7 +33,7 @@ export function getAuthErrorMessage(error: unknown): string {
     'auth/popup-blocked': 'Popup blocked. Please allow popups and try again.',
     'auth/popup-closed-by-user': 'Sign-in cancelled. Please try again.',
     'auth/cancelled-popup-request': 'Sign-in cancelled. Please try again.',
-    'auth/unauthorized-domain': 'This domain is not authorised for sign-in. Add it in your Firebase console.',
+    'auth/unauthorized-domain': 'Google sign-in is unavailable on this domain. Use email and password if enabled for your account, or open the deployed site.',
 
     'auth/network-request-failed': 'Network connection error. Please check your internet and try again.',
     'auth/invalid-api-key': 'Sign-in is misconfigured. Please contact support.',

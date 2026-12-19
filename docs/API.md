@@ -13,7 +13,6 @@ Content-Type: application/json
 ```
 
 Webhook endpoints use provider-specific signature or secret headers instead of Firebase Bearer auth:
-- `POST /api/webhooks/dodo`: `webhook-id`, `webhook-timestamp`, `webhook-signature`
 - `POST /api/webhooks/razorpay`: `x-razorpay-signature` (and optional `x-razorpay-event-id`)
 - `POST /api/webhooks/aws`: `X-Tuff-Webhook-Secret`
 
@@ -41,7 +40,6 @@ Unauthenticated service health check.
   "version": "1.0.0",
   "ai_configured": true,
   "payments_configured": true,
-  "dodo_configured": true,
   "live_destructive_enabled": false
 }
 ```
@@ -78,6 +76,10 @@ Provisions a `free` tier profile (`1000` initial credits) on first sign-in or re
   "aws_accounts_count": 0
 }
 ```
+
+The profile includes `ai_remaining` for the current UTC calendar month. Each successful AI explanation uses one allowance. Deferred findings still receive rule-based analysis. Once the allowance is exhausted, AI scans return HTTP 402 and `use_ai=false` remains available. The legacy credits balance is separate from this allowance.
+
+GitHub PR creation, audit exports and CloudTrail IAM synthesis return HTTP 402 (`TUFF_FEATURE_REQUIRES_UPGRADE`) without the corresponding entitlement. Production scans require saved IAM roles.
 
 **`TIER_ENTITLEMENTS` by Plan Tier:**
 | Tier | `max_aws_accounts` | `ai_explanations_per_month` | `github_pr` | `audit_reports` | `cloudtrail_iam` |
@@ -121,7 +123,7 @@ Generates or returns the caller's unique `ExternalId`, CloudFormation YAML templ
   "connections": []
 }
 ```
-- `onboarding_configured` is `true` only when `TUFF_CFN_TEMPLATE_URL` is set **and** `TUFF_AWS_ACCOUNT_ID` is a valid non-placeholder 12-digit AWS account ID (not `"000000000000"`).
+- `onboarding_configured` is `true` only when `TUFF_CFN_TEMPLATE_URL` is an HTTPS URL **and** `TUFF_AWS_ACCOUNT_ID` is a valid non-placeholder 12-digit AWS account ID (not `"000000000000"`).
 - When `onboarding_configured` is `false`, `quick_create_url` is `""`.
 - When `TUFF_AWS_ACCOUNT_ID` is missing, non-12-digit, or `"000000000000"`, `tuff_aws_account_id` is returned as `""`.
 
@@ -211,7 +213,7 @@ Runs regional and global AWS scanners across 12 AWS service scopes: EC2, EBS, S3
 
 **Errors:**
 - `400` — Missing/invalid AWS credentials, fatal AWS auth error (fails fast across `region: "all"`), or all regions unreadable. Returns sanitized plain-English copy; stored failure `error_message` values are secret-redacted.
-- `402` — `{"code": "TUFF_CREDITS_EXHAUSTED", "message": "..."}` when a `free` tier user runs `use_ai=true` with `< 100` credits.
+- `402` — `{"code": "TUFF_CREDITS_EXHAUSTED", "message": "..."}` when a user requests AI after reaching their monthly tier allowance. Deterministic scans remain available.
 - `503` — `use_ai=true` when neither `OPENROUTER_API_KEY` nor `GROQ_API_KEY` is configured.
 
 ```bash
@@ -247,7 +249,7 @@ Validates (`dry_run: true`) or executes (`dry_run: false`) a remediation action 
 - `502` — AWS API error or pre-flight validation failure (returns sanitized plain-English copy; RDS deletion-protection errors return user guidance, and stored `result.error` values are secret-redacted).
 
 ### `GET /api/scans/drift`
-Compares the caller's two most recent `completed` or `partial` `InfrastructureLog` scans to compute scan-over-scan security drift and monthly waste delta. Findings are matched by `(id/resource_id, type/res_type/resource_type)`; security drift counts new findings affecting S3, Security Groups, or IAM.
+Compares the active IAM role's two most recent `completed` or `partial` `InfrastructureLog` scans to compute scan-over-scan security drift and monthly waste delta. Findings are matched by `(id/resource_id, type/res_type/resource_type)`; security drift counts new findings affecting S3, Security Groups, or IAM.
 
 **Response (`200 OK`):**
 ```json
@@ -333,7 +335,7 @@ curl -X POST http://localhost:8000/api/integrations/notifications \
 Deletes a notification channel owned by the caller (`404` if not found).
 
 ### `POST /api/integrations/notifications/digest`
-Dispatches a summary of the caller's latest `InfrastructureLog` scan to all enabled notification channels. When at least two `completed`/`partial` scans exist (`has_comparison: true`), Slack and Discord payloads include the scan-over-scan drift summary (`new_findings_count`, `new_security_drift_count`, `resolved_findings_count`, and `waste_delta`).
+Dispatches a summary of the active role's latest completed or partial `InfrastructureLog` scan to all enabled notification channels. When at least two `completed`/`partial` scans exist (`has_comparison: true`), Slack and Discord payloads include the scan-over-scan drift summary (`new_findings_count`, `new_security_drift_count`, `resolved_findings_count`, and `waste_delta`).
 
 ### `POST /api/integrations/github/pr`
 Rate limit: `10` requests per `300s` per user.
@@ -368,6 +370,8 @@ Creates a branch from `base_branch`, appends/writes `terraform_diff` to `file_pa
 - `502` — Upstream GitHub API failure (mapped by `_humanize_github_error` for `401`, `403`, `404`, `422`, and other statuses without exposing raw responses).
 
 ### `GET /api/reports/audit`
+Reports, drift and digests use the saved default role. An alias customizes the report label only. Historical scans without a recorded role remain in user history and are excluded when a saved role is active.
+
 Exports the caller's latest scan in `json`, `markdown`, or white-label `html` format.
 
 **Query Parameters:**
@@ -384,21 +388,21 @@ curl -H "Authorization: Bearer $FIREBASE_TOKEN" \
 
 ## Billing & Webhooks
 
-### `POST /api/payments/dodo/checkout`
-Rate limit: `10` requests per `300s` per user.
+### `POST /api/subscriptions`
 
-Creates a Dodo Payments hosted USD checkout session for `plan_tier` (`"indie"`, `"startup"`, `"agency"`, `"pro"`) and `billing_cycle` (`"monthly"`, `"yearly"`).
+Authenticated checkout accepts `{"tier":"indie","plan":"monthly","currency":"USD"}`. Choose indie, startup or agency, monthly or yearly, USD or INR. Returns `subscription_id` and the public `key` for Razorpay Checkout. Matching unfinished checkouts are reused. Conflicting subscriptions return 409.
 
-### `POST /api/webhooks/dodo`
-Verifies Standard Webhooks (`webhook-id`, `webhook-timestamp`, `webhook-signature`) against `DODO_PAYMENTS_WEBHOOK_SECRET` and idempotently fulfills `payment.succeeded`, `subscription.active`, `subscription.renewed`, `checkout.completed`, and `checkout.session.completed`.
+### `POST /api/user/verify-payment`
 
-### `POST /api/user/credits/buy` & `POST /api/user/verify-payment`
-Creates and verifies INR/UPI Razorpay orders (`plan`: `"monthly" | "yearly"`, `tier`: `"indie" | "startup" | "agency" | "pro"`). Both endpoints require `PAYMENTS_ENABLED` (`RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET` set to non-placeholder values, with `RAZORPAY_KEY_ID` starting with `rzp_live_` or `rzp_test_`).
+Send the Razorpay callback fields `razorpay_subscription_id`, `razorpay_payment_id` and `razorpay_signature`. A confirmed charge returns the user's tier and credits. A 202 response means payment is pending.
 
-`POST /api/user/verify-payment` verifies the Razorpay signature and fetches the payment from Razorpay to cross-check `amount >= order.amount`, `order_id == order.order_id`, `currency` (when present, matching `order.currency`, default `"INR"`), and `status` (when present, `"captured"` or `"authorized"`). Mismatches return `400` (`"Payment does not match the order."`).
+### `GET /api/subscriptions` and `POST /api/subscriptions/cancel`
+
+Check status and paid-through time or request cancellation. Active subscriptions cancel at cycle end. Unfinished checkouts cancel immediately.
 
 ### `POST /api/webhooks/razorpay`
-Verifies `x-razorpay-signature` against `RAZORPAY_WEBHOOK_SECRET` (returns `503` if missing or a placeholder value) and idempotently fulfills `payment.captured` and `order.paid`. Before upgrading the user's tier or granting credits, cross-checks the event's `amount` (`payment.entity.amount`, falling back to `order.entity.amount_paid` / `order.entity.amount`) `>= order.amount` and `currency` (when present, matching `order.currency`, default `"INR"`). Mismatches (or non-numeric amounts) are recorded for idempotency and return `200` with `{"status": "ignored", "event_id": "<id>"}` without fulfilling the order.
+
+Verifies the raw body signature. Subscription events reconcile the locally bound subscription against Razorpay. Paid cycles grant credits once, including when callbacks and webhook retries overlap. Legacy order verification remains available for open orders. The API checks payment amount, currency, order ID and capture status before fulfillment.
 
 ### `POST /api/webhooks/aws`
 Requires `X-Tuff-Webhook-Secret` matching `AWS_WEBHOOK_SECRET` and query param `user_id`. Confirms trusted AWS SNS subscriptions (`https://sns.*.amazonaws.com`) and prunes findings for deleted EC2/EBS/RDS/S3/VPC resources.

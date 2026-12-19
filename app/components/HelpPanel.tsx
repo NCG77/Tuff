@@ -48,8 +48,8 @@ export default function HelpPanel({ onUpgradeClick }: { onUpgradeClick: () => vo
               </li>
               <li>
                 <strong>Review Read-Only Default Permissions:</strong> The default stack attaches
-                read-only permissions across 10 AWS services &amp; resources (EC2, EBS, S3, VPC,
-                RDS, NAT Gateways, Elastic IPs, Snapshots, ELB, and CloudWatch Logs).
+                read-only permissions across 12 AWS services &amp; resources (EC2, EBS, S3, VPC,
+                RDS, NAT Gateways, Elastic IPs, Snapshots, ELB, CloudWatch Logs, security groups, and AI endpoints).
               </li>
               <li>
                 <strong>Paste the Role ARN:</strong> Once the CloudFormation stack finishes, copy
@@ -158,7 +158,7 @@ export default function HelpPanel({ onUpgradeClick }: { onUpgradeClick: () => vo
             <div className={styles.helpCard}>
               <h4 className={styles.helpCardTitle}>Cloud Overview &amp; ZDR AI</h4>
               <p className={styles.helpCardText}>
-                Review findings across 10 AWS services &amp; resources. AI explanations use
+                Review findings across 12 AWS services &amp; resources. AI explanations use
                 Zero Data Retention (ZDR) routing with pseudonymized IDs—or toggle No-AI mode for
                 purely deterministic output.
               </p>
@@ -192,8 +192,7 @@ export default function HelpPanel({ onUpgradeClick }: { onUpgradeClick: () => vo
 
           <div className={styles.helpBody}>
             <p>
-              Choose monthly or yearly billing (save ~17% yearly) in USD via Dodo Payments (Global
-              Merchant of Record) or INR via Razorpay (UPI &amp; cards):
+              Choose monthly or yearly billing (save ~17% yearly) in USD or INR via Razorpay. USD subscriptions use cards.
             </p>
             <ul>
               <li>
@@ -203,18 +202,17 @@ export default function HelpPanel({ onUpgradeClick }: { onUpgradeClick: () => vo
               </li>
               <li>
                 <strong>Indie / Builder ($19/mo · $190/yr | ₹999/mo · ₹9,999/yr):</strong> Up to 3
-                AWS accounts, daily automated scans, Slack/Discord alerts, unlimited ZDR AI
-                analysis, and 90-day history.
+                AWS accounts, scheduled scans via cron, Slack/Discord alerts, 10,000 AI explanations per month.
               </li>
               <li>
                 <strong>Startup / Team ($49/mo · $490/yr | ₹2,999/mo · ₹29,999/yr):</strong> Up to
-                10 AWS accounts, 5 team seats, GitHub Fix-as-a-PR, CloudTrail least-privilege IAM +
-                Access Analyzer, and 1-year audit trail.
+                10 AWS accounts, 50,000 AI explanations per month, GitHub Fix-as-a-PR, CloudTrail least-privilege IAM +
+                Access Analyzer, and branded audit exports.
               </li>
               <li>
                 <strong>Agency / Consultant ($129/mo · $1,290/yr | ₹7,999/mo · ₹79,999/yr):</strong>{' '}
-                Up to 25 client AWS accounts, client-isolated workspaces, and white-label Agency PDF
-                audit reports.
+                Up to 25 client AWS accounts, 200,000 AI explanations per month, and branded
+                HTML, Markdown and JSON reports.
               </li>
             </ul>
           </div>

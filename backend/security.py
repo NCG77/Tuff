@@ -105,12 +105,7 @@ _CIPHERTEXT_PREFIX = "v2"
 _raw_encryption_key = os.getenv("ENCRYPTION_KEY", "").strip()
 
 if not _raw_encryption_key:
-    if IS_PRODUCTION:
-        logger.error("ENCRYPTION_KEY is not set. Credential decryption will fail.")
-    logger.warning(
-        "ENCRYPTION_KEY is not set; legacy encrypted credential decryption is disabled. "
-        "Prefer cross-account IAM roles (sts:AssumeRole) for AWS connections."
-    )
+    logger.debug("Legacy server-side credential decryption is disabled.")
     ENCRYPTION_KEY: Optional[bytes] = None
 else:
     if len(_raw_encryption_key) < 16:
@@ -201,6 +196,7 @@ except Exception as exc:  # pragma: no cover
         exc,
     )
 
+from google.auth.exceptions import TransportError  # noqa: E402
 from google.auth.transport import requests as google_requests  # noqa: E402
 from google.oauth2 import id_token as google_id_token  # noqa: E402
 
@@ -229,6 +225,10 @@ def _verify_with_google_certs(token: str) -> dict:
     return claims
 
 
+class VerificationUnavailable(ValueError):
+    """Firebase signing certificates could not be retrieved."""
+
+
 def _verify_firebase_token(token: str) -> dict:
     """Verify a Firebase ID token via cache, Admin SDK, or Google certs."""
     t0 = time.perf_counter()
@@ -242,7 +242,6 @@ def _verify_firebase_token(token: str) -> dict:
         return cached
 
     claims: Optional[dict] = None
-    failure: Optional[Exception] = None
     verify_path = "none"
 
     if _firebase_admin_ready:
@@ -251,16 +250,17 @@ def _verify_firebase_token(token: str) -> dict:
                 token, clock_skew_seconds=_CLOCK_SKEW_SECONDS
             )
             verify_path = "admin_sdk"
-        except Exception as exc:
-            failure = exc
+        except Exception:
+            logger.debug("Admin verification unavailable, trying Google certificates")
 
     if claims is None:
         try:
             claims = _verify_with_google_certs(token)
             verify_path = "google_certs"
+        except TransportError as exc:
+            raise VerificationUnavailable("Firebase certificates unavailable") from exc
         except Exception as exc:
-            failure = failure or exc
-            raise ValueError(f"Invalid ID token: {failure}") from exc
+            raise ValueError("Invalid ID token") from exc
 
     uid = claims.get("uid") or claims.get("user_id") or claims.get("sub")
     if not uid:
@@ -299,6 +299,12 @@ def get_current_user(
 
     try:
         return _verify_firebase_token(credentials.credentials)
+    except VerificationUnavailable as exc:
+        logger.warning("Unable to retrieve Firebase signing certificates")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Sign-in verification is temporarily unavailable. Please retry shortly.",
+        ) from exc
     except ValueError as exc:
         logger.info("Rejected request with invalid ID token: %s", exc)
         raise HTTPException(
@@ -381,64 +387,6 @@ def verify_webhook_secret(request: Request) -> None:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid webhook credentials.",
         )
-
-
-def verify_dodo_webhook_signature(
-    payload: bytes,
-    webhook_id: str,
-    webhook_timestamp: str,
-    webhook_signature: str,
-    secret: str,
-    tolerance_seconds: int = 300,
-) -> bool:
-    """Verify a Dodo Payments webhook using the Standard Webhooks specification."""
-    if (
-        payload is None
-        or not webhook_id
-        or not webhook_timestamp
-        or not webhook_signature
-        or not secret
-        or tolerance_seconds < 0
-    ):
-        return False
-
-    try:
-        ts = int(webhook_timestamp.strip())
-    except (TypeError, ValueError):
-        return False
-
-    if abs(time.time() - ts) > tolerance_seconds:
-        return False
-
-    try:
-        payload_text = payload.decode("utf-8")
-    except UnicodeDecodeError:
-        return False
-
-    if secret.startswith("whsec_"):
-        try:
-            key_bytes = base64.b64decode(secret[len("whsec_") :], validate=True)
-        except Exception:
-            return False
-    else:
-        key_bytes = secret.encode("utf-8")
-
-    if not key_bytes:
-        return False
-
-    signed_content = f"{webhook_id}.{webhook_timestamp}.{payload_text}".encode("utf-8")
-    expected_sig = base64.b64encode(
-        hmac.new(key_bytes, signed_content, hashlib.sha256).digest()
-    ).decode("ascii")
-
-    for part in webhook_signature.split():
-        if "," not in part:
-            continue
-        version, sig = part.split(",", 1)
-        if version == "v1" and hmac.compare_digest(sig, expected_sig):
-            return True
-
-    return False
 
 
 def verify_razorpay_webhook_signature(

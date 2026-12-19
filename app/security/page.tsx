@@ -133,8 +133,8 @@ const SUB_PROCESSORS: SubProcessor[] = [
     isolation: 'zdr: true, data_collection: "deny", plus pre-inference regex pseudonymization',
   },
   {
-    name: 'Dodo Payments & Razorpay',
-    role: 'Global MoR (USD) & India (INR/UPI) billing',
+    name: 'Razorpay',
+    role: 'International (USD) and Indian (INR) subscriptions',
     isolation: 'PCI-DSS compliant hosted checkouts; Tuff never touches card or UPI credentials',
   },
 ];
