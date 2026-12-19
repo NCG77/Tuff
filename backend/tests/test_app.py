@@ -343,13 +343,136 @@ class TestAwsOnboardingAndConnections:
         role_arn = "arn:aws:iam::123456789012:role/VerifyRole"
 
         with patch("app.AWSEngine") as mock_engine_cls:
-            mock_engine_cls.side_effect = RuntimeError("AccessDenied on AssumeRole")
+            mock_engine_cls.side_effect = RuntimeError("AccessDenied on AssumeRole arn:aws:iam::999888777666:user/secret")
             res = tc.post(
                 "/api/aws/connection",
                 json={"role_arn": role_arn, "region": "us-east-1", "verify": True},
             )
         assert res.status_code == 400
-        assert "Failed to verify IAM role assumption" in res.json()["detail"]
+        detail = res.json()["detail"]
+        assert "AWS didn't let Tuff connect" in detail
+        assert "999888777666" not in detail
+        assert "AssumeRole" not in detail
+        assert "AccessDenied" not in detail
+
+    def test_aws_onboarding_hides_placeholder_account_and_broken_quick_create_url(self, isolated_api):
+        tc = isolated_api["client"]
+
+        with patch.dict(os.environ, {"TUFF_CFN_TEMPLATE_URL": "", "TUFF_AWS_ACCOUNT_ID": "000000000000"}):
+            res = tc.get("/api/aws/onboarding")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["onboarding_configured"] is False
+        assert body["quick_create_url"] == ""
+        assert body["tuff_aws_account_id"] == ""
+
+        with patch.dict(
+            os.environ,
+            {
+                "TUFF_CFN_TEMPLATE_URL": "https://s3.amazonaws.com/tuff-templates/role.yaml",
+                "TUFF_AWS_ACCOUNT_ID": "123456789012",
+            },
+        ):
+            res_cfg = tc.get("/api/aws/onboarding")
+        assert res_cfg.status_code == 200
+        cfg = res_cfg.json()
+        assert cfg["onboarding_configured"] is True
+        assert cfg["tuff_aws_account_id"] == "123456789012"
+        assert "templateURL=" in cfg["quick_create_url"]
+
+    def test_aws_errors_are_human_friendly_and_redact_secrets(self, isolated_api):
+        from botocore.exceptions import ClientError, NoCredentialsError
+
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+
+        # Verify secret redactor masks key-like tokens and DB URIs
+        redacted = app_module._redact_secrets_in_text(
+            "Key AKIAIOSFODNN7EXAMPLE failed on postgresql://admin:supersecret@db.host/app"
+        )
+        assert "AKIAIOSFODNN7EXAMPLE" not in redacted
+        assert "supersecret" not in redacted
+        assert "[REDACTED]" in redacted
+
+        # Verify NoCredentialsError produces friendly setup copy without botocore class name
+        no_creds_msg = app_module._humanize_aws_error(NoCredentialsError(), action="verify")
+        assert "NoCredentialsError" not in no_creds_msg
+        assert "isn't finished being set up" in no_creds_msg
+
+        # Verify /api/analyze fails fast on fatal auth error in region="all"
+        with SessionCls() as db:
+            db.add(
+                AwsConnection(
+                    user_id=uid,
+                    external_id="ext-fatal-auth",
+                    role_arn="arn:aws:iam::123456789012:role/FatalAuthRole",
+                    region="us-east-1",
+                    is_default=True,
+                )
+            )
+            db.commit()
+
+        with patch("app._build_aws_engine") as mock_build:
+            mock_build.side_effect = NoCredentialsError()
+            res_analyze = tc.post("/api/analyze", json={"region": "all", "use_ai": False})
+        assert res_analyze.status_code == 400
+        assert "NoCredentialsError" not in res_analyze.json()["detail"]
+        assert "isn't finished being set up" in res_analyze.json()["detail"]
+
+        # Verify /api/iam/least-privilege does not leak raw AWS exceptions
+        client_err = ClientError(
+            {
+                "Error": {
+                    "Code": "AccessDenied",
+                    "Message": "User: arn:aws:iam::999888777666:user/internal is not authorized",
+                }
+            },
+            "LookupEvents",
+        )
+        with patch("app._build_aws_engine") as mock_build:
+            mock_engine = MagicMock()
+            mock_engine.generate_least_privilege_policy_from_cloudtrail.side_effect = client_err
+            mock_build.return_value = mock_engine
+            res_iam = tc.post(
+                "/api/iam/least-privilege",
+                json={"principal_name": "deploy-bot", "lookback_days": 7, "region": "us-east-1"},
+            )
+        assert res_iam.status_code == 502
+        iam_detail = res_iam.json()["detail"]
+        assert "999888777666" not in iam_detail
+        assert "AccessDenied" not in iam_detail
+        assert "doesn't have permission" in iam_detail
+
+        # Verify /api/execute does not leak raw AWS messages
+        with patch("app._build_aws_engine") as mock_build:
+            mock_engine = MagicMock(spec=app_module.AWSEngine)
+            mock_engine.assert_instance_stoppable.side_effect = client_err
+            mock_build.return_value = mock_engine
+            res_exec = tc.post(
+                "/api/execute",
+                json={
+                    "resource_id": "i-0123456789abcdef0",
+                    "action_type": "stop_instance",
+                    "region": "us-east-1",
+                },
+            )
+        assert res_exec.status_code == 502
+        exec_detail = res_exec.json()["detail"]
+        assert "999888777666" not in exec_detail
+        assert "arn:aws:iam" not in exec_detail
+
+        # Verify 422 validation errors do not echo pasted secrets
+        res_422 = tc.post(
+            "/api/execute",
+            json={
+                "resource_id": "i-0123456789abcdef0",
+                "action_type": "invalid_action_AKIAIOSFODNN7EXAMPLE",
+                "region": "us-east-1",
+            },
+        )
+        assert res_422.status_code == 422
+        assert "AKIAIOSFODNN7EXAMPLE" not in res_422.text
 
     def test_user_sync_and_bootstrap_include_entitlements_and_aws_accounts_count(self, isolated_api):
         tc = isolated_api["client"]
