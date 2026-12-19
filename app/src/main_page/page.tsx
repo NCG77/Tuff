@@ -24,7 +24,7 @@ import {
   Menu,
   X,
 } from "lucide-react";
-import { api, devLog, devError, extractErrorMessage, networkErrorMessage, isTuffCreditsExhausted, parseErrorDetail } from "@/app/lib/config";
+import { api, devLog, devError, extractErrorMessage, extractSafeErrorMessageFromBody, networkErrorMessage, isTuffCreditsExhausted, parseErrorDetail } from "@/app/lib/config";
 import {
   getDevSessionKeys,
   getPreferredRegion,
@@ -778,16 +778,13 @@ export default function MainPage() {
           setIsPricingModalOpen(true);
           return;
         }
-        let message = `Failed to scan ${resourceType} resources.`;
-        if (typeof detail === "string" && detail.trim()) {
-          message = detail;
-        } else if (detail && typeof detail === "object" && !Array.isArray(detail)) {
-          const nested = (detail as { message?: unknown }).message;
-          if (typeof nested === "string" && nested.trim()) message = nested;
-        } else if (bodyText.trim()) {
-          message = bodyText.slice(0, 300);
-        }
-        setError(message);
+        setError(
+          extractSafeErrorMessageFromBody(
+            response.status,
+            bodyText,
+            `We couldn't scan your ${resourceType} resources right now. Please try again.`,
+          ),
+        );
         return;
       }
 
@@ -936,7 +933,8 @@ export default function MainPage() {
       await logout();
       router.replace("/src/login_page");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not sign out.");
+      devError("Sign out failed", err);
+      setError("We couldn't sign you out right now. Please refresh the page and try again.");
     }
   };
 

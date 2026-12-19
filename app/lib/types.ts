@@ -55,6 +55,7 @@ export interface AwsConnectionItem {
 export interface AwsOnboardingData {
   external_id: string;
   tuff_aws_account_id: string;
+  onboarding_configured?: boolean;
   cloudformation_template: string;
   quick_create_url: string;
   connections: AwsConnectionItem[];

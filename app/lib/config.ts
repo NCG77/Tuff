@@ -48,8 +48,114 @@ export const devError = (message: string, error?: unknown) => {
   }
 };
 
+const TECHNICAL_LEAK_PATTERN =
+  /traceback|exception|sqlalchemy|psycopg|operationalerror|programmingerror|relation\s+"|column\s+"|syntax\s+error|<!doctype|<html\b|botocore|boto3|clienterror|nocredentialserror|partialcredentialserror|signaturedoesnotmatch|invalidclienttokenid|expiredtoken|unauthorizedoperation|endpointconnectionerror|connecttimeouterror|readtimeouterror|paramvalidationerror|assumerole|firebase_project_id|encryption_key|database_url|tuff_aws_account_id|tuff_cfn_template_url|razorpay_key_secret|dodo_payments|openrouter_api_key|groq_api_key|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b|\bsk-[A-Za-z0-9_\-]{20,}\b|postgres(?:ql)?:\/\/|arn:aws[a-z-]*:iam::\d{12}:/i;
+
 /**
- * Read the error message out of a failed response.
+ * Ensure an error string shown to non-technical users never exposes raw stack
+ * traces, internal env var names, database details, HTML pages, or secrets.
+ */
+export function sanitizeErrorText(raw: string, fallback: string): string {
+  const cleaned = (raw || '').trim();
+  if (!cleaned) return fallback;
+
+  // Map common technical AWS/auth failures to plain-English copy before dropping.
+  if (/nocredentialserror|partialcredentialserror|unable to locate credentials/i.test(cleaned)) {
+    return "Tuff's AWS connection service isn't finished being set up yet. Please try again later or contact support.";
+  }
+  if (/expiredtoken|invalidclienttokenid|signaturedoesnotmatch|invalidaccesskeyid|authfailure/i.test(cleaned)) {
+    return 'Your AWS sign-in details appear invalid or expired. Please check your connection and try again.';
+  }
+  if (/accessdenied|unauthorizedoperation|not authorized to perform/i.test(cleaned)) {
+    return "AWS didn't let Tuff perform this step. Double-check your AWS role permissions and External ID, then try again.";
+  }
+  if (/optinrequired|regiondisabledexception/i.test(cleaned)) {
+    return "That AWS region isn't turned on for your account yet. Pick another region or enable it in AWS.";
+  }
+  if (/endpointconnectionerror|connecttimeouterror|readtimeouterror/i.test(cleaned)) {
+    return "We couldn't reach AWS right now. Please check your connection and try again.";
+  }
+  if (/throttling|requestlimitexceeded|toomanyrequests/i.test(cleaned)) {
+    return 'AWS is temporarily busy. Please wait a minute and try again.';
+  }
+  if (/firebase_project_id|encryption_key|database_url/i.test(cleaned)) {
+    return 'This feature is temporarily unavailable while our service finishes setup. Please try again shortly.';
+  }
+
+  if (TECHNICAL_LEAK_PATTERN.test(cleaned)) {
+    return fallback;
+  }
+
+  // Reject raw JSON objects/arrays and overly long noisy dumps.
+  if ((cleaned.startsWith('{') && cleaned.endsWith('}')) || (cleaned.startsWith('[') && cleaned.endsWith(']'))) {
+    return fallback;
+  }
+
+  return cleaned.length > 260 ? fallback : cleaned;
+}
+
+/**
+ * Turn a failed HTTP response body (JSON or text) into safe, human-friendly copy.
+ */
+export function extractSafeErrorMessageFromBody(
+  status: number,
+  bodyText: string,
+  fallback: string,
+): string {
+  if (status === 401) {
+    return 'Your session has expired. Please sign in again.';
+  }
+  if (status === 429) {
+    const retryText = bodyText && /retry in \d+s/i.test(bodyText)
+      ? bodyText.match(/retry in \d+s/i)?.[0]
+      : null;
+    return retryText
+      ? `You're making requests a bit too quickly. Please ${retryText}.`
+      : 'Too many requests right now. Please wait a moment and try again.';
+  }
+
+  const trimmed = (bodyText || '').trim();
+  if (!trimmed) return fallback;
+
+  try {
+    const data = JSON.parse(trimmed);
+    const detail = data?.detail ?? data?.message;
+
+    if (typeof detail === 'string') {
+      return sanitizeErrorText(detail, fallback);
+    }
+    // Structured API errors: { code, message }
+    if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
+      const message = (detail as { message?: unknown }).message;
+      if (typeof message === 'string' && message.trim()) {
+        return sanitizeErrorText(message, fallback);
+      }
+    }
+    // FastAPI validation errors arrive as a list of field descriptors.
+    if (Array.isArray(detail)) {
+      const parts = detail
+        .map((item) => {
+          const rawField = Array.isArray(item?.loc) ? String(item.loc[item.loc.length - 1] ?? '') : '';
+          const label = rawField && !['body', 'query', 'path'].includes(rawField.toLowerCase())
+            ? rawField.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
+            : '';
+          const msg = typeof item?.msg === 'string' ? item.msg.replace(/^Value error,\s*/i, '') : '';
+          if (!msg) return '';
+          return label ? `${label}: ${msg}` : msg;
+        })
+        .filter(Boolean);
+      if (parts.length) {
+        return sanitizeErrorText(parts.join('; '), fallback);
+      }
+    }
+    return fallback;
+  } catch {
+    return status >= 500 ? fallback : sanitizeErrorText(trimmed, fallback);
+  }
+}
+
+/**
+ * Read a safe, human-friendly error message out of a failed response.
  *
  * Calling `response.json()` unconditionally throws when the body is not JSON,
  * which happens for gateway timeouts and proxy errors -- the parse error then
@@ -58,32 +164,7 @@ export const devError = (message: string, error?: unknown) => {
 export async function extractErrorMessage(response: Response, fallback: string): Promise<string> {
   try {
     const text = await response.text();
-    if (!text) return fallback;
-
-    try {
-      const data = JSON.parse(text);
-      const detail = data?.detail ?? data?.message;
-
-      if (typeof detail === 'string') return detail;
-      // Structured API errors: { code, message }
-      if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
-        const message = (detail as { message?: unknown }).message;
-        if (typeof message === 'string' && message.trim()) return message;
-      }
-      // FastAPI validation errors arrive as a list of field descriptors.
-      if (Array.isArray(detail)) {
-        const parts = detail
-          .map((item) => {
-            const field = Array.isArray(item?.loc) ? item.loc[item.loc.length - 1] : undefined;
-            return field ? `${field}: ${item?.msg}` : item?.msg;
-          })
-          .filter(Boolean);
-        if (parts.length) return parts.join('; ');
-      }
-      return fallback;
-    } catch {
-      return response.status >= 500 ? fallback : text.slice(0, 300);
-    }
+    return extractSafeErrorMessageFromBody(response.status, text, fallback);
   } catch {
     return fallback;
   }
@@ -149,5 +230,5 @@ export function parseErrorDetail(bodyText: string): unknown {
 
 /** Friendly copy for transport-level failures, where there is no response. */
 export function networkErrorMessage(): string {
-  return 'Could not reach the Tuff API. Check your connection and that the backend is running.';
+  return "We couldn't reach Tuff right now. Please check your internet connection and try again in a moment.";
 }

@@ -4,6 +4,7 @@ import {
   api,
   devLog,
   extractErrorMessage,
+  extractSafeErrorMessageFromBody,
   isTuffAccountLimitReached,
   isTuffCreditsExhausted,
   networkErrorMessage,
@@ -141,7 +142,7 @@ export default function AwsConnectForm({
         setError(
           await extractErrorMessage(
             res,
-            "Could not load Cross-Account IAM Role onboarding details.",
+            "We couldn't load your AWS setup details right now. Please try again.",
           ),
         );
         return null;
@@ -177,7 +178,7 @@ export default function AwsConnectForm({
           setError(
             await extractErrorMessage(
               res,
-              "Could not load Cross-Account IAM Role onboarding details.",
+              "We couldn't load your AWS setup details right now. Please try again.",
             ),
           );
           return;
@@ -233,16 +234,13 @@ export default function AwsConnectForm({
         onTokenLimit();
         return;
       }
-      let message = "Tuff could not analyse your AWS account.";
-      if (typeof detail === "string" && detail.trim()) {
-        message = detail;
-      } else if (detail && typeof detail === "object" && !Array.isArray(detail)) {
-        const nested = (detail as { message?: unknown }).message;
-        if (typeof nested === "string" && nested.trim()) message = nested;
-      } else if (bodyText.trim()) {
-        message = bodyText.slice(0, 300);
-      }
-      setError(message);
+      setError(
+        extractSafeErrorMessageFromBody(
+          response.status,
+          bodyText,
+          "We couldn't scan your AWS account right now. Double-check your connection and try again.",
+        ),
+      );
       return;
     }
 
@@ -312,27 +310,23 @@ export default function AwsConnectForm({
         const bodyText = await connRes.text();
         const detail = parseErrorDetail(bodyText);
         if (isTuffAccountLimitReached(connRes.status, detail)) {
-          const limitMessage =
-            typeof detail === "object" &&
-            detail !== null &&
-            "message" in detail &&
-            typeof (detail as { message?: unknown }).message === "string"
-              ? (detail as { message: string }).message
-              : "AWS account limit reached for your current plan. Upgrade to connect more workspaces.";
-          setError(limitMessage);
+          setError(
+            extractSafeErrorMessageFromBody(
+              connRes.status,
+              bodyText,
+              "You've reached the AWS account limit for your current plan. Upgrade to connect more accounts.",
+            ),
+          );
           onTokenLimit?.();
           return;
         }
-        let message = "Could not save AWS IAM Role connection.";
-        if (typeof detail === "string" && detail.trim()) {
-          message = detail;
-        } else if (detail && typeof detail === "object" && !Array.isArray(detail)) {
-          const nested = (detail as { message?: unknown }).message;
-          if (typeof nested === "string" && nested.trim()) message = nested;
-        } else if (bodyText.trim()) {
-          message = bodyText.slice(0, 300);
-        }
-        setError(message);
+        setError(
+          extractSafeErrorMessageFromBody(
+            connRes.status,
+            bodyText,
+            "We couldn't save your AWS connection right now. Please check your details and try again.",
+          ),
+        );
         return;
       }
 
@@ -441,7 +435,7 @@ export default function AwsConnectForm({
     setDevAccessKey("");
     setDevSecretKey("");
     setHasStoredConnection(false);
-    setSuccess("AWS connection metadata and in-memory keys cleared.");
+    setSuccess("Your saved AWS connection has been cleared from this browser tab.");
     setError("");
   };
 
@@ -691,12 +685,20 @@ export default function AwsConnectForm({
               below to grant ephemeral <code>sts:AssumeRole</code> access.
             </p>
           </div>
-          {onboarding?.tuff_aws_account_id && (
-            <span className={styles.accountIdBadge}>
-              Tuff Account: {onboarding.tuff_aws_account_id}
-            </span>
-          )}
+          {onboarding?.tuff_aws_account_id &&
+            onboarding.tuff_aws_account_id !== "000000000000" && (
+              <span className={styles.accountIdBadge}>
+                Tuff Account: {onboarding.tuff_aws_account_id}
+              </span>
+            )}
         </div>
+
+        {onboarding && onboarding.onboarding_configured === false && (
+          <p className={styles.onboardingStepDesc}>
+            One-click AWS setup is still finishing configuration on this server. You can
+            still copy the setup template below or try again shortly.
+          </p>
+        )}
 
         <div className={styles.externalIdGroup}>
           <label htmlFor="tuff-external-id" className={styles.awsLabel}>
