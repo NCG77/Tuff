@@ -982,6 +982,123 @@ class TestPaymentWebhooksIdempotency:
             # Granted exactly once: 1000 + 25,000 indie monthly
             assert sub.credits == 26_000
 
+    def test_razorpay_webhook_rejects_placeholder_secret_and_amount_mismatch(self, isolated_api):
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+
+        with SessionCls() as db:
+            db.add(UserSubscription(user_id=uid, subscription_tier="free", credits=1000))
+            db.add(
+                PaymentOrder(
+                    order_id="order_rzp_underpaid",
+                    user_id=uid,
+                    plan="indie:monthly",
+                    amount=99900,
+                    currency="INR",
+                    status="created",
+                )
+            )
+            db.commit()
+
+        payload_bytes = json.dumps({
+            "event": "payment.captured",
+            "payload": {
+                "payment": {
+                    "entity": {
+                        "id": "pay_rzp_low",
+                        "order_id": "order_rzp_underpaid",
+                        "amount": 100,
+                        "currency": "INR",
+                        "notes": {"user_id": uid, "tier": "indie"},
+                    }
+                }
+            },
+        }).encode("utf-8")
+
+        # Placeholder webhook secret must fail closed with 503.
+        with patch.dict(os.environ, {"RAZORPAY_WEBHOOK_SECRET": "your_razorpay_webhook_secret"}):
+            res_placeholder = tc.post("/api/webhooks/razorpay", content=payload_bytes)
+        assert res_placeholder.status_code == 503
+
+        secret = "rzp_live_wh_secret_real"
+        sig = hmac.new(secret.encode("utf-8"), payload_bytes, hashlib.sha256).hexdigest()
+        with patch.dict(os.environ, {"RAZORPAY_WEBHOOK_SECRET": secret}):
+            res_low = tc.post(
+                "/api/webhooks/razorpay",
+                content=payload_bytes,
+                headers={
+                    "x-razorpay-signature": sig,
+                    "x-razorpay-event-id": "evt_rzp_underpaid_1",
+                    "Content-Type": "application/json",
+                },
+            )
+        assert res_low.status_code == 200
+        assert res_low.json()["status"] == "ignored"
+
+        with SessionCls() as db:
+            sub = db.query(UserSubscription).filter_by(user_id=uid).first()
+            order = db.query(PaymentOrder).filter_by(order_id="order_rzp_underpaid").first()
+            assert order.status == "created"
+            assert sub.subscription_tier == "free"
+            assert sub.credits == 1000
+
+    def test_verify_payment_rejects_currency_or_status_mismatch(self, isolated_api):
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+
+        with SessionCls() as db:
+            db.add(UserSubscription(user_id=uid, subscription_tier="free", credits=1000))
+            db.add(
+                PaymentOrder(
+                    order_id="order_rzp_verify_1",
+                    user_id=uid,
+                    plan="indie:monthly",
+                    amount=99900,
+                    currency="INR",
+                    status="created",
+                )
+            )
+            db.commit()
+
+        mock_rzp = MagicMock()
+        mock_rzp.payment.fetch.return_value = {
+            "amount": 99900,
+            "order_id": "order_rzp_verify_1",
+            "currency": "USD",
+            "status": "captured",
+        }
+        with patch.object(app_module, "PAYMENTS_ENABLED", True), \
+             patch.object(app_module, "razorpay_client", mock_rzp):
+            res_currency = tc.post(
+                "/api/user/verify-payment",
+                json={
+                    "razorpay_order_id": "order_rzp_verify_1",
+                    "razorpay_payment_id": "pay_123",
+                    "razorpay_signature": "sig_123",
+                },
+            )
+        assert res_currency.status_code == 400
+
+        mock_rzp.payment.fetch.return_value = {
+            "amount": 99900,
+            "order_id": "order_rzp_verify_1",
+            "currency": "INR",
+            "status": "failed",
+        }
+        with patch.object(app_module, "PAYMENTS_ENABLED", True), \
+             patch.object(app_module, "razorpay_client", mock_rzp):
+            res_status = tc.post(
+                "/api/user/verify-payment",
+                json={
+                    "razorpay_order_id": "order_rzp_verify_1",
+                    "razorpay_payment_id": "pay_123",
+                    "razorpay_signature": "sig_123",
+                },
+            )
+        assert res_status.status_code == 400
+
 
 class TestNotificationsGitHubAndAuditReports:
     """Test notification SSRF protection, digest delivery, GitHub PR validation, and HTML report escaping."""

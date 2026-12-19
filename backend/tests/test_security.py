@@ -229,6 +229,11 @@ class TestStartupSecurityAndMCPAuth:
              patch.object(security, "FIREBASE_PROJECT_ID", "tuff-prod-app"):
             validate_startup_security()
 
+    def test_validate_startup_security_rejects_client_exposed_razorpay_secrets(self, monkeypatch):
+        monkeypatch.setenv("NEXT_PUBLIC_RAZORPAY_KEY_SECRET", "super-secret")
+        with pytest.raises(RuntimeError, match="NEXT_PUBLIC_RAZORPAY_KEY_SECRET"):
+            validate_startup_security()
+
     def test_verify_mcp_bearer_token_static_and_failures(self, monkeypatch):
         monkeypatch.setenv("TUFF_MCP_BEARER_TOKEN", "ci-secret-token")
         monkeypatch.setenv("TUFF_MCP_USER_ID", "ci-user-1")
