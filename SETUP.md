@@ -83,8 +83,8 @@ cp .env.example .env
 **Key Variables:**
 - `FIREBASE_PROJECT_ID` - Firebase project ID (required to verify user ID tokens; startup fails closed in `production` if missing/placeholder)
 - `DATABASE_URL` - PostgreSQL connection string (Neon Serverless PostgreSQL recommended; required and must be non-SQLite when `ENVIRONMENT=production`; if omitted in development, falls back to local SQLite `sqlite:///./tuff_local.db`)
-- `TUFF_AWS_ACCOUNT_ID` - Tuff's 12-digit AWS Account ID trusted by customer Cross-Account IAM Role Trust Policies (`sts:AssumeRole` + per-tenant `ExternalId`)
-- `TUFF_CFN_TEMPLATE_URL` - Optional hosted S3 URL for the AWS CloudFormation Quick-Create onboarding template
+- `TUFF_AWS_ACCOUNT_ID` - Tuff's 12-digit AWS Account ID trusted by customer Cross-Account IAM Role Trust Policies (`sts:AssumeRole` + per-tenant `ExternalId`). Must be a valid non-placeholder 12-digit ID (not `000000000000`); otherwise `GET /api/aws/onboarding` returns `tuff_aws_account_id: ""` and `onboarding_configured: false`.
+- `TUFF_CFN_TEMPLATE_URL` - Optional hosted S3 URL for the AWS CloudFormation Quick-Create onboarding template. Required (alongside a valid `TUFF_AWS_ACCOUNT_ID`) for `GET /api/aws/onboarding` to set `onboarding_configured: true` and populate `quick_create_url`; otherwise `quick_create_url` is `""`.
 - `TUFF_ALLOW_LIVE_DESTRUCTIVE` - Safety gate for live destructive remediations (`false` by default; see [Safety Gates](#live-destructive-remediation-gate-tuff_allow_live_destructive))
 - `GROQ_API_KEY` / `OPENROUTER_API_KEY` - AI provider key(s) for ZDR AI insights (`GROQ_API_KEY` alone is enough for local/dev; OpenRouter requests enforce `provider: {"zdr": true, "data_collection": "deny"}`)
 - `DODO_PAYMENTS_API_KEY` - API key for global USD Merchant-of-Record billing via Dodo Payments
@@ -103,13 +103,13 @@ cp .env.example .env
 - `AWS_WEBHOOK_SECRET` - Optional shared secret (`X-Tuff-Webhook-Secret`) for `/api/webhooks/aws`
 
 **Environment File Loading Order:**
-`backend/db.py`, `backend/app.py`, and `backend/apply_rls.py` call `load_dotenv()` without overriding existing environment variables, giving precedence in this order:
+`backend/db.py`, `backend/app.py`, `backend/security.py`, and `backend/apply_rls.py` call `load_dotenv()` without overriding existing environment variables, giving precedence in this order:
 1. Process/host environment variables (e.g., Render, Docker, GitHub Actions)
 2. `backend/.env.local` (local overrides)
 3. `backend/.env` (primary backend configuration)
 4. Root `.env` (fallback populated by `neon init`)
 
-*Note: `backend/security.py`, `backend/ai_insights.py`, and `backend/mcp_server.py` (before importing `db`) only load `backend/.env.local` and `backend/.env`. Keep `FIREBASE_PROJECT_ID`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `TUFF_MCP_BEARER_TOKEN`, and `ENCRYPTION_KEY` (if used) in `backend/.env` or `backend/.env.local`.*
+*Note: `backend/ai_insights.py` and `backend/mcp_server.py` (before importing `db`) only load `backend/.env.local` and `backend/.env`. Keep `GROQ_API_KEY`, `OPENROUTER_API_KEY`, and `TUFF_MCP_BEARER_TOKEN` in `backend/.env` or `backend/.env.local`.*
 
 ### 4. Development
 ```bash
@@ -166,6 +166,7 @@ The repository includes `neon.ts` (`@neon/config` and `@neon/env`) with `auth: f
 - `normalize_database_url()` converts legacy `postgres://` URIs to `postgresql://`, appends `sslmode=require` for non-local hosts if missing, warns on `:6543` transaction pooler ports, and falls back to `sqlite:///./tuff_local.db` when `DATABASE_URL` is unset.
 - `build_engine_options()` configures `pool_pre_ping=True`, `connect_timeout=15`, `pool_size=5`, `max_overflow=10`, `pool_recycle=180` (under Neon's 5-minute idle suspend), `pool_timeout=30`, and sets `prepare_threshold=None` for `postgresql+psycopg:` `-pooler` hostnames.
 - `init_db()` retries transient `OperationalError` failures up to 3 times (`1.5s * attempt`) during Neon serverless compute cold-wake.
+- `ensure_db_initialized()` provides thread-safe lazy/deferred schema initialization (`max_retries=2`, `retry_delay=0.5s`) and is invoked automatically by `get_db()` if startup initialization failed while the database was waking up; failures are logged with `redact_db_credentials()` rather than exposing credentials.
 
 ### Local PostgreSQL
 ```bash
@@ -269,6 +270,8 @@ All API calls use centralized configuration in `app/lib/config.ts`. To change th
 
 No hardcoded URLs in component code!
 
+`app/lib/config.ts` also centralizes zero-secret-leak client error handling via `sanitizeErrorText()`, `extractSafeErrorMessageFromBody()`, and `extractErrorMessage()`, stripping raw stack traces, internal env var names, DB internals, HTML error pages, ARNs, and secret-like tokens before displaying API errors to users.
+
 ## Frontend Theming & Responsiveness
 
 ### Theme Architecture (`light` / `dark`)
@@ -311,8 +314,8 @@ No hardcoded URLs in component code!
 ### Environment variables not loading
 - Clear build cache: `npm run build` (frontend) or restart server (backend)
 - Verify variable names start with `NEXT_PUBLIC_` in frontend
-- Check precedence: process env > `backend/.env.local` > `backend/.env` > root `.env` (fallback only for `db.py`, `app.py`, and `apply_rls.py`)
-- Ensure `FIREBASE_PROJECT_ID`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `TUFF_MCP_BEARER_TOKEN`, and `ENCRYPTION_KEY` (if using legacy dev fallback) are defined in `backend/.env` or `backend/.env.local`
+- Check precedence: process env > `backend/.env.local` > `backend/.env` > root `.env` (fallback for `db.py`, `app.py`, `security.py`, and `apply_rls.py`)
+- Ensure `GROQ_API_KEY`, `OPENROUTER_API_KEY`, and `TUFF_MCP_BEARER_TOKEN` are defined in `backend/.env` or `backend/.env.local`
 
 ## Additional Resources
 

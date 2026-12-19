@@ -19,8 +19,12 @@ Webhook endpoints use provider-specific signature or secret headers instead of F
 
 Common error responses:
 - `401 Unauthorized` — Missing/invalid Firebase ID token or webhook signature.
+- `422 Unprocessable Entity` — Request validation failure. A custom `RequestValidationError` handler returns plain-English field messages and never echoes raw input values (preventing accidental reflection of pasted secrets).
 - `429 Too Many Requests` — Rate limit exceeded (includes `Retry-After` header).
-- `500 Internal Server Error` — Missing `FIREBASE_PROJECT_ID` or unexpected persistence error.
+- `500 Internal Server Error` — Generic, sanitized error copy (`"Something went wrong on our side..."` from the global exception handler, or `"Sign-in verification is temporarily unavailable..."` when `FIREBASE_PROJECT_ID` is unset). Stack traces, secrets, and internal env var names are never returned.
+- `503 Service Unavailable` — Temporary database unavailability (on onboarding/connection save) or missing AI provider configuration (`use_ai=true`).
+
+*Error sanitization contract:* Backend handlers map upstream AWS/botocore and GitHub failures to plain-English copy (`_humanize_aws_error`, `_humanize_github_error`) and redact key-like tokens (`AKIA`/`ASIA`, `gh*_*`, `sk-*`) and credentialed URIs (`_redact_secrets_in_text`) before logging or storing failure strings. On the client, `app/lib/config.ts` exposes `sanitizeErrorText` and `extractSafeErrorMessageFromBody` to guard against leaking stack traces, internal env var names, DB internals, HTML error pages, or secret patterns.
 
 ---
 
@@ -104,18 +108,26 @@ curl -H "Authorization: Bearer $FIREBASE_TOKEN" \
 ## Zero-Custody AWS Onboarding & Connections
 
 ### `GET /api/aws/onboarding`
-Generates or returns the caller's unique `ExternalId`, CloudFormation YAML template, AWS Quick-Create console URL, and saved `AwsConnection` records.
+Generates or returns the caller's unique `ExternalId`, CloudFormation YAML template, AWS Quick-Create console URL, onboarding readiness flag, and saved `AwsConnection` records.
 
 **Response (`200 OK`):**
 ```json
 {
   "external_id": "<server-generated-token>",
-  "tuff_aws_account_id": "000000000000",
+  "tuff_aws_account_id": "123456789012",
+  "onboarding_configured": true,
   "cloudformation_template": "AWSTemplateFormatVersion: '2010-09-09'...",
   "quick_create_url": "https://console.aws.amazon.com/cloudformation/home?#/stacks/quickcreate?...",
   "connections": []
 }
 ```
+- `onboarding_configured` is `true` only when `TUFF_CFN_TEMPLATE_URL` is set **and** `TUFF_AWS_ACCOUNT_ID` is a valid non-placeholder 12-digit AWS account ID (not `"000000000000"`).
+- When `onboarding_configured` is `false`, `quick_create_url` is `""`.
+- When `TUFF_AWS_ACCOUNT_ID` is missing, non-12-digit, or `"000000000000"`, `tuff_aws_account_id` is returned as `""`.
+
+**Errors:**
+- `503` — Temporary database unavailability.
+- `500` — Generic error if onboarding details cannot be prepared.
 
 ### `POST /api/aws/connection`
 Saves an IAM Role ARN (`arn:aws:iam::<12-digit-account-id>:role/<role-name>`) and sets it as the caller's default connection.
@@ -131,8 +143,9 @@ Saves an IAM Role ARN (`arn:aws:iam::<12-digit-account-id>:role/<role-name>`) an
 ```
 
 **Errors:**
-- `400` — Invalid `role_arn` or `region`, or `verify=true` and `sts:AssumeRole` fails.
+- `400` — Invalid `role_arn` or `region`, or `verify=true` and `sts:AssumeRole` fails (returns sanitized plain-English copy without leaking ARNs, account IDs, or botocore internals).
 - `402` — `{"code": "TUFF_ACCOUNT_LIMIT_REACHED", "message": "..."}` when saving a new `role_arn` would exceed `TIER_ENTITLEMENTS[tier]["max_aws_accounts"]`.
+- `503` — Temporary database unavailability.
 
 ```bash
 curl -X POST http://localhost:8000/api/aws/connection \
@@ -197,7 +210,7 @@ Runs regional and global AWS scanners across 12 AWS service scopes: EC2, EBS, S3
 - `use_ai: false` runs **No-AI Deterministic Mode** (`0` credits consumed).
 
 **Errors:**
-- `400` — Missing/invalid AWS credentials or all regions unreadable.
+- `400` — Missing/invalid AWS credentials, fatal AWS auth error (fails fast across `region: "all"`), or all regions unreadable. Returns sanitized plain-English copy; stored failure `error_message` values are secret-redacted.
 - `402` — `{"code": "TUFF_CREDITS_EXHAUSTED", "message": "..."}` when a `free` tier user runs `use_ai=true` with `< 100` credits.
 - `503` — `use_ai=true` when neither `OPENROUTER_API_KEY` nor `GROQ_API_KEY` is configured.
 
@@ -231,7 +244,7 @@ Validates (`dry_run: true`) or executes (`dry_run: false`) a remediation action 
 **Errors:**
 - `403` — `dry_run=false` on a destructive action while `TUFF_ALLOW_LIVE_DESTRUCTIVE=false` (returns `detail.artifacts` with CLI & Terraform diffs).
 - `400` — Invalid `region`, `resource_id`, `action_type`, `target_type`, or missing AWS credentials.
-- `502` — AWS API error or pre-flight validation failure.
+- `502` — AWS API error or pre-flight validation failure (returns sanitized plain-English copy; RDS deletion-protection errors return user guidance, and stored `result.error` values are secret-redacted).
 
 ### `GET /api/scans/drift`
 Compares the caller's two most recent `completed` or `partial` `InfrastructureLog` scans to compute scan-over-scan security drift and monthly waste delta. Findings are matched by `(id/resource_id, type/res_type/resource_type)`; security drift counts new findings affecting S3, Security Groups, or IAM.
@@ -292,6 +305,10 @@ Inspects up to `150` CloudTrail `lookup_events` records over `lookback_days` (`1
 }
 ```
 
+**Errors:**
+- `400` — Missing AWS credentials.
+- `502` — CloudTrail / Access Analyzer failure (returns sanitized plain-English AWS error copy).
+
 ### `POST /api/generate-iam-policy`
 Returns Tuff's baseline `TUFFReadOnlyAccess`, `TUFFRemediationAccess`, `TUFFAutoScalingRemediationAccess`, and `TUFFEventBridgeAccess` IAM policy template.
 
@@ -346,6 +363,9 @@ Creates a branch from `base_branch`, appends/writes `terraform_diff` to `file_pa
   "branch": "tuff/remediation-s3"
 }
 ```
+
+**Errors:**
+- `502` — Upstream GitHub API failure (mapped by `_humanize_github_error` for `401`, `403`, `404`, `422`, and other statuses without exposing raw responses).
 
 ### `GET /api/reports/audit`
 Exports the caller's latest scan in `json`, `markdown`, or white-label `html` format.
