@@ -390,7 +390,16 @@ curl -H "Authorization: Bearer $FIREBASE_TOKEN" \
 
 ### `POST /api/subscriptions`
 
-Authenticated checkout accepts `{"tier":"indie","plan":"monthly","currency":"USD"}`. Choose indie, startup or agency, monthly or yearly, USD or INR. Returns `subscription_id` and the public `key` for Razorpay Checkout. Matching unfinished checkouts are reused. Conflicting subscriptions return 409.
+Authenticated checkout accepts `{"tier":"indie","plan":"monthly","currency":"INR"}`. Choose `indie`, `startup`, or `agency`, `monthly` or `yearly`, and `USD` or `INR` (`PricingModal.tsx` defaults to `INR`; users can toggle to `USD`). Returns `subscription_id` and the public `key` for Razorpay Checkout. Matching unfinished checkouts are reused.
+
+Newly created `BillingPlan` rows are committed immediately inside `_plan_id()` so failed `subscription.create` calls do not orphan plans in Razorpay; the user subscription row is then re-locked and re-checked before calling `subscription.create`.
+
+**Errors:**
+- `409 Conflict` — Conflicting active/paid subscription or unfinished checkout for a different plan/cycle/currency.
+- `502 Bad Gateway` — Upstream Razorpay failure. When a `BadRequestError` mentions `currency`, `international`, `not enabled`, or `not supported`, the message suggests switching between `INR` and `USD` or contacting support.
+- `503 Service Unavailable` — Razorpay credentials/webhook secret are not configured, or Razorpay Subscriptions is not enabled/authorized (`ServerError` with an empty message or `"unauthorized"`).
+
+*Logging:* `_gateway()` logs a redacted warning (`_redact_secrets_in_text(str(exc))[:300]`) for Razorpay errors before returning sanitized error copy.
 
 ### `POST /api/user/verify-payment`
 
