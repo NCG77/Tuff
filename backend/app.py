@@ -1204,8 +1204,29 @@ def _gateway(operation, *args):
         raise HTTPException(503, "Razorpay subscriptions are not configured.")
     try:
         return operation(*args, timeout=10)
+    except razorpay.errors.ServerError as exc:
+        detail = _redact_secrets_in_text(str(exc))[:300]
+        logger.warning("Razorpay request failed (%s): %s", type(exc).__name__, detail)
+        lowered = detail.strip().lower()
+        if not lowered or "unauthorized" in lowered:
+            raise HTTPException(
+                503,
+                "Subscription billing isn't enabled on our payment account yet. Please try again later or contact support.",
+            ) from exc
+        raise HTTPException(502, "Razorpay could not complete the request. Please retry.") from exc
+    except razorpay.errors.BadRequestError as exc:
+        detail = _redact_secrets_in_text(str(exc))[:300]
+        logger.warning("Razorpay request failed (%s): %s", type(exc).__name__, detail)
+        lowered = detail.lower()
+        if any(term in lowered for term in ("currency", "international", "not enabled", "not supported")):
+            raise HTTPException(
+                502,
+                "This payment currency or plan isn't available right now. Try switching between INR and USD or contact support.",
+            ) from exc
+        raise HTTPException(502, "Razorpay could not complete the request. Please retry.") from exc
     except Exception as exc:
-        logger.warning("Razorpay request failed (%s)", type(exc).__name__)
+        detail = _redact_secrets_in_text(str(exc))[:300]
+        logger.warning("Razorpay request failed (%s): %s", type(exc).__name__, detail)
         raise HTTPException(502, "Razorpay could not complete the request. Please retry.") from exc
 
 
@@ -1221,11 +1242,15 @@ def _plan_id(db, req):
                  "amount": amount, "currency": req.currency},
     })
     try:
-        with db.begin_nested():
-            db.add(BillingPlan(catalog_key=key, plan_id=plan["id"]))
+        db.add(BillingPlan(catalog_key=key, plan_id=plan["id"]))
+        db.commit()
     except IntegrityError:
         # Another customer requested the same plan concurrently.
-        return db.get(BillingPlan, key).plan_id
+        db.rollback()
+        existing = db.get(BillingPlan, key)
+        if existing is None:
+            raise
+        return existing.plan_id
     return plan["id"]
 
 
@@ -1296,6 +1321,16 @@ def create_subscription(req: SubscriptionRequest, current_user: dict = Depends(r
             raise HTTPException(409, "You already have a subscription. Check its status before subscribing again.")
 
     plan_id = _plan_id(db, req)
+    user = _lock_subscription(db, uid)
+    if user.razorpay_subscription_id:
+        if not user.billing_plan_id:
+            raise HTTPException(409, "Contact support to review your existing subscription.")
+        if user.billing_status == "created":
+            if (user.billing_tier, user.billing_cycle, user.billing_currency) == (req.tier, req.plan, req.currency):
+                return {"subscription_id": user.razorpay_subscription_id, "key": RAZORPAY_KEY_ID}
+            raise HTTPException(409, "Cancel your unfinished checkout before choosing another plan.")
+        if user.billing_status not in _TERMINAL or (user.paid_until and user.paid_until > utcnow()):
+            raise HTTPException(409, "You already have a subscription. Check its status before subscribing again.")
     sub = _gateway(razorpay_client.subscription.create, {
         "plan_id": plan_id, "quantity": 1, "customer_notify": True,
         "total_count": 120 if req.plan == "monthly" else 10,
