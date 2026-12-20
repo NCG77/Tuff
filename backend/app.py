@@ -1,6 +1,7 @@
 import base64
 import concurrent.futures
 import hashlib
+import hmac
 import html
 import ipaddress
 import json
@@ -65,6 +66,14 @@ from db import (
     redact_db_credentials,
     utcnow,
 )
+from razorpay_service import (
+    RazorpayGateway,
+    RazorpayGatewayError,
+    build_catalog_key,
+    check_billing_readiness,
+    detect_razorpay_mode,
+    resolve_plan_mapping,
+)
 from security import (
     ENVIRONMENT,
     IS_PRODUCTION,
@@ -87,15 +96,31 @@ import razorpay
 
 RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID", "").strip()
 RAZORPAY_KEY_SECRET = os.getenv("RAZORPAY_KEY_SECRET", "").strip()
+RAZORPAY_WEBHOOK_SECRET = os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip()
+RAZORPAY_MERCHANT_ACCOUNT = os.getenv("RAZORPAY_MERCHANT_ID", "").strip() or "default"
+RAZORPAY_PRICING_VERSION = os.getenv("RAZORPAY_PRICING_VERSION", "").strip() or "v1"
+
+
+def _razorpay_webhook_secret() -> str:
+    return os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip()
+
+
 PAYMENTS_ENABLED = bool(
     RAZORPAY_KEY_ID
     and RAZORPAY_KEY_SECRET
     and not _is_placeholder_value(RAZORPAY_KEY_ID)
     and not _is_placeholder_value(RAZORPAY_KEY_SECRET)
-    and not _is_placeholder_value(os.getenv("RAZORPAY_WEBHOOK_SECRET", ""))
+    and not _is_placeholder_value(RAZORPAY_WEBHOOK_SECRET)
     and RAZORPAY_KEY_ID.startswith(("rzp_live_", "rzp_test_"))
 )
 
+razorpay_gateway: Optional[RazorpayGateway] = (
+    RazorpayGateway(key_id=RAZORPAY_KEY_ID, key_secret=RAZORPAY_KEY_SECRET)
+    if PAYMENTS_ENABLED
+    else None
+)
+# Kept only for backward compatibility with legacy test patches; all HTTP calls
+# and signature checks go through razorpay_gateway and stdlib HMAC-SHA256.
 razorpay_client = (
     razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET)) if PAYMENTS_ENABLED else None
 )
@@ -1199,73 +1224,138 @@ def bootstrap_me(
 _TERMINAL = {"completed", "expired", "cancelled"}
 
 
-def _gateway(operation, *args):
-    if razorpay_client is None:
+def _verify_order_signature(
+    order_id: str, payment_id: str, signature: str, key_secret: str
+) -> bool:
+    """Verify a Razorpay order checkout HMAC-SHA256 signature in constant time."""
+    if not order_id or not payment_id or not signature or not key_secret:
+        return False
+    expected = hmac.new(
+        key_secret.encode("utf-8"),
+        f"{order_id}|{payment_id}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(signature.strip().lower(), expected)
+
+
+def _verify_subscription_signature(
+    subscription_id: str, payment_id: str, signature: str, key_secret: str
+) -> bool:
+    """Verify a Razorpay subscription checkout HMAC-SHA256 signature in constant time."""
+    if not subscription_id or not payment_id or not signature or not key_secret:
+        return False
+    expected = hmac.new(
+        key_secret.encode("utf-8"),
+        f"{payment_id}|{subscription_id}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(signature.strip().lower(), expected)
+
+
+def _require_gateway() -> RazorpayGateway:
+    if razorpay_gateway is None:
         raise HTTPException(503, "Razorpay subscriptions are not configured.")
+    return razorpay_gateway
+
+
+def _gateway(operation, *args, **kwargs):
+    _require_gateway()
     try:
-        return operation(*args, timeout=10)
-    except razorpay.errors.ServerError as exc:
-        detail = _redact_secrets_in_text(str(exc))[:300]
-        logger.warning("Razorpay request failed (%s): %s", type(exc).__name__, detail)
-        lowered = detail.strip().lower()
-        if not lowered or "unauthorized" in lowered:
-            raise HTTPException(
-                503,
-                "Subscription billing isn't enabled on our payment account yet. Please try again later or contact support.",
-            ) from exc
-        raise HTTPException(502, "Razorpay could not complete the request. Please retry.") from exc
-    except razorpay.errors.BadRequestError as exc:
-        detail = _redact_secrets_in_text(str(exc))[:300]
-        logger.warning("Razorpay request failed (%s): %s", type(exc).__name__, detail)
-        lowered = detail.lower()
-        if any(term in lowered for term in ("currency", "international", "not enabled", "not supported")):
-            raise HTTPException(
-                502,
-                "This payment currency or plan isn't available right now. Try switching between INR and USD or contact support.",
-            ) from exc
-        raise HTTPException(502, "Razorpay could not complete the request. Please retry.") from exc
+        return operation(*args, **kwargs)
+    except RazorpayGatewayError as exc:
+        logger.warning(
+            "Razorpay gateway error operation=%s category=%s upstream_status=%s correlation_id=%s retryable=%s",
+            exc.operation,
+            exc.category,
+            exc.upstream_status,
+            exc.correlation_id,
+            exc.retryable,
+        )
+        raise HTTPException(status_code=exc.http_status, detail=exc.safe_message) from exc
     except Exception as exc:
         detail = _redact_secrets_in_text(str(exc))[:300]
-        logger.warning("Razorpay request failed (%s): %s", type(exc).__name__, detail)
-        raise HTTPException(502, "Razorpay could not complete the request. Please retry.") from exc
+        logger.warning("Unexpected Razorpay error (%s): %s", type(exc).__name__, detail)
+        raise HTTPException(
+            502,
+            "Razorpay could not complete the request. Please contact support if this persists.",
+        ) from exc
 
 
-def _plan_id(db, req):
+def _plan_spec(req: SubscriptionRequest) -> tuple[str, int, str]:
+    if (
+        req.tier not in PURCHASABLE_TIERS
+        or req.plan not in PURCHASABLE_CYCLES
+        or req.currency not in ("INR", "USD")
+        or req.tier not in PLAN_CATALOG
+        or req.plan not in PLAN_CATALOG[req.tier]
+    ):
+        raise HTTPException(400, "Invalid subscription plan selection.")
     amount = PLAN_CATALOG[req.tier][req.plan]["usd_cents" if req.currency == "USD" else "inr_paise"]
-    key = f"{RAZORPAY_KEY_ID}:{req.tier}:{req.plan}:{req.currency}:{amount}"
-    cached = db.get(BillingPlan, key)
-    if cached:
-        return cached.plan_id
-    plan = _gateway(razorpay_client.plan.create, {
-        "period": req.plan, "interval": 1,
-        "item": {"name": f"Tuff {req.tier.title()} {req.plan}",
-                 "amount": amount, "currency": req.currency},
-    })
-    try:
-        db.add(BillingPlan(catalog_key=key, plan_id=plan["id"]))
-        db.commit()
-    except IntegrityError:
-        # Another customer requested the same plan concurrently.
-        db.rollback()
-        existing = db.get(BillingPlan, key)
-        if existing is None:
-            raise
-        return existing.plan_id
-    return plan["id"]
+    mode = detect_razorpay_mode(RAZORPAY_KEY_ID)
+    catalog_key = build_catalog_key(
+        mode,
+        RAZORPAY_MERCHANT_ACCOUNT,
+        RAZORPAY_PRICING_VERSION,
+        req.tier,
+        req.plan,
+        req.currency,
+        amount,
+    )
+    return mode, amount, catalog_key
+
+
+def _plan_id(db: Session, req: SubscriptionRequest) -> str:
+    """Strictly read-only lookup for a pre-provisioned Razorpay plan mapping."""
+    mode, amount, catalog_key = _plan_spec(req)
+    plan_id = resolve_plan_mapping(
+        db,
+        mode=mode,
+        merchant_account=RAZORPAY_MERCHANT_ACCOUNT,
+        pricing_version=RAZORPAY_PRICING_VERSION,
+        tier=req.tier,
+        cycle=req.plan,
+        currency=req.currency,
+        amount=amount,
+    )
+    if not plan_id:
+        hint_mode = mode if mode in ("test", "live") else "<mode>"
+        logger.warning(
+            "Missing pre-provisioned Razorpay plan mapping catalog_key=%s. "
+            "Run: python -m scripts.sync_razorpay_plans --apply --mode %s",
+            catalog_key,
+            hint_mode,
+        )
+        raise HTTPException(
+            503,
+            f"This plan ({req.currency}) isn't available for checkout right now. "
+            "Please try another currency or contact support.",
+        )
+    return plan_id
 
 
 def _reconcile(user):
     """Use Razorpay's current billing counter even for late or replayed events."""
-    if not razorpay_client:
-        raise HTTPException(503, "Razorpay subscriptions are not configured.")
-    sub = _gateway(razorpay_client.subscription.fetch, user.razorpay_subscription_id)
-    if (sub["id"] != user.razorpay_subscription_id or sub["plan_id"] != user.billing_plan_id
-            or sub.get("quantity") != 1):
+    gw = _require_gateway()
+    sub = _gateway(gw.fetch_subscription, user.razorpay_subscription_id)
+    if (
+        sub.get("id") != user.razorpay_subscription_id
+        or sub.get("plan_id") != user.billing_plan_id
+        or sub.get("quantity") != 1
+    ):
         raise HTTPException(502, "Subscription does not match the original checkout.")
     count = sub.get("paid_count") or 0
     if count < (user.paid_cycles or 0):
         raise HTTPException(502, "Subscription update is still pending.")
-    user.billing_status = sub["status"]
+    remote_status = sub.get("status")
+    if user.billing_status in _TERMINAL and remote_status not in _TERMINAL:
+        logger.warning(
+            "Ignoring non-terminal Razorpay status regression for subscription %s: local=%s remote=%s",
+            user.razorpay_subscription_id,
+            user.billing_status,
+            remote_status,
+        )
+    elif remote_status:
+        user.billing_status = remote_status
     user.razorpay_customer_id = sub.get("customer_id") or user.razorpay_customer_id
     if count > (user.paid_cycles or 0):
         if not sub.get("current_end"):
@@ -1286,6 +1376,31 @@ def _billing_info(user):
     }
 
 
+@app.get("/api/admin/billing/health")
+def admin_billing_health(request: Request, db: Session = Depends(get_db)):
+    """Secret-gated billing readiness check exposing zero credentials or API keys."""
+    expected_secret = os.getenv("TUFF_ADMIN_SECRET", "").strip()
+    if not expected_secret or _is_placeholder_value(expected_secret):
+        raise HTTPException(
+            status_code=503,
+            detail="Admin billing health endpoint is not configured.",
+        )
+    provided_secret = request.headers.get("x-tuff-admin-secret", "").strip()
+    if not provided_secret or not hmac.compare_digest(provided_secret, expected_secret):
+        raise HTTPException(status_code=401, detail="Invalid admin secret.")
+    return check_billing_readiness(
+        db,
+        razorpay_gateway,
+        PLAN_CATALOG,
+        PURCHASABLE_TIERS,
+        key_id=RAZORPAY_KEY_ID,
+        key_secret=RAZORPAY_KEY_SECRET,
+        webhook_secret=_razorpay_webhook_secret(),
+        merchant_account=RAZORPAY_MERCHANT_ACCOUNT,
+        pricing_version=RAZORPAY_PRICING_VERSION,
+    )
+
+
 @app.get("/api/subscriptions")
 def subscription_status(current_user: dict = Depends(rate_limit(30, 60, "billing-status")),
                         db: Session = Depends(get_db)):
@@ -1293,26 +1408,37 @@ def subscription_status(current_user: dict = Depends(rate_limit(30, 60, "billing
     if not user or not user.billing_plan_id:
         return {"status": None}
     if user.billing_status not in _TERMINAL:
-        user = _lock_subscription(db, user.user_id)
-        _reconcile(user)
-        db.commit()
+        try:
+            user = _lock_subscription(db, user.user_id)
+            _reconcile(user)
+            db.commit()
+        except Exception:
+            _safe_rollback(db)
+            raise
     return _billing_info(user)
 
 
 @app.post("/api/subscriptions")
 def create_subscription(req: SubscriptionRequest, current_user: dict = Depends(rate_limit(10, 300, "buy")),
                         db: Session = Depends(get_db)):
-    if not razorpay_client:
+    if razorpay_gateway is None:
         raise HTTPException(503, "Configure Razorpay keys and the webhook secret before checkout.")
+    _, _, catalog_key = _plan_spec(req)
     uid = current_user["uid"]
-    _ensure_user(db, uid)
-    user = _lock_subscription(db, uid)
-    if user.razorpay_subscription_id:
-        if not user.billing_plan_id:
+
+    # Check any existing subscription first so duplicate/unfinished checkouts are
+    # handled cleanly even if a catalog entry was later rotated or disabled.
+    existing = db.get(UserSubscription, uid)
+    if existing and existing.razorpay_subscription_id:
+        if not existing.billing_plan_id:
             raise HTTPException(409, "Contact support to review your existing subscription.")
-        _reconcile(user)
-        db.commit()
-        user = _lock_subscription(db, uid)
+        try:
+            user = _lock_subscription(db, uid)
+            _reconcile(user)
+            db.commit()
+        except Exception:
+            _safe_rollback(db)
+            raise
         if user.billing_status == "created":
             if (user.billing_tier, user.billing_cycle, user.billing_currency) == (req.tier, req.plan, req.currency):
                 return {"subscription_id": user.razorpay_subscription_id, "key": RAZORPAY_KEY_ID}
@@ -1320,7 +1446,10 @@ def create_subscription(req: SubscriptionRequest, current_user: dict = Depends(r
         if user.billing_status not in _TERMINAL or (user.paid_until and user.paid_until > utcnow()):
             raise HTTPException(409, "You already have a subscription. Check its status before subscribing again.")
 
+    # Resolve the pre-provisioned plan mapping BEFORE acquiring a write lock.
     plan_id = _plan_id(db, req)
+
+    _ensure_user(db, uid)
     user = _lock_subscription(db, uid)
     if user.razorpay_subscription_id:
         if not user.billing_plan_id:
@@ -1331,12 +1460,77 @@ def create_subscription(req: SubscriptionRequest, current_user: dict = Depends(r
             raise HTTPException(409, "Cancel your unfinished checkout before choosing another plan.")
         if user.billing_status not in _TERMINAL or (user.paid_until and user.paid_until > utcnow()):
             raise HTTPException(409, "You already have a subscription. Check its status before subscribing again.")
-    sub = _gateway(razorpay_client.subscription.create, {
-        "plan_id": plan_id, "quantity": 1, "customer_notify": True,
+
+    gw = _require_gateway()
+    payload = {
+        "plan_id": plan_id,
+        "quantity": 1,
+        "customer_notify": True,
         "total_count": 120 if req.plan == "monthly" else 10,
         "expire_by": int(time.time()) + 1800,
-    })
-    user.razorpay_subscription_id = sub["id"]
+        "notes": {
+            "user_id": uid,
+            "tier": req.tier,
+            "plan": req.plan,
+            "currency": req.currency,
+            "pricing_version": RAZORPAY_PRICING_VERSION,
+            "catalog_key": catalog_key,
+        },
+    }
+    try:
+        sub = gw.create_subscription(payload)
+    except RazorpayGatewayError as exc:
+        _safe_rollback(db)
+        if exc.category in {"timeout", "connection_error", "provider_error"}:
+            logger.warning(
+                "Ambiguous Razorpay subscription create; reconciliation required "
+                "user_id=%s catalog_key=%s category=%s correlation_id=%s",
+                uid,
+                catalog_key,
+                exc.category,
+                exc.correlation_id,
+            )
+            raise HTTPException(
+                502,
+                "We couldn't confirm whether checkout started. Please wait a moment and check your billing status before trying again.",
+            ) from exc
+        logger.warning(
+            "Razorpay subscription create failed user_id=%s catalog_key=%s category=%s correlation_id=%s",
+            uid,
+            catalog_key,
+            exc.category,
+            exc.correlation_id,
+        )
+        raise HTTPException(status_code=exc.http_status, detail=exc.safe_message) from exc
+    except Exception as exc:
+        _safe_rollback(db)
+        detail = _redact_secrets_in_text(str(exc))[:300]
+        logger.warning(
+            "Unexpected error during subscription create user_id=%s catalog_key=%s (%s): %s",
+            uid,
+            catalog_key,
+            type(exc).__name__,
+            detail,
+        )
+        raise HTTPException(
+            502,
+            "We couldn't confirm whether checkout started. Please wait a moment and check your billing status before trying again.",
+        ) from exc
+
+    sub_id = sub.get("id") if isinstance(sub, dict) else None
+    if not isinstance(sub_id, str) or not sub_id.strip():
+        _safe_rollback(db)
+        logger.warning(
+            "Razorpay create_subscription returned no ID user_id=%s catalog_key=%s",
+            uid,
+            catalog_key,
+        )
+        raise HTTPException(
+            502,
+            "We couldn't confirm whether checkout started. Please wait a moment and check your billing status before trying again.",
+        )
+
+    user.razorpay_subscription_id = sub_id
     user.billing_plan_id = plan_id
     user.billing_tier = req.tier
     user.billing_currency = req.currency
@@ -1344,8 +1538,22 @@ def create_subscription(req: SubscriptionRequest, current_user: dict = Depends(r
     user.billing_status = "created"
     user.paid_cycles = 0
     user.cancel_requested = False
-    db.commit()
-    return {"subscription_id": sub["id"], "key": RAZORPAY_KEY_ID}
+    try:
+        db.commit()
+    except Exception:
+        _safe_rollback(db)
+        logger.exception(
+            "Failed to persist created Razorpay subscription; reconciliation required "
+            "sub_id=%s user_id=%s catalog_key=%s",
+            sub_id,
+            uid,
+            catalog_key,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Checkout was created but could not be saved. Please contact support.",
+        )
+    return {"subscription_id": sub_id, "key": RAZORPAY_KEY_ID}
 
 
 def _verify_legacy_order(req: LegacyOrderVerifyRequest, current_user: dict, db: Session):
@@ -1372,26 +1580,25 @@ def _verify_legacy_order(req: LegacyOrderVerifyRequest, current_user: dict, db: 
         user_record = _ensure_user(db, user_id)
         return {"status": "success", "tier": user_record.effective_tier, "credits": user_record.credits}
 
-    try:
-        razorpay_client.utility.verify_payment_signature({
-            "razorpay_order_id": req.razorpay_order_id,
-            "razorpay_payment_id": req.razorpay_payment_id,
-            "razorpay_signature": req.razorpay_signature,
-        })
-    except razorpay.errors.SignatureVerificationError:
+    if not _verify_order_signature(
+        req.razorpay_order_id,
+        req.razorpay_payment_id,
+        req.razorpay_signature,
+        RAZORPAY_KEY_SECRET,
+    ):
         order.status = "failed"
-        db.commit()
+        try:
+            db.commit()
+        except Exception:
+            _safe_rollback(db)
         raise HTTPException(status_code=400, detail="Invalid payment signature.")
-    except Exception:
-        logger.exception("Payment signature verification errored for order %s", req.razorpay_order_id)
-        _safe_rollback(db)
-        raise HTTPException(status_code=502, detail="Could not verify the payment. Please contact support.")
 
     try:
         # Confirm with Razorpay that the captured amount, currency, order, and
         # status match our server-side PaymentOrder so a tampered client cannot
         # upgrade by paying less or replaying a failed/refunded payment.
-        payment = _gateway(razorpay_client.payment.fetch, req.razorpay_payment_id)
+        gw = _require_gateway()
+        payment = _gateway(gw.fetch_payment, req.razorpay_payment_id)
         paid_amount = int(payment.get("amount", 0))
         paid_currency = str(payment.get("currency") or "").strip().upper()
         paid_status = str(payment.get("status") or "").strip().lower()
@@ -1410,14 +1617,17 @@ def _verify_legacy_order(req: LegacyOrderVerifyRequest, current_user: dict, db: 
             )
             raise HTTPException(status_code=400, detail="Payment does not match the order.")
     except HTTPException:
+        _safe_rollback(db)
         raise
     except (ValueError, TypeError, AttributeError) as exc:
+        _safe_rollback(db)
         raise HTTPException(502, "Could not confirm payment details. Please retry.") from exc
 
     try:
         tier, cycle = _parse_order_plan(order.plan, fallback_tier="pro")
         credits_to_grant = PLAN_CATALOG[tier][cycle]["credits"]
-        user_record = _ensure_user(db, user_id)
+        _ensure_user(db, user_id)
+        user_record = _lock_subscription(db, user_id)
         user_record.subscription_tier = tier
         # The plan comes from the order recorded at checkout, never from the
         # request body, so the granted amount cannot be inflated by the client.
@@ -1443,22 +1653,25 @@ def verify_payment(req: PaymentVerifyRequest | LegacyOrderVerifyRequest, current
                    db: Session = Depends(get_db)):
     if isinstance(req, LegacyOrderVerifyRequest):
         return _verify_legacy_order(req, current_user, db)
-    if not razorpay_client:
+    if razorpay_gateway is None:
         raise HTTPException(503, "Payments are not configured.")
     uid = current_user["uid"]
     user = db.query(UserSubscription).filter_by(user_id=uid).with_for_update().first()
     if not user or not user.billing_plan_id or user.razorpay_subscription_id != req.razorpay_subscription_id:
         raise HTTPException(404, "Subscription not found.")
-    try:
-        razorpay_client.utility.verify_subscription_payment_signature({
-            "razorpay_subscription_id": user.razorpay_subscription_id,
-            "razorpay_payment_id": req.razorpay_payment_id,
-            "razorpay_signature": req.razorpay_signature,
-        })
-    except razorpay.errors.SignatureVerificationError:
+    if not _verify_subscription_signature(
+        user.razorpay_subscription_id,
+        req.razorpay_payment_id,
+        req.razorpay_signature,
+        RAZORPAY_KEY_SECRET,
+    ):
         raise HTTPException(400, "Invalid subscription signature.")
-    _reconcile(user)
-    db.commit()
+    try:
+        _reconcile(user)
+        db.commit()
+    except Exception:
+        _safe_rollback(db)
+        raise
     if not user.paid_cycles or user.effective_tier == "free":
         return JSONResponse(status_code=202, content={"status": "pending"})
     return {"status": "success", "tier": user.effective_tier, "credits": user.credits}
@@ -1470,13 +1683,21 @@ def cancel_subscription(current_user: dict = Depends(rate_limit(10, 300, "cancel
     user = db.query(UserSubscription).filter_by(user_id=current_user["uid"]).with_for_update().first()
     if not user or not user.billing_plan_id:
         raise HTTPException(404, "Subscription not found.")
-    _reconcile(user)
-    if user.billing_status not in _TERMINAL and not user.cancel_requested:
-        result = _gateway(razorpay_client.subscription.cancel, user.razorpay_subscription_id,
-                          {"cancel_at_cycle_end": user.billing_status == "active"})
-        user.billing_status = result["status"]
-        user.cancel_requested = True
-    db.commit()
+    try:
+        _reconcile(user)
+        if user.billing_status not in _TERMINAL and not user.cancel_requested:
+            gw = _require_gateway()
+            result = _gateway(
+                gw.cancel_subscription,
+                user.razorpay_subscription_id,
+                cancel_at_cycle_end=(user.billing_status == "active"),
+            )
+            user.billing_status = result.get("status") or user.billing_status
+            user.cancel_requested = True
+        db.commit()
+    except Exception:
+        _safe_rollback(db)
+        raise
     return _billing_info(user)
 
 
@@ -1488,7 +1709,7 @@ async def _webhook_body(request: Request):
 def razorpay_webhook(request: Request, db: Session = Depends(get_db),
                      raw_body: bytes = Depends(_webhook_body)):
     """Handle Razorpay server-to-server webhooks with HMAC-SHA256 verification."""
-    secret = os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip()
+    secret = _razorpay_webhook_secret()
     if not secret or _is_placeholder_value(secret):
         raise HTTPException(status_code=503, detail="Razorpay webhook verification is not configured.")
 
@@ -1512,8 +1733,18 @@ def razorpay_webhook(request: Request, db: Session = Depends(get_db),
     )
 
     payload_obj = payload.get("payload") if isinstance(payload.get("payload"), dict) else {}
-    payment_entity = (payload_obj.get("payment") or {}).get("entity") or {}
-    order_entity = (payload_obj.get("order") or {}).get("entity") or {}
+    payment_wrapper = payload_obj.get("payment")
+    payment_entity = (
+        payment_wrapper.get("entity")
+        if isinstance(payment_wrapper, dict) and isinstance(payment_wrapper.get("entity"), dict)
+        else {}
+    )
+    order_wrapper = payload_obj.get("order")
+    order_entity = (
+        order_wrapper.get("entity")
+        if isinstance(order_wrapper, dict) and isinstance(order_wrapper.get("entity"), dict)
+        else {}
+    )
     order_id = payment_entity.get("order_id") or order_entity.get("id")
     payment_id = payment_entity.get("id")
     notes = payment_entity.get("notes") if isinstance(payment_entity.get("notes"), dict) else {}
@@ -1540,13 +1771,31 @@ def razorpay_webhook(request: Request, db: Session = Depends(get_db),
         db.add(webhook_event)
 
         if event_type.startswith("subscription."):
-            sub_id = ((payload_obj.get("subscription") or {}).get("entity") or {}).get("id")
-            if not sub_id:
+            sub_wrapper = payload_obj.get("subscription")
+            if not isinstance(sub_wrapper, dict):
+                raise HTTPException(400, "Malformed subscription payload.")
+            sub_entity = sub_wrapper.get("entity")
+            if not isinstance(sub_entity, dict):
+                raise HTTPException(400, "Malformed subscription payload.")
+            sub_id = sub_entity.get("id")
+            if not isinstance(sub_id, str) or not sub_id.strip():
                 raise HTTPException(400, "Missing subscription ID.")
+            sub_id = sub_id.strip()
             user = db.query(UserSubscription).filter_by(razorpay_subscription_id=sub_id).with_for_update().one_or_none()
             if user and user.billing_plan_id:
                 webhook_event.user_id = user.user_id
                 _reconcile(user)
+
+        elif event_type == "payment.failed":
+            safe_reason = _redact_secrets_in_text(
+                str(payment_entity.get("error_code") or payment_entity.get("status") or "failed")
+            )[:64]
+            logger.info(
+                "Razorpay payment.failed webhook recorded event_id=%s has_order=%s reason=%s",
+                provider_event_id,
+                bool(order_id),
+                safe_reason,
+            )
 
         elif event_type in {"payment.captured", "order.paid"} and order_id:
             order = (
@@ -1588,6 +1837,7 @@ def razorpay_webhook(request: Request, db: Session = Depends(get_db),
                 user_record = (
                     db.query(UserSubscription)
                     .filter(UserSubscription.user_id == order.user_id)
+                    .with_for_update()
                     .first()
                 )
                 if user_record is None:
