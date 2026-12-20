@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Check, Globe, IndianRupee, ShieldCheck, Sparkles, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { api, devError, extractErrorMessage, networkErrorMessage } from '../lib/config';
+import { api, devError, extractErrorMessage, extractSafeErrorMessageFromBody, networkErrorMessage, parseErrorDetail } from '../lib/config';
 
 interface PricingModalProps {
   isOpen: boolean;
@@ -165,6 +165,7 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
   const [error, setError] = useState<string | null>(null);
   const [billingCycle, setBillingCycle] = useState<BillingCycle>('monthly');
   const [currency, setCurrency] = useState<Currency>('USD');
+  const [unsupportedCurrency, setUnsupportedCurrency] = useState<Currency | null>(null);
   const [selectedTier, setSelectedTier] = useState<PaidTierId>('indie');
 
   const [billing, setBilling] = useState<BillingInfo | null>(null);
@@ -220,6 +221,7 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
 
   const handleClose = useCallback(() => {
     if (isLoading) return;
+    setUnsupportedCurrency(null);
     setError(null);
     onClose();
   }, [isLoading, onClose]);
@@ -261,7 +263,14 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
     });
 
     if (!checkoutRes.ok) {
-      setError(await extractErrorMessage(checkoutRes, 'Could not start checkout. Please try again.'));
+      const body = await checkoutRes.text();
+      const detail = parseErrorDetail(body);
+      if (detail && typeof detail === 'object' && 'code' in detail &&
+          detail.code === 'TUFF_SUBSCRIPTION_CURRENCY_UNAVAILABLE') {
+        setUnsupportedCurrency(currency);
+      } else {
+        setError(extractSafeErrorMessageFromBody(checkoutRes.status, body, 'Could not start checkout. Please try again.'));
+      }
       setLoadingTier(null);
       return;
     }
@@ -340,6 +349,7 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
     }
 
     setLoadingTier(tierId);
+    setUnsupportedCurrency(null);
     setError(null);
 
     try {
@@ -412,7 +422,8 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
             <div className="tuff-pill-toggle" role="group" aria-label="Currency and payment region">
               <button
                 type="button"
-                onClick={() => setCurrency('USD')}
+                disabled={isLoading}
+                onClick={() => { setUnsupportedCurrency(null); setCurrency('USD'); }}
                 aria-pressed={currency === 'USD'}
                 className={`tuff-pill-btn ${currency === 'USD' ? 'is-active' : ''}`}
               >
@@ -421,7 +432,8 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
               </button>
               <button
                 type="button"
-                onClick={() => setCurrency('INR')}
+                disabled={isLoading}
+                onClick={() => { setUnsupportedCurrency(null); setCurrency('INR'); }}
                 aria-pressed={currency === 'INR'}
                 className={`tuff-pill-btn ${currency === 'INR' ? 'is-active' : ''}`}
               >
@@ -447,6 +459,17 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
           </div>
         )}
 
+        {unsupportedCurrency && (
+          <div className="tuff-pricing-error" role="alert">
+            Razorpay currently cannot start {unsupportedCurrency} subscriptions for Tuff.
+            {unsupportedCurrency === 'USD' && (
+              <button type="button" className="tuff-pill-btn" onClick={() => {
+                setCurrency('INR');
+                setUnsupportedCurrency(null);
+              }}>View INR prices</button>
+            )}
+          </div>
+        )}
         {error && (
           <div className="tuff-pricing-error" role="alert">
             {error}

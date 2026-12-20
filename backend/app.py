@@ -1199,11 +1199,24 @@ def bootstrap_me(
 _TERMINAL = {"completed", "expired", "cancelled"}
 
 
-def _gateway(operation, *args):
+def _gateway(operation, *args, checkout_currency=None):
     if razorpay_client is None:
         raise HTTPException(503, "Razorpay subscriptions are not configured.")
     try:
         return operation(*args, timeout=10)
+    except razorpay.errors.BadRequestError as exc:
+        reason = str(exc).strip().lower()
+        if checkout_currency and "currency" in reason and (
+            "not supported" in reason or "unsupported" in reason
+        ):
+            logger.warning("Razorpay rejected subscription currency %s", checkout_currency)
+            raise HTTPException(422, detail={
+                "code": "TUFF_SUBSCRIPTION_CURRENCY_UNAVAILABLE",
+                "currency": checkout_currency,
+                "message": f"Razorpay does not currently accept {checkout_currency} subscriptions for Tuff.",
+            }) from exc
+        logger.warning("Razorpay rejected %s", getattr(operation, "__qualname__", "request"))
+        raise HTTPException(502, "Razorpay rejected the request. Please contact support.") from exc
     except Exception as exc:
         logger.warning("Razorpay request failed (%s)", type(exc).__name__)
         raise HTTPException(502, "Razorpay could not complete the request. Please retry.") from exc
@@ -1219,7 +1232,7 @@ def _plan_id(db, req):
         "period": req.plan, "interval": 1,
         "item": {"name": f"Tuff {req.tier.title()} {req.plan}",
                  "amount": amount, "currency": req.currency},
-    })
+    }, checkout_currency=req.currency)
     try:
         with db.begin_nested():
             db.add(BillingPlan(catalog_key=key, plan_id=plan["id"]))
@@ -1300,7 +1313,7 @@ def create_subscription(req: SubscriptionRequest, current_user: dict = Depends(r
         "plan_id": plan_id, "quantity": 1, "customer_notify": True,
         "total_count": 120 if req.plan == "monthly" else 10,
         "expire_by": int(time.time()) + 1800,
-    })
+    }, checkout_currency=req.currency)
     user.razorpay_subscription_id = sub["id"]
     user.billing_plan_id = plan_id
     user.billing_tier = req.tier

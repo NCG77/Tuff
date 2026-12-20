@@ -1006,6 +1006,21 @@ def test_checkout_prices(isolated_api, gateway, tier, usd, inr, currency, cycle)
     assert gateway.subscription.create.call_args.args[0]["total_count"] == (120 if cycle == "monthly" else 10)
 
 
+@pytest.mark.parametrize("stage", ["plan", "subscription"])
+def test_rejected_checkout_currency_is_not_retried_or_converted(isolated_api, gateway, stage):
+    getattr(gateway, stage).create.side_effect = app_module.razorpay.errors.BadRequestError(
+        "Currency provided is not supported"
+    )
+    tc = isolated_api["client"]
+    res = tc.post("/api/subscriptions", json={"tier": "indie", "plan": "monthly", "currency": "USD"})
+    assert res.status_code == 422
+    assert res.json()["detail"]["code"] == "TUFF_SUBSCRIPTION_CURRENCY_UNAVAILABLE"
+    assert res.json()["detail"]["currency"] == "USD"
+    gateway.plan.create.assert_called_once()
+    assert gateway.subscription.create.call_count == (1 if stage == "subscription" else 0)
+    assert tc.get("/api/subscriptions").json()["status"] is None
+
+
 def test_recurring_subscription(isolated_api, gateway):
     tc = isolated_api["client"]
     assert tc.post("/api/subscriptions", json={"currency": "USD"}).status_code == 200
