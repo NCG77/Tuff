@@ -37,6 +37,7 @@ from app import (
 from db import (
     AwsConnection,
     Base,
+    BillingPlan,
     InfrastructureLog,
     NotificationChannel,
     PaymentOrder,
@@ -1040,6 +1041,47 @@ def test_recurring_subscription(isolated_api, gateway):
         db.get(UserSubscription, isolated_api["uid"]).paid_until = datetime.now(timezone.utc) - timedelta(days=1)
         db.commit()
     assert tc.post("/api/user/sync").json()["tier"] == "free"
+
+
+def test_gateway_maps_razorpay_errors(isolated_api, gateway):
+    tc = isolated_api["client"]
+
+    # Razorpay 401 {"error": "Unauthorized"} surfaces as ServerError("") in razorpay==2.0.1.
+    gateway.plan.create.side_effect = app_module.razorpay.errors.ServerError("")
+    res_unauth = tc.post("/api/subscriptions", json={"tier": "indie", "plan": "monthly", "currency": "INR"})
+    assert res_unauth.status_code == 503
+    assert "not configured" not in res_unauth.json()["detail"].lower()
+    assert "subscription billing" in res_unauth.json()["detail"].lower()
+
+    # Currency / international enablement errors give a switch-currency hint.
+    gateway.plan.create.side_effect = app_module.razorpay.errors.BadRequestError("Currency not supported")
+    res_curr = tc.post("/api/subscriptions", json={"tier": "indie", "plan": "monthly", "currency": "USD"})
+    assert res_curr.status_code == 502
+    assert "inr" in res_curr.json()["detail"].lower()
+    assert "usd" in res_curr.json()["detail"].lower()
+
+
+def test_plan_cached_when_subscription_create_fails(isolated_api, gateway):
+    tc = isolated_api["client"]
+    SessionCls = isolated_api["session_cls"]
+
+    gateway.subscription.create.side_effect = app_module.razorpay.errors.BadRequestError("Temporary failure")
+    first = tc.post("/api/subscriptions", json={"tier": "indie", "plan": "monthly", "currency": "INR"})
+    assert first.status_code == 502
+    assert gateway.plan.create.call_count == 1
+
+    with SessionCls() as db:
+        cached = db.query(BillingPlan).all()
+        assert len(cached) == 1
+        assert cached[0].plan_id == "plan_1"
+
+    # Retry succeeds and reuses the cached plan instead of creating an orphan.
+    gateway.subscription.create.side_effect = None
+    gateway.subscription.create.return_value = {"id": "sub_retry"}
+    second = tc.post("/api/subscriptions", json={"tier": "indie", "plan": "monthly", "currency": "INR"})
+    assert second.status_code == 200
+    assert second.json() == {"key": "rzp_test_dummy", "subscription_id": "sub_retry"}
+    assert gateway.plan.create.call_count == 1
 
 
 class TestPaymentWebhooksIdempotency:
