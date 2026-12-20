@@ -147,14 +147,21 @@ const TIERS: TierConfig[] = [
 
 function loadScript(src: string): Promise<boolean> {
   return new Promise((resolve) => {
-    if (document.querySelector(`script[src="${src}"]`)) {
-      resolve(true);
-      return;
+    const existing = document.querySelector<HTMLScriptElement>(`script[src="${src}"]`);
+    if (existing) {
+      if (typeof window.Razorpay === 'function') {
+        resolve(true);
+        return;
+      }
+      existing.remove();
     }
     const script = document.createElement('script');
     script.src = src;
     script.onload = () => resolve(true);
-    script.onerror = () => resolve(false);
+    script.onerror = () => {
+      script.remove();
+      resolve(false);
+    };
     document.body.appendChild(script);
   });
 }
@@ -164,7 +171,7 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
   const [loadingTier, setLoadingTier] = useState<PaidTierId | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [billingCycle, setBillingCycle] = useState<BillingCycle>('monthly');
-  const [currency, setCurrency] = useState<Currency>('USD');
+  const [currency, setCurrency] = useState<Currency>('INR');
   const [selectedTier, setSelectedTier] = useState<PaidTierId>('indie');
 
   const [billing, setBilling] = useState<BillingInfo | null>(null);
@@ -274,56 +281,62 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
     }
     const tierMeta = TIERS.find((t) => t.id === tierId);
 
-    const paymentObject = new window.Razorpay({
-      key: subscription.key,
-      name: 'Tuff',
-      description: `Tuff ${tierMeta?.name ?? tierId} (${billingCycle})`,
-      subscription_id: subscription.subscription_id,
-      prefill: { email: user.email || '' },
-      theme: { color: '#745638' },
-      modal: {
-        ondismiss: () => { setLoadingTier(null); void refreshBilling(); },
-      },
-      handler: async (response: RazorpayPaymentResponse) => {
-        try {
-          const verifyRes = await fetch(api.endpoints.verifyPayment, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-              razorpay_subscription_id: response.razorpay_subscription_id,
-              razorpay_payment_id: response.razorpay_payment_id,
-              razorpay_signature: response.razorpay_signature,
-            }),
-          });
+    try {
+      const paymentObject = new window.Razorpay({
+        key: subscription.key,
+        name: 'Tuff',
+        description: `Tuff ${tierMeta?.name ?? tierId} (${billingCycle})`,
+        subscription_id: subscription.subscription_id,
+        prefill: { email: user.email || '' },
+        theme: { color: '#745638' },
+        modal: {
+          ondismiss: () => { setLoadingTier(null); void refreshBilling(); },
+        },
+        handler: async (response: RazorpayPaymentResponse) => {
+          try {
+            const verifyRes = await fetch(api.endpoints.verifyPayment, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                razorpay_subscription_id: response.razorpay_subscription_id,
+                razorpay_payment_id: response.razorpay_payment_id,
+                razorpay_signature: response.razorpay_signature,
+              }),
+            });
 
-          if (verifyRes.status === 202) {
-            setError('Awaiting payment confirmation. Refresh your dashboard shortly. Please do not pay again.');
-            void refreshBilling();
-            return;
+            if (verifyRes.status === 202) {
+              setError('Awaiting payment confirmation. Refresh your dashboard shortly. Please do not pay again.');
+              void refreshBilling();
+              return;
+            }
+            if (!verifyRes.ok) {
+              setError(
+                await extractErrorMessage(
+                  verifyRes,
+                  'We could not confirm your payment. If you were charged, contact support and we will sort it out.',
+                ),
+              );
+              return;
+            }
+
+            const verifyData = (await verifyRes.json()) as RazorpayVerifyResponse;
+            onSuccess(verifyData.credits ?? 0, verifyData.tier ?? tierId);
+            onClose();
+          } catch (e) {
+            devError('Payment verification failed', e);
+            setError('Payment went through but confirmation failed. Please contact support.');
+          } finally {
+            setLoadingTier(null);
           }
-          if (!verifyRes.ok) {
-            setError(
-              await extractErrorMessage(
-                verifyRes,
-                'We could not confirm your payment. If you were charged, contact support and we will sort it out.',
-              ),
-            );
-            return;
-          }
+        },
+      });
 
-          const verifyData = (await verifyRes.json()) as RazorpayVerifyResponse;
-          onSuccess(verifyData.credits ?? 0, verifyData.tier ?? tierId);
-          onClose();
-        } catch (e) {
-          devError('Payment verification failed', e);
-          setError('Payment went through but confirmation failed. Please contact support.');
-        } finally {
-          setLoadingTier(null);
-        }
-      },
-    });
-
-    paymentObject.open();
+      paymentObject.open();
+    } catch (e) {
+      devError('Razorpay checkout failed to open', e);
+      setError('Could not open checkout right now. Please refresh and try again.');
+      setLoadingTier(null);
+    }
   };
 
   const handleSelectTier = async (tierId: TierId) => {
