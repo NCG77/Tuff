@@ -1,9 +1,15 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Globe, IndianRupee, ShieldCheck, Sparkles, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { api, devError, extractErrorMessage, networkErrorMessage } from '../lib/config';
+import {
+  api,
+  devError,
+  extractErrorMessage,
+  networkErrorMessage,
+  sanitizeErrorText,
+} from '../lib/config';
 
 interface PricingModalProps {
   isOpen: boolean;
@@ -20,6 +26,24 @@ interface RazorpayPaymentResponse {
   razorpay_subscription_id: string;
   razorpay_payment_id: string;
   razorpay_signature: string;
+}
+
+interface RazorpayPaymentFailedResponse {
+  error?: {
+    code?: string;
+    description?: string;
+    source?: string;
+    step?: string;
+    reason?: string;
+  };
+}
+
+interface RazorpayInstance {
+  open: () => void;
+  on: (
+    event: 'payment.failed',
+    handler: (response: RazorpayPaymentFailedResponse) => void,
+  ) => void;
 }
 
 interface RazorpayCheckoutOptions {
@@ -68,8 +92,33 @@ interface TierConfig {
 
 declare global {
   interface Window {
-    Razorpay: new (options: RazorpayCheckoutOptions) => { open: () => void };
+    Razorpay: new (options: RazorpayCheckoutOptions) => RazorpayInstance;
   }
+}
+
+const PAYMENT_FAILED_FALLBACK =
+  'Payment could not be completed. Please try another payment method or retry checkout.';
+
+function formatPaymentFailureMessage(response?: RazorpayPaymentFailedResponse): string {
+  const rawDescription =
+    typeof response?.error?.description === 'string' ? response.error.description.trim() : '';
+  if (!rawDescription) return PAYMENT_FAILED_FALLBACK;
+
+  // Reject raw error codes, snake_case tokens, provider IDs, or URLs.
+  if (
+    /^[A-Z0-9_]+$/.test(rawDescription) ||
+    /\b(?:BAD_REQUEST_ERROR|GATEWAY_ERROR|SERVER_ERROR|INTERNAL_SERVER_ERROR)\b/i.test(rawDescription) ||
+    /\b(?:pay|sub|order|plan|cust|rzp)_[A-Za-z0-9]+\b/.test(rawDescription) ||
+    /https?:\/\//i.test(rawDescription) ||
+    /\b[a-z]+_[a-z_]+\b/.test(rawDescription)
+  ) {
+    return PAYMENT_FAILED_FALLBACK;
+  }
+
+  const sanitized = sanitizeErrorText(rawDescription, PAYMENT_FAILED_FALLBACK);
+  if (sanitized === PAYMENT_FAILED_FALLBACK) return PAYMENT_FAILED_FALLBACK;
+
+  return /^payment failed\b/i.test(sanitized) ? sanitized : `Payment failed: ${sanitized}`;
 }
 
 const RAZORPAY_SDK = 'https://checkout.razorpay.com/v1/checkout.js';
@@ -176,10 +225,26 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
 
   const [billing, setBilling] = useState<BillingInfo | null>(null);
   const [cancelling, setCancelling] = useState(false);
+  const actionInFlightRef = useRef(false);
   const isLoading = loadingTier !== null || cancelling;
   const ended = !billing?.status || ['completed', 'cancelled', 'expired'].includes(billing.status);
   const paidThrough = billing?.paid_until ? new Date(billing.paid_until) : null;
-  const subscribed = (!ended && billing?.status !== 'created') || billing?.has_access;
+  const hasUnfinishedCheckout = billing?.status === 'created';
+  const subscribed = (!ended && !hasUnfinishedCheckout) || billing?.has_access;
+  const unfinishedTierName = hasUnfinishedCheckout
+    ? TIERS.find((t) => t.id === billing.tier)?.name ?? billing.tier
+    : null;
+
+  const resetCheckoutState = () => {
+    actionInFlightRef.current = false;
+    setLoadingTier(null);
+  };
+
+  const matchesUnfinishedCheckout = (tierId: TierId) =>
+    hasUnfinishedCheckout &&
+    billing?.tier === tierId &&
+    billing?.plan === billingCycle &&
+    billing?.currency === currency;
 
   const fetchBilling = useCallback(async (signal?: AbortSignal): Promise<BillingInfo | null> => {
     if (!user) return null;
@@ -207,8 +272,10 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
   }, [isOpen, refreshBilling]);
 
   const cancel = async () => {
-    if (!user || !window.confirm(billing?.status === 'created'
+    if (!user || actionInFlightRef.current) return;
+    if (!window.confirm(billing?.status === 'created'
       ? 'Discard this unfinished checkout?' : 'Stop automatic renewal? Access continues through the paid period.')) return;
+    actionInFlightRef.current = true;
     setCancelling(true);
     setError(null);
     try {
@@ -221,12 +288,13 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
     } catch {
       setError(networkErrorMessage());
     } finally {
+      actionInFlightRef.current = false;
       setCancelling(false);
     }
   };
 
   const handleClose = useCallback(() => {
-    if (isLoading) return;
+    if (isLoading || actionInFlightRef.current) return;
     setError(null);
     onClose();
   }, [isLoading, onClose]);
@@ -248,11 +316,14 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
   if (!isOpen) return null;
 
   const handleRazorpayCheckout = async (tierId: PaidTierId, token: string) => {
-    if (!user) return;
+    if (!user) {
+      resetCheckoutState();
+      return;
+    }
     const sdkLoaded = await loadScript(RAZORPAY_SDK);
     if (!sdkLoaded) {
       setError('Could not load the payment provider. Check your connection or any ad blockers.');
-      setLoadingTier(null);
+      resetCheckoutState();
       return;
     }
 
@@ -269,14 +340,14 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
 
     if (!checkoutRes.ok) {
       setError(await extractErrorMessage(checkoutRes, 'Could not start checkout. Please try again.'));
-      setLoadingTier(null);
+      resetCheckoutState();
       return;
     }
 
     const subscription = (await checkoutRes.json()) as SubscriptionResponse;
     if (!/^rzp_(live|test)_/.test(subscription.key) || !subscription.subscription_id) {
       setError('Invalid checkout configuration. Please contact support.');
-      setLoadingTier(null);
+      resetCheckoutState();
       return;
     }
     const tierMeta = TIERS.find((t) => t.id === tierId);
@@ -290,7 +361,10 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
         prefill: { email: user.email || '' },
         theme: { color: '#745638' },
         modal: {
-          ondismiss: () => { setLoadingTier(null); void refreshBilling(); },
+          ondismiss: () => {
+            resetCheckoutState();
+            void refreshBilling();
+          },
         },
         handler: async (response: RazorpayPaymentResponse) => {
           try {
@@ -326,22 +400,41 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
             devError('Payment verification failed', e);
             setError('Payment went through but confirmation failed. Please contact support.');
           } finally {
-            setLoadingTier(null);
+            resetCheckoutState();
           }
         },
+      });
+
+      paymentObject.on('payment.failed', (resp: RazorpayPaymentFailedResponse) => {
+        devError('Razorpay payment failed', {
+          code: resp?.error?.code,
+          reason: resp?.error?.reason,
+          step: resp?.error?.step,
+        });
+        resetCheckoutState();
+        setError(formatPaymentFailureMessage(resp));
       });
 
       paymentObject.open();
     } catch (e) {
       devError('Razorpay checkout failed to open', e);
       setError('Could not open checkout right now. Please refresh and try again.');
-      setLoadingTier(null);
+      resetCheckoutState();
     }
   };
 
   const handleSelectTier = async (tierId: TierId) => {
     if (tierId === 'free') {
       handleClose();
+      return;
+    }
+
+    if (actionInFlightRef.current) return;
+
+    if (hasUnfinishedCheckout && !matchesUnfinishedCheckout(tierId)) {
+      setError(
+        `Resume or discard your unfinished ${unfinishedTierName} (${billing?.plan}, ${billing?.currency}) checkout before choosing another plan.`,
+      );
       return;
     }
 
@@ -352,6 +445,7 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
       return;
     }
 
+    actionInFlightRef.current = true;
     setLoadingTier(tierId);
     setError(null);
 
@@ -361,7 +455,7 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
     } catch (e) {
       devError('Payment initialisation failed', e);
       setError(networkErrorMessage());
-      setLoadingTier(null);
+      resetCheckoutState();
     }
   };
 
@@ -446,15 +540,24 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
         </div>
 
         {billing?.status && (!ended || subscribed) && (
-          <div className="tuff-pricing-footer" role="status">
+          <div className="tuff-pricing-footer tuff-billing-status" role="status">
             <span>
-              {billing.tier} · {billing.currency} · {billing.plan} · {billing.status}
-              {paidThrough && ` · Paid through ${paidThrough.toLocaleDateString()}`}
-              {billing.cancel_requested && ' · Renewal off'}
+              {hasUnfinishedCheckout ? (
+                <>
+                  Unfinished checkout: {unfinishedTierName} · {billing.currency} · {billing.plan}.
+                  {' '}Resume it below or discard it to switch plans.
+                </>
+              ) : (
+                <>
+                  {billing.tier} · {billing.currency} · {billing.plan} · {billing.status}
+                  {paidThrough && ` · Paid through ${paidThrough.toLocaleDateString()}`}
+                  {billing.cancel_requested && ' · Renewal off'}
+                </>
+              )}
             </span>
             {!ended && !billing.cancel_requested && (
               <button className="tuff-pill-btn" type="button" disabled={isLoading} onClick={cancel}>
-                {billing.status === 'created' ? 'Discard checkout' : 'Cancel renewal'}
+                {hasUnfinishedCheckout ? 'Discard checkout' : 'Cancel renewal'}
               </button>
             )}
           </div>
@@ -469,19 +572,28 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
         <div className="tuff-pricing-grid">
           {TIERS.map((tier) => {
             const isPaid = tier.id !== 'free';
-            const isSelected = isPaid && selectedTier === tier.id;
+            const isUnfinishedMatch = isPaid && matchesUnfinishedCheckout(tier.id);
+            const isBlockedByUnfinished = hasUnfinishedCheckout && isPaid && !isUnfinishedMatch;
+            const isSelected = isPaid && (isUnfinishedMatch || (!hasUnfinishedCheckout && selectedTier === tier.id));
             const isBusy = loadingTier === tier.id;
             const price = tier.prices[currency][billingCycle];
+            const helperId = isBlockedByUnfinished ? `tier-helper-${tier.id}` : undefined;
+            const isDisabled = isLoading || (isPaid && Boolean(subscribed)) || isBlockedByUnfinished;
+            const helperText = isBlockedByUnfinished
+              ? billing?.tier === tier.id
+                ? `Switch to ${billing.plan} · ${billing.currency} to resume, or discard the unfinished checkout first.`
+                : 'Resume or discard your unfinished checkout first.'
+              : null;
 
             return (
               <div
                 key={tier.id}
                 onClick={() => {
-                  if (isPaid) setSelectedTier(tier.id as PaidTierId);
+                  if (isPaid && !isBlockedByUnfinished) setSelectedTier(tier.id as PaidTierId);
                 }}
                 className={`tuff-tier-card ${tier.recommended ? 'is-recommended' : ''} ${
                   isSelected ? 'is-selected' : ''
-                }`}
+                } ${isBlockedByUnfinished ? 'is-muted' : ''}`}
               >
                 {tier.recommended && (
                   <div className="tuff-tier-badge">
@@ -516,19 +628,31 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
                   ))}
                 </ul>
 
-                <button
-                  type="button"
-                  disabled={isLoading || (isPaid && Boolean(subscribed))}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void handleSelectTier(tier.id);
-                  }}
-                  className={`tuff-tier-cta ${
-                    tier.recommended ? 'is-primary' : isPaid ? 'is-secondary' : 'is-ghost'
-                  }`}
-                >
-                  {isBusy ? 'Starting Checkout…' : tier.ctaLabel}
-                </button>
+                <div className="tuff-tier-action">
+                  <button
+                    type="button"
+                    disabled={isDisabled}
+                    aria-describedby={helperId}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleSelectTier(tier.id);
+                    }}
+                    className={`tuff-tier-cta ${isLoading ? 'is-busy' : ''} ${
+                      tier.recommended ? 'is-primary' : isPaid ? 'is-secondary' : 'is-ghost'
+                    }`}
+                  >
+                    {isBusy
+                      ? 'Starting Checkout…'
+                      : isUnfinishedMatch
+                        ? 'Resume Checkout'
+                        : tier.ctaLabel}
+                  </button>
+                  {helperText && (
+                    <p id={helperId} className="tuff-tier-helper">
+                      {helperText}
+                    </p>
+                  )}
+                </div>
               </div>
             );
           })}
@@ -711,6 +835,26 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
         .tuff-tier-card.is-selected {
           border-color: var(--accent-strong);
         }
+        .tuff-tier-card.is-muted {
+          opacity: 0.78;
+        }
+        .tuff-tier-action {
+          display: flex;
+          flex-direction: column;
+          gap: 6px;
+        }
+        .tuff-tier-helper {
+          margin: 0;
+          font-size: 11px;
+          line-height: 1.35;
+          color: var(--text-muted);
+          text-align: center;
+        }
+        .tuff-billing-status {
+          flex-wrap: wrap;
+          margin-top: 0;
+          margin-bottom: 16px;
+        }
         .tuff-tier-badge {
           position: absolute;
           top: -11px;
@@ -793,6 +937,9 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
         }
         .tuff-tier-cta:disabled {
           opacity: 0.65;
+          cursor: not-allowed;
+        }
+        .tuff-tier-cta.is-busy:disabled {
           cursor: wait;
         }
         .tuff-tier-cta.is-primary {
