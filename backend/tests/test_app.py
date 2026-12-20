@@ -45,6 +45,7 @@ from db import (
     UserSubscription,
     get_db,
 )
+from razorpay_service import RazorpayGatewayError, build_catalog_key
 from security import get_current_user
 
 client = TestClient(app)
@@ -971,19 +972,67 @@ class TestAnalyzeExecuteAndIamRoutes:
         mock_engine.revoke_security_group_ingress.assert_called_once_with("sg-0123456789abcdef0")
 
 
+def _seed_billing_plan(
+    session_cls,
+    *,
+    tier: str = "indie",
+    cycle: str = "monthly",
+    currency: str = "INR",
+    plan_id: str = "plan_1",
+    mode: str = "test",
+    merchant_account: str = "default",
+    pricing_version: str = "v1",
+    status: str = "active",
+    amount: int | None = None,
+) -> str:
+    if amount is None:
+        amount = app_module.PLAN_CATALOG[tier][cycle]["usd_cents" if currency == "USD" else "inr_paise"]
+    catalog_key = build_catalog_key(mode, merchant_account, pricing_version, tier, cycle, currency, amount)
+    with session_cls() as db:
+        existing = db.get(BillingPlan, catalog_key)
+        if existing is None:
+            db.add(
+                BillingPlan(
+                    catalog_key=catalog_key,
+                    plan_id=plan_id,
+                    mode=mode,
+                    merchant_account=merchant_account,
+                    pricing_version=pricing_version,
+                    tier=tier,
+                    billing_cycle=cycle,
+                    currency=currency,
+                    amount=amount,
+                    status=status,
+                )
+            )
+        else:
+            existing.plan_id = plan_id
+            existing.status = status
+        db.commit()
+    return catalog_key
+
+
 @pytest.fixture()
 def gateway(monkeypatch):
-    client = app_module.razorpay.Client(auth=("rzp_test_dummy", "test_secret"))
-    monkeypatch.setattr(app_module, "razorpay_client", client)
-    monkeypatch.setattr(app_module, "RAZORPAY_KEY_ID", "rzp_test_dummy")
-    monkeypatch.setenv("RAZORPAY_WEBHOOK_SECRET", "test_webhook")
-    client.plan.create = MagicMock(return_value={"id": "plan_1"})
-    client.subscription.create = MagicMock(return_value={"id": "sub_1"})
-    client.subscription.fetch = MagicMock(return_value={
+    gw = MagicMock()
+    gw.configured = True
+    gw.mode = "test"
+    gw.create_plan = MagicMock(side_effect=AssertionError("create_plan must never be called during checkout"))
+    gw.list_plans = MagicMock(return_value={"entity": "collection", "count": 0, "items": []})
+    gw.list_subscriptions = MagicMock(return_value={"entity": "collection", "count": 0, "items": []})
+    gw.create_subscription = MagicMock(return_value={"id": "sub_1"})
+    gw.fetch_subscription = MagicMock(return_value={
         "id": "sub_1", "plan_id": "plan_1", "quantity": 1, "status": "created", "paid_count": 0,
     })
-    client.subscription.cancel = MagicMock(return_value={"status": "active"})
-    return client
+    gw.cancel_subscription = MagicMock(return_value={"status": "active"})
+    gw.fetch_payment = MagicMock(return_value={})
+    monkeypatch.setattr(app_module, "razorpay_gateway", gw)
+    monkeypatch.setattr(app_module, "RAZORPAY_KEY_ID", "rzp_test_dummy")
+    monkeypatch.setattr(app_module, "RAZORPAY_KEY_SECRET", "test_secret")
+    monkeypatch.setattr(app_module, "RAZORPAY_MERCHANT_ACCOUNT", "default")
+    monkeypatch.setattr(app_module, "RAZORPAY_PRICING_VERSION", "v1")
+    monkeypatch.setenv("RAZORPAY_WEBHOOK_SECRET", "test_webhook")
+    return gw
 
 
 @pytest.mark.parametrize("tier,usd,inr", [
@@ -995,21 +1044,41 @@ def gateway(monkeypatch):
 @pytest.mark.parametrize("cycle", ["monthly", "yearly"])
 def test_checkout_prices(isolated_api, gateway, tier, usd, inr, currency, cycle):
     tc = isolated_api["client"]
+    expected_amount = (usd if currency == "USD" else inr)[cycle == "yearly"]
+    catalog_key = _seed_billing_plan(
+        isolated_api["session_cls"],
+        tier=tier,
+        cycle=cycle,
+        currency=currency,
+        plan_id=f"plan_{tier}_{cycle}_{currency}",
+        amount=expected_amount,
+    )
+    gateway.fetch_subscription.return_value["plan_id"] = f"plan_{tier}_{cycle}_{currency}"
     payload = {"tier": tier, "plan": cycle, "currency": currency}
     for _ in range(2):
         res = tc.post("/api/subscriptions", json=payload)
+        assert res.status_code == 200
         assert res.json() == {"key": "rzp_test_dummy", "subscription_id": "sub_1"}
-    gateway.subscription.create.assert_called_once()
-    plan = gateway.plan.create.call_args.args[0]
-    assert plan["period"] == cycle and plan["interval"] == 1
-    assert plan["item"]["currency"] == currency
-    assert plan["item"]["amount"] == (usd if currency == "USD" else inr)[cycle == "yearly"]
-    assert gateway.subscription.create.call_args.args[0]["total_count"] == (120 if cycle == "monthly" else 10)
+    gateway.create_plan.assert_not_called()
+    gateway.create_subscription.assert_called_once()
+    sub_payload = gateway.create_subscription.call_args.args[0]
+    assert sub_payload["plan_id"] == f"plan_{tier}_{cycle}_{currency}"
+    assert sub_payload["total_count"] == (120 if cycle == "monthly" else 10)
+    assert sub_payload["notes"] == {
+        "user_id": isolated_api["uid"],
+        "tier": tier,
+        "plan": cycle,
+        "currency": currency,
+        "pricing_version": "v1",
+        "catalog_key": catalog_key,
+    }
 
 
 def test_recurring_subscription(isolated_api, gateway):
     tc = isolated_api["client"]
+    _seed_billing_plan(isolated_api["session_cls"], tier="indie", cycle="monthly", currency="USD", plan_id="plan_1")
     assert tc.post("/api/subscriptions", json={"currency": "USD"}).status_code == 200
+    gateway.create_plan.assert_not_called()
     verify = "/api/user/verify-payment"
     payload = {"razorpay_subscription_id": "sub_other", "razorpay_payment_id": "pay_1",
                "razorpay_signature": "invalid"}
@@ -1017,8 +1086,14 @@ def test_recurring_subscription(isolated_api, gateway):
     payload["razorpay_subscription_id"] = "sub_1"
     assert tc.post(verify, json=payload).status_code == 400
     payload["razorpay_signature"] = hmac.new(b"test_secret", b"pay_1|sub_1", hashlib.sha256).hexdigest()
-    assert tc.post(verify, json=payload).status_code == 202
-    sub = gateway.subscription.fetch.return_value
+    pending_res = tc.post(verify, json=payload)
+    assert pending_res.status_code == 202
+    assert pending_res.json() == {"status": "pending"}
+    with isolated_api["session_cls"]() as db:
+        u = db.get(UserSubscription, isolated_api["uid"])
+        assert u.effective_tier == "free"
+        assert u.credits == 1000
+    sub = gateway.fetch_subscription.return_value
     sub.update(status="active", paid_count=1, current_end=int(time.time()) + 86400)
     for _ in range(2):
         assert tc.post(verify, json=payload).json()["credits"] == 26000
@@ -1033,7 +1108,7 @@ def test_recurring_subscription(isolated_api, gateway):
         assert result.json()["status"] == expected
     assert tc.post("/api/user/sync").json()["credits"] == 51000
     assert tc.post("/api/subscriptions/cancel").json()["cancel_requested"]
-    gateway.subscription.cancel.assert_called_once_with("sub_1", {"cancel_at_cycle_end": True}, timeout=10)
+    gateway.cancel_subscription.assert_called_once_with("sub_1", cancel_at_cycle_end=True)
     sub.update(status="cancelled")
     assert tc.get("/api/subscriptions").json()["status"] == "cancelled"
     assert tc.post("/api/user/sync").json()["tier"] == "indie"
@@ -1043,45 +1118,293 @@ def test_recurring_subscription(isolated_api, gateway):
     assert tc.post("/api/user/sync").json()["tier"] == "free"
 
 
+def test_checkout_never_creates_plans_and_rejects_missing_or_mismatched_mappings(isolated_api, gateway):
+    tc = isolated_api["client"]
+    SessionCls = isolated_api["session_cls"]
+
+    # Missing mapping -> 503 and never calls create_plan
+    missing_res = tc.post("/api/subscriptions", json={"tier": "indie", "plan": "monthly", "currency": "INR"})
+    assert missing_res.status_code == 503
+    gateway.create_plan.assert_not_called()
+    gateway.create_subscription.assert_not_called()
+
+    # Stale/inactive mapping -> 503
+    _seed_billing_plan(SessionCls, tier="indie", cycle="monthly", currency="INR", plan_id="plan_stale", status="inactive")
+    assert tc.post("/api/subscriptions", json={"tier": "indie", "plan": "monthly", "currency": "INR"}).status_code == 503
+
+    # Wrong mode mapping (live row when gateway is test) -> 503
+    _seed_billing_plan(SessionCls, tier="indie", cycle="yearly", currency="INR", plan_id="plan_live", mode="live")
+    assert tc.post("/api/subscriptions", json={"tier": "indie", "plan": "yearly", "currency": "INR"}).status_code == 503
+
+    # Wrong pricing_version mapping (v2 row when app uses v1) -> 503
+    _seed_billing_plan(SessionCls, tier="startup", cycle="monthly", currency="USD", plan_id="plan_v2", pricing_version="v2")
+    assert tc.post("/api/subscriptions", json={"tier": "startup", "plan": "monthly", "currency": "USD"}).status_code == 503
+
+    gateway.create_plan.assert_not_called()
+    gateway.create_subscription.assert_not_called()
+
+
 def test_gateway_maps_razorpay_errors(isolated_api, gateway):
     tc = isolated_api["client"]
+    _seed_billing_plan(isolated_api["session_cls"], tier="indie", cycle="monthly", currency="INR", plan_id="plan_inr")
+    _seed_billing_plan(isolated_api["session_cls"], tier="indie", cycle="monthly", currency="USD", plan_id="plan_usd")
 
-    # Razorpay 401 {"error": "Unauthorized"} surfaces as ServerError("") in razorpay==2.0.1.
-    gateway.plan.create.side_effect = app_module.razorpay.errors.ServerError("")
+    gateway.create_subscription.side_effect = RazorpayGatewayError(
+        operation="create_subscription",
+        category="auth_failed",
+        upstream_status=401,
+        http_status=503,
+        safe_message="Subscription billing isn't enabled on our payment account yet.",
+        correlation_id="corr_auth_1",
+        retryable=False,
+    )
     res_unauth = tc.post("/api/subscriptions", json={"tier": "indie", "plan": "monthly", "currency": "INR"})
     assert res_unauth.status_code == 503
     assert "not configured" not in res_unauth.json()["detail"].lower()
     assert "subscription billing" in res_unauth.json()["detail"].lower()
 
-    # Currency / international enablement errors give a switch-currency hint.
-    gateway.plan.create.side_effect = app_module.razorpay.errors.BadRequestError("Currency not supported")
+    gateway.create_subscription.side_effect = RazorpayGatewayError(
+        operation="create_subscription",
+        category="unsupported_plan",
+        upstream_status=400,
+        http_status=502,
+        safe_message="This payment currency or plan isn't available right now. Try switching between INR and USD.",
+        correlation_id="corr_curr_1",
+        retryable=False,
+    )
     res_curr = tc.post("/api/subscriptions", json={"tier": "indie", "plan": "monthly", "currency": "USD"})
     assert res_curr.status_code == 502
     assert "inr" in res_curr.json()["detail"].lower()
     assert "usd" in res_curr.json()["detail"].lower()
 
 
-def test_plan_cached_when_subscription_create_fails(isolated_api, gateway):
+@pytest.mark.parametrize("category", ["timeout", "connection_error", "provider_error"])
+def test_interrupted_subscription_create_returns_502_without_retry(isolated_api, gateway, category):
+    tc = isolated_api["client"]
+    _seed_billing_plan(isolated_api["session_cls"], tier="indie", cycle="monthly", currency="INR", plan_id="plan_1")
+
+    gateway.create_subscription.side_effect = RazorpayGatewayError(
+        operation="create_subscription",
+        category=category,
+        upstream_status=None if category != "provider_error" else 502,
+        http_status=504 if category == "timeout" else 502,
+        safe_message="Transient error",
+        correlation_id=f"corr_{category}",
+        retryable=True,
+    )
+    res = tc.post("/api/subscriptions", json={"tier": "indie", "plan": "monthly", "currency": "INR"})
+    assert res.status_code == 502
+    assert "couldn't confirm whether checkout started" in res.json()["detail"].lower()
+    assert gateway.create_subscription.call_count == 1
+    gateway.create_plan.assert_not_called()
+
+    with isolated_api["session_cls"]() as db:
+        user = db.get(UserSubscription, isolated_api["uid"])
+        assert user is None or user.razorpay_subscription_id is None
+
+
+def test_subscription_create_db_commit_failure_rolls_back_and_returns_500(isolated_api, gateway):
     tc = isolated_api["client"]
     SessionCls = isolated_api["session_cls"]
-
-    gateway.subscription.create.side_effect = app_module.razorpay.errors.BadRequestError("Temporary failure")
-    first = tc.post("/api/subscriptions", json={"tier": "indie", "plan": "monthly", "currency": "INR"})
-    assert first.status_code == 502
-    assert gateway.plan.create.call_count == 1
-
+    _seed_billing_plan(SessionCls, tier="indie", cycle="monthly", currency="INR", plan_id="plan_1")
     with SessionCls() as db:
-        cached = db.query(BillingPlan).all()
-        assert len(cached) == 1
-        assert cached[0].plan_id == "plan_1"
+        db.add(UserSubscription(user_id=isolated_api["uid"], subscription_tier="free", credits=1000))
+        db.commit()
 
-    # Retry succeeds and reuses the cached plan instead of creating an orphan.
-    gateway.subscription.create.side_effect = None
-    gateway.subscription.create.return_value = {"id": "sub_retry"}
-    second = tc.post("/api/subscriptions", json={"tier": "indie", "plan": "monthly", "currency": "INR"})
-    assert second.status_code == 200
-    assert second.json() == {"key": "rzp_test_dummy", "subscription_id": "sub_retry"}
-    assert gateway.plan.create.call_count == 1
+    gateway.create_subscription.return_value = {"id": "sub_orphan_1"}
+
+    from sqlalchemy.orm import Session as SASession
+    original_commit = SASession.commit
+    fail_next = {"armed": True}
+
+    def failing_commit(self):
+        if fail_next["armed"] and any(
+            isinstance(obj, UserSubscription) and obj.razorpay_subscription_id == "sub_orphan_1"
+            for obj in self.dirty
+        ):
+            fail_next["armed"] = False
+            raise RuntimeError("simulated DB failure")
+        return original_commit(self)
+
+    with patch.object(SASession, "commit", failing_commit):
+        res = tc.post("/api/subscriptions", json={"tier": "indie", "plan": "monthly", "currency": "INR"})
+
+    assert res.status_code == 500
+    assert "could not be saved" in res.json()["detail"].lower()
+    with SessionCls() as db:
+        user = db.get(UserSubscription, isolated_api["uid"])
+        assert user.razorpay_subscription_id is None
+
+
+def test_webhook_hardening_and_terminal_status_regression_guard(isolated_api, gateway):
+    tc = isolated_api["client"]
+    uid = isolated_api["uid"]
+    SessionCls = isolated_api["session_cls"]
+
+    def send_webhook(event_dict: dict, event_id: str):
+        body = json.dumps(event_dict).encode("utf-8")
+        sig = hmac.new(b"test_webhook", body, hashlib.sha256).hexdigest()
+        return tc.post(
+            "/api/webhooks/razorpay",
+            content=body,
+            headers={"x-razorpay-signature": sig, "x-razorpay-event-id": event_id},
+        )
+
+    # 1. Malformed non-dict payload.subscription -> 400 (not 500)
+    bad_sub = send_webhook(
+        {"event": "subscription.charged", "payload": {"subscription": "not-a-dict"}},
+        "evt_bad_sub_1",
+    )
+    assert bad_sub.status_code == 400
+
+    bad_entity = send_webhook(
+        {"event": "subscription.charged", "payload": {"subscription": {"entity": ["bad"]}}},
+        "evt_bad_sub_2",
+    )
+    assert bad_entity.status_code == 400
+
+    missing_id = send_webhook(
+        {"event": "subscription.charged", "payload": {"subscription": {"entity": {"id": "  "}}}},
+        "evt_bad_sub_3",
+    )
+    assert missing_id.status_code == 400
+
+    # 2. payment.failed records PaymentWebhookEvent, returns 200, never grants access
+    with SessionCls() as db:
+        db.add(UserSubscription(user_id=uid, subscription_tier="free", credits=1000))
+        db.commit()
+
+    failed_res = send_webhook(
+        {
+            "event": "payment.failed",
+            "payload": {
+                "payment": {
+                    "entity": {
+                        "id": "pay_fail_1",
+                        "order_id": "order_fail_1",
+                        "status": "failed",
+                        "error_code": "BAD_REQUEST_ERROR",
+                        "notes": {"user_id": uid},
+                    }
+                }
+            },
+        },
+        "evt_pay_failed_1",
+    )
+    assert failed_res.status_code == 200
+    assert failed_res.json()["status"] == "processed"
+    assert failed_res.json()["event_type"] == "payment.failed"
+    with SessionCls() as db:
+        assert db.query(PaymentWebhookEvent).filter_by(provider_event_id="evt_pay_failed_1").first() is not None
+        u = db.get(UserSubscription, uid)
+        assert u.subscription_tier == "free"
+        assert u.credits == 1000
+
+    # 3. Lifecycle events (pending / halted / completed / expired) reconcile cleanly
+    with SessionCls() as db:
+        u = db.get(UserSubscription, uid)
+        u.razorpay_subscription_id = "sub_life_1"
+        u.billing_plan_id = "plan_1"
+        u.billing_tier = "indie"
+        u.billing_cycle = "monthly"
+        u.billing_currency = "INR"
+        u.billing_status = "created"
+        u.paid_cycles = 0
+        db.commit()
+
+    for idx, (ev_name, remote_status) in enumerate([
+        ("subscription.pending", "pending"),
+        ("subscription.halted", "halted"),
+        ("subscription.completed", "completed"),
+    ]):
+        gateway.fetch_subscription.return_value = {
+            "id": "sub_life_1",
+            "plan_id": "plan_1",
+            "quantity": 1,
+            "status": remote_status,
+            "paid_count": 0,
+        }
+        res = send_webhook(
+            {"event": ev_name, "payload": {"subscription": {"entity": {"id": "sub_life_1"}}}},
+            f"evt_life_{idx}",
+        )
+        assert res.status_code == 200
+        with SessionCls() as db:
+            assert db.get(UserSubscription, uid).billing_status == remote_status
+
+    # 4. Terminal status regression guard: cancelled must NOT regress to created/active
+    with SessionCls() as db:
+        db.get(UserSubscription, uid).billing_status = "cancelled"
+        db.commit()
+
+    for idx, stale_status in enumerate(("created", "active")):
+        gateway.fetch_subscription.return_value = {
+            "id": "sub_life_1",
+            "plan_id": "plan_1",
+            "quantity": 1,
+            "status": stale_status,
+            "paid_count": 0,
+        }
+        res = send_webhook(
+            {"event": "subscription.activated", "payload": {"subscription": {"entity": {"id": "sub_life_1"}}}},
+            f"evt_regress_{idx}",
+        )
+        assert res.status_code == 200
+        with SessionCls() as db:
+            assert db.get(UserSubscription, uid).billing_status == "cancelled"
+
+    # 5. subscription.expired reconciles cleanly on a non-terminal sub
+    with SessionCls() as db:
+        db.get(UserSubscription, uid).billing_status = "active"
+        db.commit()
+    gateway.fetch_subscription.return_value = {
+        "id": "sub_life_1",
+        "plan_id": "plan_1",
+        "quantity": 1,
+        "status": "expired",
+        "paid_count": 0,
+    }
+    res_exp = send_webhook(
+        {"event": "subscription.expired", "payload": {"subscription": {"entity": {"id": "sub_life_1"}}}},
+        "evt_expired_1",
+    )
+    assert res_exp.status_code == 200
+    with SessionCls() as db:
+        assert db.get(UserSubscription, uid).billing_status == "expired"
+
+
+def test_admin_billing_health_endpoint_auth_and_readiness(isolated_api, gateway, monkeypatch):
+    tc = isolated_api["client"]
+
+    # Unset secret -> 503
+    monkeypatch.delenv("TUFF_ADMIN_SECRET", raising=False)
+    assert tc.get("/api/admin/billing/health").status_code == 503
+
+    # Placeholder secret -> 503
+    monkeypatch.setenv("TUFF_ADMIN_SECRET", "your_admin_secret_here")
+    assert tc.get("/api/admin/billing/health", headers={"X-Tuff-Admin-Secret": "your_admin_secret_here"}).status_code == 503
+
+    # Configured secret: missing or wrong header -> 401
+    monkeypatch.setenv("TUFF_ADMIN_SECRET", "super-strong-admin-token-test")
+    assert tc.get("/api/admin/billing/health").status_code == 401
+    assert tc.get("/api/admin/billing/health", headers={"X-Tuff-Admin-Secret": "wrong-token"}).status_code == 401
+
+    # Valid secret -> 200 with secret-free JSON
+    _seed_billing_plan(isolated_api["session_cls"], tier="indie", cycle="monthly", currency="INR", plan_id="plan_h_1")
+    res = tc.get("/api/admin/billing/health", headers={"X-Tuff-Admin-Secret": "super-strong-admin-token-test"})
+    assert res.status_code == 200
+    data = res.json()
+    assert data["configured"] is True
+    assert data["mode"] == "test"
+    assert data["plans_api_ok"] is True
+    assert data["subscriptions_api_ok"] is True
+    assert data["valid_mappings"] == 1
+    assert data["ready"] is False  # Incomplete catalog across all tiers/cycles/currencies
+    serialized = json.dumps(data)
+    assert "rzp_test_dummy" not in serialized
+    assert "test_secret" not in serialized
+    assert "test_webhook" not in serialized
+    assert "super-strong-admin-token-test" not in serialized
 
 
 class TestPaymentWebhooksIdempotency:
@@ -1232,54 +1555,118 @@ class TestPaymentWebhooksIdempotency:
             )
             db.commit()
 
-        mock_rzp = MagicMock()
-        mock_rzp.payment.fetch.return_value = {
+        valid_sig = hmac.new(
+            b"test_secret", b"order_rzp_verify_1|pay_123", hashlib.sha256
+        ).hexdigest()
+        mock_gw = MagicMock()
+        mock_gw.fetch_payment.return_value = {
             "amount": 99900,
             "order_id": "order_rzp_verify_1",
             "currency": "USD",
             "status": "captured",
         }
         with patch.object(app_module, "PAYMENTS_ENABLED", True), \
-             patch.object(app_module, "razorpay_client", mock_rzp):
+             patch.object(app_module, "RAZORPAY_KEY_SECRET", "test_secret"), \
+             patch.object(app_module, "razorpay_gateway", mock_gw):
             res_currency = tc.post(
                 "/api/user/verify-payment",
                 json={
                     "razorpay_order_id": "order_rzp_verify_1",
                     "razorpay_payment_id": "pay_123",
-                    "razorpay_signature": "sig_123",
+                    "razorpay_signature": valid_sig,
                 },
             )
         assert res_currency.status_code == 400
 
-        mock_rzp.payment.fetch.return_value = {
+        mock_gw.fetch_payment.return_value = {
             "amount": 99900,
             "order_id": "order_rzp_verify_1",
             "currency": "INR",
             "status": "failed",
         }
         with patch.object(app_module, "PAYMENTS_ENABLED", True), \
-             patch.object(app_module, "razorpay_client", mock_rzp):
+             patch.object(app_module, "RAZORPAY_KEY_SECRET", "test_secret"), \
+             patch.object(app_module, "razorpay_gateway", mock_gw):
             res_status = tc.post(
                 "/api/user/verify-payment",
                 json={
                     "razorpay_order_id": "order_rzp_verify_1",
                     "razorpay_payment_id": "pay_123",
-                    "razorpay_signature": "sig_123",
+                    "razorpay_signature": valid_sig,
                 },
             )
         assert res_status.status_code == 400
 
-        mock_rzp.payment.fetch.side_effect = TimeoutError()
-        with patch.object(app_module, "PAYMENTS_ENABLED", True), patch.object(app_module, "razorpay_client", mock_rzp):
+        mock_gw.fetch_payment.side_effect = RazorpayGatewayError(
+            operation="fetch_payment",
+            category="timeout",
+            upstream_status=None,
+            http_status=504,
+            safe_message="Razorpay timed out while handling the request. Please retry.",
+            correlation_id="corr_pay_to",
+            retryable=True,
+        )
+        with patch.object(app_module, "PAYMENTS_ENABLED", True), \
+             patch.object(app_module, "RAZORPAY_KEY_SECRET", "test_secret"), \
+             patch.object(app_module, "razorpay_gateway", mock_gw):
             unavailable = tc.post("/api/user/verify-payment", json={
                 "razorpay_order_id": "order_rzp_verify_1",
                 "razorpay_payment_id": "pay_123",
-                "razorpay_signature": "sig_123",
+                "razorpay_signature": valid_sig,
             })
-        assert unavailable.status_code == 502
+        assert unavailable.status_code == 504
         with SessionCls() as db:
             assert db.get(PaymentOrder, "order_rzp_verify_1").status == "created"
             assert db.get(UserSubscription, uid).credits == 1000
+
+    def test_order_paid_webhook_updates_subscription_idempotently(self, isolated_api):
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+
+        with SessionCls() as db:
+            db.add(UserSubscription(user_id=uid, subscription_tier="free", credits=1000))
+            db.add(
+                PaymentOrder(
+                    order_id="order_paid_1",
+                    user_id=uid,
+                    plan="indie:monthly",
+                    amount=99900,
+                    currency="INR",
+                    status="created",
+                )
+            )
+            db.commit()
+
+        secret = "rzp_webhook_secret_order_paid"
+        payload_bytes = json.dumps({
+            "event": "order.paid",
+            "payload": {
+                "order": {
+                    "entity": {
+                        "id": "order_paid_1",
+                        "amount": 99900,
+                        "amount_paid": 99900,
+                        "currency": "INR",
+                        "notes": {"user_id": uid, "tier": "indie"},
+                    }
+                }
+            },
+        }).encode("utf-8")
+        sig = hmac.new(secret.encode("utf-8"), payload_bytes, hashlib.sha256).hexdigest()
+        headers = {"x-razorpay-signature": sig, "x-razorpay-event-id": "evt_order_paid_1"}
+
+        with patch.dict(os.environ, {"RAZORPAY_WEBHOOK_SECRET": secret}, clear=False):
+            r1 = tc.post("/api/webhooks/razorpay", content=payload_bytes, headers=headers)
+            r2 = tc.post("/api/webhooks/razorpay", content=payload_bytes, headers=headers)
+
+        assert r1.status_code == 200 and r1.json()["status"] == "processed"
+        assert r2.status_code == 200 and r2.json()["status"] == "duplicate"
+        with SessionCls() as db:
+            assert db.get(PaymentOrder, "order_paid_1").status == "paid"
+            sub = db.get(UserSubscription, uid)
+            assert sub.subscription_tier == "indie"
+            assert sub.credits == 26_000
 
 
 class TestNotificationsGitHubAndAuditReports:
