@@ -87,7 +87,7 @@ cp .env.example .env
 - `TUFF_CFN_TEMPLATE_URL` - Optional hosted S3 URL for the AWS CloudFormation Quick-Create onboarding template. Required (alongside a valid `TUFF_AWS_ACCOUNT_ID`) for `GET /api/aws/onboarding` to set `onboarding_configured: true` and populate `quick_create_url`; otherwise `quick_create_url` is `""`.
 - `TUFF_ALLOW_LIVE_DESTRUCTIVE` - Safety gate for live destructive remediations (`false` by default; see [Safety Gates](#live-destructive-remediation-gate-tuff_allow_live_destructive))
 - `GROQ_API_KEY` / `OPENROUTER_API_KEY` - AI provider key(s) for ZDR AI insights (`GROQ_API_KEY` alone is enough for local/dev; OpenRouter requests enforce `provider: {"zdr": true, "data_collection": "deny"}`)
-- `RAZORPAY_KEY_ID` / `RAZORPAY_KEY_SECRET` - Backend credentials for both USD and INR subscriptions. Only non-placeholder credentials with an `rzp_live_` or `rzp_test_` key ID and a configured webhook secret enable checkout. Server startup and frontend builds reject client-exposed Razorpay secrets.
+- `RAZORPAY_KEY_ID` / `RAZORPAY_KEY_SECRET` - Backend credentials for INR subscriptions. Only non-placeholder credentials with an `rzp_live_` or `rzp_test_` key ID and a configured webhook secret enable checkout. Server startup and frontend builds reject client-exposed Razorpay secrets.
 - `RAZORPAY_WEBHOOK_SECRET` - HMAC-SHA256 webhook secret for `POST /api/webhooks/razorpay`
 - `TUFF_MCP_ALLOW_WRITE` - MCP server mutation gate (`false` by default; `true` or `--allow-write` required for live MCP remediations)
 - `TUFF_MCP_BEARER_TOKEN` - Shared bearer token for MCP `streamable-http` transport (alternative to Firebase ID tokens; optionally pair with `TUFF_MCP_USER_ID`)
@@ -191,11 +191,37 @@ python apply_rls.py --revert
 
 ### Razorpay subscriptions
 
-1. Enable Subscriptions and request international card activation for USD. Use a separate database and API credentials for test and live modes.
+1. Enable Razorpay Subscriptions for INR. Use a separate database and API credentials for test and live modes.
 2. Configure all three `RAZORPAY_*` values from `backend/.env.example` in the backend. Generate a separate random webhook secret. The frontend gets the public key ID from authenticated checkout. Keep both secrets server-side.
 3. In the same dashboard mode, register `https://YOUR-API-HOST/api/webhooks/razorpay` with that webhook secret. Subscribe to all subscription events, especially `subscription.charged`, `subscription.activated`, `subscription.pending`, `subscription.halted`, `subscription.paused`, `subscription.resumed`, `subscription.cancelled` and `subscription.completed`. Use a public HTTPS tunnel for local test delivery. Keep order.paid and payment.captured for outstanding legacy orders.
 4. Restart the backend with schema creation permissions. It adds billing columns and caches plans in `razorpay_plans`. A plan is created on first checkout for each tier, cycle, currency, amount and key ID. No manual plan IDs are required.
-5. Test both currencies and cycles, verify webhook delivery and cancel from Manage billing. Checkout expires after 30 minutes. Subscriptions run for up to 120 monthly or 10 yearly charges. The signed callback and webhooks reconcile Razorpay's paid count under a row lock. Access lasts through the paid period. Plan changes require waiting until the previous subscription ends.
+5. Test both INR billing cycles, verify webhook delivery and cancel from Manage billing. Checkout expires after 30 minutes. Subscriptions run for up to 120 monthly or 10 yearly charges. The signed callback and webhooks reconcile Razorpay's paid count under a row lock. Access lasts through the paid period. Plan changes require waiting until the previous subscription ends.
+
+### PayPal USD subscriptions
+
+1. In the [PayPal Developer Dashboard](https://developer.paypal.com/dashboard/applications/), open Apps & Credentials and create or select a REST app. Start in Sandbox with a separate database. Use Live with your receiving-enabled PayPal Business account for production.
+2. In the same PayPal mode, create six active USD subscription plans. Each needs one regular billing cycle repeating indefinitely, with no setup fee, trial, or additional PayPal tax.
+
+   | Render environment variables | Monthly | Yearly |
+   | --- | ---: | ---: |
+   | `PAYPAL_PLAN_INDIE_MONTHLY` / `PAYPAL_PLAN_INDIE_YEARLY` | $19 | $190 |
+   | `PAYPAL_PLAN_STARTUP_MONTHLY` / `PAYPAL_PLAN_STARTUP_YEARLY` | $49 | $490 |
+   | `PAYPAL_PLAN_AGENCY_MONTHLY` / `PAYPAL_PLAN_AGENCY_YEARLY` | $129 | $1,290 |
+
+   Set each value to its corresponding PayPal plan ID beginning with `P-`.
+
+3. Add a webhook to the same REST app with the URL `https://tuff-gwuw.onrender.com/api/webhooks/paypal` for production. Select:
+
+   - `PAYMENT.SALE.COMPLETED`
+   - `BILLING.SUBSCRIPTION.ACTIVATED`
+   - `BILLING.SUBSCRIPTION.UPDATED`
+   - `BILLING.SUBSCRIPTION.SUSPENDED`
+   - `BILLING.SUBSCRIPTION.CANCELLED`
+   - `BILLING.SUBSCRIPTION.EXPIRED`
+   - `BILLING.SUBSCRIPTION.PAYMENT.FAILED`
+
+4. Set `PAYPAL_MODE=live`, `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET` and `PAYPAL_WEBHOOK_ID` on the Render backend. The webhook ID comes from PayPal after saving the webhook. Set the six plan IDs there too. Keep `FRONTEND_URL` set to the public HTTPS app origin. PayPal redirects customers back to that origin and the backend verifies webhook signatures through PayPal. No frontend PayPal variables are needed.
+5. In sandbox, confirm approval, first charge delivery, credit deduplication, cancellation and paid-through access. A browser return or an activation event alone never grants paid access. Handle refunds and reversals through your support process; this release does not automate entitlement adjustments for them.
 
 Review existing external subscriptions before cutover. Existing mandates cannot be transferred by changing code. Coordinate cancellation and reauthorization to avoid duplicate charges, and review legacy paid accounts without expiry dates. Review international tax and invoicing responsibilities before going live.
 

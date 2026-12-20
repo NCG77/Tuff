@@ -12,6 +12,7 @@ import socket
 import time
 import uuid
 from contextlib import asynccontextmanager
+from calendar import monthrange
 from datetime import datetime, timedelta, timezone
 from typing import Literal, Optional
 from urllib.parse import urlencode, urlparse
@@ -58,6 +59,7 @@ from db import (
     BillingPlan,
     PaymentOrder,
     PaymentWebhookEvent,
+    PayPalSale,
     TriggeredAlert,
     UserSubscription,
     get_db,
@@ -65,6 +67,7 @@ from db import (
     redact_db_credentials,
     utcnow,
 )
+from paypal_billing import PayPalBilling, decimal_amount
 from security import (
     ENVIRONMENT,
     IS_PRODUCTION,
@@ -1265,12 +1268,76 @@ def _reconcile(user):
         user.paid_cycles = count
 
 
+def _reconcile_paypal(user, paypal):
+    sub = paypal.request("GET", f"/v1/billing/subscriptions/{user.paypal_subscription_id}")
+    if sub.get("id") != user.paypal_subscription_id or sub.get("plan_id") != user.billing_plan_id:
+        raise HTTPException(502, "PayPal subscription does not match the original checkout.")
+    states = {
+        "APPROVAL_PENDING": "created", "APPROVED": "authenticated",
+        "ACTIVE": "active", "SUSPENDED": "paused", "CANCELLED": "cancelled",
+        "EXPIRED": "expired",
+    }
+    status = states.get(sub.get("status"))
+    if not status:
+        raise HTTPException(502, "PayPal returned an unknown subscription status.")
+    user.billing_status = status
+
+
+def _reconcile_billing(user):
+    if user.paypal_subscription_id:
+        _reconcile_paypal(user, PayPalBilling())
+    else:
+        _reconcile(user)
+
+
+def _start_paypal_checkout(db, user, req, origin):
+    paypal = PayPalBilling()
+    if origin not in _configured_origins:
+        origin = next(iter(_configured_origins), "")
+    if paypal.mode == "live" and urlparse(origin).scheme != "https":
+        raise HTTPException(503, "PayPal checkout requires an HTTPS return address.")
+    if urlparse(origin).scheme not in {"http", "https"}:
+        raise HTTPException(503, "PayPal checkout requires a configured return address.")
+    plan = paypal.plan(req.tier, req.plan, PLAN_CATALOG[req.tier][req.plan]["usd_cents"])
+    return_url = f"{origin.rstrip('/')}/src/main_page"
+    request_id = hashlib.sha256(
+        f"{user.user_id}:{user.paypal_subscription_id}:{user.razorpay_subscription_id}:{plan}:{origin}".encode()
+    ).hexdigest()[:36]
+    sub = paypal.request("POST", "/v1/billing/subscriptions", request_id=request_id, body={
+        "plan_id": plan,
+        "quantity": "1",
+        "application_context": {
+            "brand_name": "Tuff", "shipping_preference": "NO_SHIPPING",
+            "user_action": "SUBSCRIBE_NOW",
+            "return_url": f"{return_url}?paypal=returned",
+            "cancel_url": f"{return_url}?paypal=cancelled",
+        },
+    })
+    subscription_id = sub.get("id", "")
+    if not re.fullmatch(r"I-[A-Za-z0-9]+", subscription_id):
+        raise HTTPException(502, "PayPal did not return a subscription.")
+    approval_url = paypal.approval_url(sub)
+    user.paypal_subscription_id = subscription_id
+    user.paypal_approval_url = approval_url
+    user.razorpay_subscription_id = None
+    user.billing_plan_id = plan
+    user.billing_tier = req.tier
+    user.billing_currency = "USD"
+    user.billing_cycle = req.plan
+    user.billing_status = "created"
+    user.paid_cycles = 0
+    user.cancel_requested = False
+    db.commit()
+    return {"provider": "paypal", "approval_url": approval_url}
+
+
 def _billing_info(user):
     return {
         "status": user.billing_status, "cancel_requested": bool(user.cancel_requested),
         "paid_until": format_datetime(user.paid_until), "plan": user.billing_cycle,
         "has_access": bool(user.paid_until and user.paid_until > utcnow()),
         "currency": user.billing_currency, "tier": user.billing_tier,
+        "provider": "paypal" if user.paypal_subscription_id else "razorpay",
     }
 
 
@@ -1282,32 +1349,38 @@ def subscription_status(current_user: dict = Depends(rate_limit(30, 60, "billing
         return {"status": None}
     if user.billing_status not in _TERMINAL:
         user = _lock_subscription(db, user.user_id)
-        _reconcile(user)
+        _reconcile_billing(user)
         db.commit()
     return _billing_info(user)
 
 
 @app.post("/api/subscriptions")
-def create_subscription(req: SubscriptionRequest, current_user: dict = Depends(rate_limit(10, 300, "buy")),
+def create_subscription(req: SubscriptionRequest, request: Request,
+                        current_user: dict = Depends(rate_limit(10, 300, "buy")),
                         db: Session = Depends(get_db)):
-    if not razorpay_client:
+    if req.currency == "INR" and not razorpay_client:
         raise HTTPException(503, "Configure Razorpay keys and the webhook secret before checkout.")
     uid = current_user["uid"]
     _ensure_user(db, uid)
     user = _lock_subscription(db, uid)
-    if user.razorpay_subscription_id:
+    if user.razorpay_subscription_id or user.paypal_subscription_id:
         if not user.billing_plan_id:
             raise HTTPException(409, "Contact support to review your existing subscription.")
-        _reconcile(user)
-        db.commit()
-        user = _lock_subscription(db, uid)
+        _reconcile_billing(user)
         if user.billing_status == "created":
             if (user.billing_tier, user.billing_cycle, user.billing_currency) == (req.tier, req.plan, req.currency):
-                return {"subscription_id": user.razorpay_subscription_id, "key": RAZORPAY_KEY_ID}
+                if user.paypal_subscription_id:
+                    db.commit()
+                    return {"provider": "paypal", "approval_url": user.paypal_approval_url}
+                if req.currency == "INR":
+                    db.commit()
+                    return {"subscription_id": user.razorpay_subscription_id, "key": RAZORPAY_KEY_ID}
             raise HTTPException(409, "Cancel your unfinished checkout before choosing another plan.")
         if user.billing_status not in _TERMINAL or (user.paid_until and user.paid_until > utcnow()):
             raise HTTPException(409, "You already have a subscription. Check its status before subscribing again.")
 
+    if req.currency == "USD":
+        return _start_paypal_checkout(db, user, req, request.headers.get("origin"))
     plan_id = _plan_id(db, req)
     sub = _gateway(razorpay_client.subscription.create, {
         "plan_id": plan_id, "quantity": 1, "customer_notify": True,
@@ -1315,6 +1388,8 @@ def create_subscription(req: SubscriptionRequest, current_user: dict = Depends(r
         "expire_by": int(time.time()) + 1800,
     }, checkout_currency=req.currency)
     user.razorpay_subscription_id = sub["id"]
+    user.paypal_subscription_id = None
+    user.paypal_approval_url = None
     user.billing_plan_id = plan_id
     user.billing_tier = req.tier
     user.billing_currency = req.currency
@@ -1448,6 +1523,16 @@ def cancel_subscription(current_user: dict = Depends(rate_limit(10, 300, "cancel
     user = db.query(UserSubscription).filter_by(user_id=current_user["uid"]).with_for_update().first()
     if not user or not user.billing_plan_id:
         raise HTTPException(404, "Subscription not found.")
+    if user.paypal_subscription_id:
+        paypal = PayPalBilling()
+        _reconcile_paypal(user, paypal)
+        if user.billing_status not in _TERMINAL:
+            paypal.request("POST", f"/v1/billing/subscriptions/{user.paypal_subscription_id}/cancel",
+                           body={"reason": "Cancelled by the customer in Tuff"})
+            user.billing_status = "cancelled"
+            user.cancel_requested = True
+        db.commit()
+        return _billing_info(user)
     _reconcile(user)
     if user.billing_status not in _TERMINAL and not user.cancel_requested:
         result = _gateway(razorpay_client.subscription.cancel, user.razorpay_subscription_id,
@@ -1460,6 +1545,74 @@ def cancel_subscription(current_user: dict = Depends(rate_limit(10, 300, "cancel
 
 async def _webhook_body(request: Request):
     return await request.body()
+
+
+_PAYPAL_SUBSCRIPTION_EVENTS = {
+    "BILLING.SUBSCRIPTION.ACTIVATED", "BILLING.SUBSCRIPTION.UPDATED",
+    "BILLING.SUBSCRIPTION.CANCELLED", "BILLING.SUBSCRIPTION.EXPIRED",
+    "BILLING.SUBSCRIPTION.SUSPENDED", "BILLING.SUBSCRIPTION.PAYMENT.FAILED",
+}
+
+
+def _grant_paypal_payment(db, user, sale):
+    sale_id = sale.get("id")
+    price = PLAN_CATALOG[user.billing_tier][user.billing_cycle]
+    amount = sale.get("amount", {})
+    if (
+        not isinstance(sale_id, str) or not sale_id
+        or amount.get("currency") != "USD"
+        or decimal_amount(amount.get("total")) != decimal_amount(price["usd_cents"]) / 100
+    ):
+        raise HTTPException(422, "PayPal payment does not match the subscription price.")
+    if db.get(PayPalSale, sale_id):
+        return
+    try:
+        paid_at = datetime.fromisoformat(sale["create_time"].replace("Z", "+00:00"))
+        if not paid_at.tzinfo:
+            raise ValueError("Missing offset")
+        paid_at = paid_at.astimezone(timezone.utc).replace(tzinfo=None)
+    except (KeyError, AttributeError, ValueError) as exc:
+        raise HTTPException(422, "PayPal payment timestamp is invalid.") from exc
+    offset = 12 if user.billing_cycle == "yearly" else 1
+    year, month = divmod(paid_at.year * 12 + paid_at.month - 1 + offset, 12)
+    month += 1
+    end = paid_at.replace(year=year, month=month, day=min(paid_at.day, monthrange(year, month)[1]))
+    db.add(PayPalSale(sale_id=sale_id, subscription_id=user.paypal_subscription_id, paid_until=end))
+    user.paid_until = max(user.paid_until or end, end)
+    user.paid_cycles = (user.paid_cycles or 0) + 1
+    user.subscription_tier = user.billing_tier
+    user.credits += price["credits"]
+
+
+@app.post("/api/webhooks/paypal")
+def paypal_webhook(request: Request, db: Session = Depends(get_db),
+                   raw_body: bytes = Depends(_webhook_body)):
+    try:
+        event = json.loads(raw_body)
+    except (UnicodeError, ValueError) as exc:
+        raise HTTPException(400, "Invalid PayPal webhook body.") from exc
+    if not isinstance(event, dict) or not isinstance(event.get("resource"), dict):
+        raise HTTPException(400, "Invalid PayPal webhook body.")
+    paypal = PayPalBilling()
+    if not paypal.verify_event(request.headers, event):
+        raise HTTPException(401, "Invalid PayPal webhook signature.")
+    kind = event.get("event_type")
+    sale = kind == "PAYMENT.SALE.COMPLETED"
+    if not sale and kind not in _PAYPAL_SUBSCRIPTION_EVENTS:
+        return {"status": "ignored"}
+    resource = event["resource"]
+    sub_id = resource.get("billing_agreement_id" if sale else "id")
+    if not isinstance(sub_id, str) or not re.fullmatch(r"I-[A-Za-z0-9]+", sub_id):
+        return {"status": "ignored"}
+    user = db.query(UserSubscription).filter_by(paypal_subscription_id=sub_id).with_for_update().first()
+    if not user:
+        return {"status": "ignored"}
+    if sale:
+        _grant_paypal_payment(db, user, resource)
+    else:
+        _reconcile_paypal(user, paypal)
+    db.commit()
+    return {"status": "processed"}
 
 
 @app.post("/api/webhooks/razorpay")

@@ -25,7 +25,7 @@ Tuff connects to your AWS environment via short-lived cross-account IAM roles (`
 
 ## 💳 Pricing (2026 Plans)
 
-Razorpay handles monthly and yearly subscriptions in USD and INR.
+PayPal handles USD subscriptions. Razorpay handles INR subscriptions. Both support monthly and yearly billing.
 
 | Plan | USD (Monthly / Yearly) | INR (Monthly / Yearly) | Highlights |
 | --- | --- | --- | --- |
@@ -76,7 +76,7 @@ TUFF_MCP_BEARER_TOKEN="your-secret-token" uvx --from ./backend tuff-mcp --transp
 - **Frontend:** Next.js, React, TypeScript, Tailwind CSS, Firebase Auth
 - **Backend:** Python 3.11+, FastAPI, PostgreSQL (Neon Serverless PostgreSQL with Row-Level Security & local SQLite fallback), SQLAlchemy
 - **Cloud & Security:** AWS SDK (Boto3 STS `AssumeRole`, CloudTrail, IAM Access Analyzer), Zero Data Retention AI (OpenRouter ZDR / Groq ZDR)
-- **Billing:** Razorpay Subscriptions (USD and INR)
+- **Billing:** PayPal Subscriptions (USD) and Razorpay Subscriptions (INR)
 - **Tooling & CI:** `uv` / `uvx` (`backend/pyproject.toml`), Neon CLI config (`neon.ts`), GitHub Actions (`.github/workflows/ci.yml`)
 
 ## Documentation

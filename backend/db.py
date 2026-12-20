@@ -175,6 +175,8 @@ class UserSubscription(Base):
     ai_used = Column(Integer, nullable=True)
     razorpay_customer_id = Column(String, nullable=True)                  
     razorpay_subscription_id = Column(String, nullable=True)
+    paypal_subscription_id = Column(String, nullable=True)
+    paypal_approval_url = Column(String, nullable=True)
     billing_plan_id = Column(String)
     billing_tier = Column(String)
     billing_currency = Column(String)
@@ -193,6 +195,14 @@ class UserSubscription(Base):
     credits = Column(Integer, default=1000, nullable=False)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     created_at = Column(DateTime, default=utcnow)
+
+
+class PayPalSale(Base):
+    __tablename__ = "paypal_sales"
+
+    sale_id = Column(String, primary_key=True)
+    subscription_id = Column(String, nullable=False, index=True)
+    paid_until = Column(DateTime, nullable=False)
 
 
 class BillingPlan(Base):
@@ -374,6 +384,7 @@ def _upgrade_scan_schema(connection):
             "billing_status": "VARCHAR", "paid_cycles": "INTEGER",
             "paid_until": "TIMESTAMP", "cancel_requested": "BOOLEAN",
             "razorpay_subscription_id": "VARCHAR", "razorpay_customer_id": "VARCHAR",
+            "paypal_subscription_id": "VARCHAR", "paypal_approval_url": "VARCHAR",
         }),
     ):
         if not inspector.has_table(table):

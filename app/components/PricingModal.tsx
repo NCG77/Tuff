@@ -38,6 +38,11 @@ interface SubscriptionResponse {
   subscription_id: string;
 }
 
+interface PayPalCheckoutResponse {
+  provider: 'paypal';
+  approval_url: string;
+}
+
 interface RazorpayVerifyResponse {
   credits?: number;
   tier?: string;
@@ -242,10 +247,9 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
 
   if (!isOpen) return null;
 
-  const handleRazorpayCheckout = async (tierId: PaidTierId, token: string) => {
+  const handleCheckout = async (tierId: PaidTierId, token: string) => {
     if (!user) return;
-    const sdkLoaded = await loadScript(RAZORPAY_SDK);
-    if (!sdkLoaded) {
+    if (currency === 'INR' && !(await loadScript(RAZORPAY_SDK))) {
       setError('Could not load the payment provider. Check your connection or any ad blockers.');
       setLoadingTier(null);
       return;
@@ -272,6 +276,20 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
         setError(extractSafeErrorMessageFromBody(checkoutRes.status, body, 'Could not start checkout. Please try again.'));
       }
       setLoadingTier(null);
+      return;
+    }
+
+    if (currency === 'USD') {
+      const checkout = (await checkoutRes.json()) as PayPalCheckoutResponse;
+      const approval = checkout.approval_url ? new URL(checkout.approval_url) : null;
+      if (checkout.provider !== 'paypal' || !approval || approval.protocol !== 'https:' ||
+          !['www.paypal.com', 'www.sandbox.paypal.com'].includes(approval.host) ||
+          approval.username || approval.password) {
+        setError('Invalid PayPal checkout link. Please contact support.');
+        setLoadingTier(null);
+        return;
+      }
+      window.location.assign(approval.href);
       return;
     }
 
@@ -354,7 +372,7 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
 
     try {
       const token = await user.getIdToken();
-      await handleRazorpayCheckout(tierId, token);
+      await handleCheckout(tierId, token);
     } catch (e) {
       devError('Payment initialisation failed', e);
       setError(networkErrorMessage());
@@ -428,7 +446,7 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
                 className={`tuff-pill-btn ${currency === 'USD' ? 'is-active' : ''}`}
               >
                 <Globe size={13} aria-hidden="true" />
-                <span>USD (International cards)</span>
+                <span>USD (PayPal)</span>
               </button>
               <button
                 type="button"
@@ -462,12 +480,6 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
         {unsupportedCurrency && (
           <div className="tuff-pricing-error" role="alert">
             Razorpay currently cannot start {unsupportedCurrency} subscriptions for Tuff.
-            {unsupportedCurrency === 'USD' && (
-              <button type="button" className="tuff-pill-btn" onClick={() => {
-                setCurrency('INR');
-                setUnsupportedCurrency(null);
-              }}>View INR prices</button>
-            )}
           </div>
         )}
         {error && (
@@ -547,7 +559,7 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
         <div className="tuff-pricing-footer">
           <ShieldCheck size={14} aria-hidden="true" />
           <span>
-            Razorpay bills {billingCycle} for up to 10 years. Cancel renewal here anytime.
+            {currency === 'USD' ? 'PayPal' : 'Razorpay'} bills {billingCycle}. Manage renewal here anytime.
           </span>
         </div>
       </div>

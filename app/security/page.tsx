@@ -134,8 +134,13 @@ const SUB_PROCESSORS: SubProcessor[] = [
   },
   {
     name: 'Razorpay',
-    role: 'International (USD) and Indian (INR) subscriptions',
+    role: 'Indian (INR) subscriptions',
     isolation: 'PCI-DSS compliant hosted checkouts; Tuff never touches card or UPI credentials',
+  },
+  {
+    name: 'PayPal',
+    role: 'International (USD) subscriptions',
+    isolation: 'PayPal hosts checkout and handles payment credentials',
   },
 ];
 

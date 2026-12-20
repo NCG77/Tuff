@@ -390,7 +390,7 @@ curl -H "Authorization: Bearer $FIREBASE_TOKEN" \
 
 ### `POST /api/subscriptions`
 
-Authenticated checkout accepts `{"tier":"indie","plan":"monthly","currency":"USD"}`. Choose indie, startup or agency, monthly or yearly, USD or INR. Returns `subscription_id` and the public `key` for Razorpay Checkout. Matching unfinished checkouts are reused. Conflicting subscriptions return 409.
+Authenticated checkout accepts `{"tier":"indie","plan":"monthly","currency":"USD"}`. Choose indie, startup or agency, monthly or yearly, USD or INR. USD returns `provider: "paypal"` and an `approval_url` to open in the browser. INR returns `subscription_id` and the public `key` for Razorpay Checkout. Matching unfinished checkouts are reused. Conflicting subscriptions return 409.
 
 ### `POST /api/user/verify-payment`
 
@@ -403,6 +403,10 @@ Check status and paid-through time or request cancellation. Active subscriptions
 ### `POST /api/webhooks/razorpay`
 
 Verifies the raw body signature. Subscription events reconcile the locally bound subscription against Razorpay. Paid cycles grant credits once, including when callbacks and webhook retries overlap. Legacy order verification remains available for open orders. The API checks payment amount, currency, order ID and capture status before fulfillment.
+
+### `POST /api/webhooks/paypal`
+
+Verifies the event with PayPal using the configured webhook ID. A matching completed USD sale extends access and grants credits once per sale ID. Lifecycle events update the subscription status. See [PayPal setup](../SETUP.md#paypal-usd-subscriptions) for the webhook event list.
 
 ### `POST /api/webhooks/aws`
 Requires `X-Tuff-Webhook-Secret` matching `AWS_WEBHOOK_SECRET` and query param `user_id`. Confirms trusted AWS SNS subscriptions (`https://sns.*.amazonaws.com`) and prunes findings for deleted EC2/EBS/RDS/S3/VPC resources.

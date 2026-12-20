@@ -209,6 +209,35 @@ export default function MainPage() {
   }, [user, loading, router]);
 
   useEffect(() => {
+    if (!user) return;
+    const url = new URL(window.location.href);
+    const result = url.searchParams.get("paypal");
+    if (result !== "returned" && result !== "cancelled") return;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const start = setTimeout(() => {
+      for (const param of ["paypal", "subscription_id", "ba_token", "token"]) {
+        url.searchParams.delete(param);
+      }
+      window.history.replaceState(null, "", url);
+      if (result === "cancelled") {
+        setNotice("PayPal checkout was cancelled. You can resume it from billing.");
+        return;
+      }
+      setNotice("PayPal checkout returned. Your plan updates after payment confirmation.");
+      setProfileVersion((version) => version + 1);
+      let attempts = 0;
+      timer = setInterval(() => {
+        setProfileVersion((version) => version + 1);
+        if (++attempts === 6) clearInterval(timer);
+      }, 5000);
+    }, 0);
+    return () => {
+      clearTimeout(start);
+      if (timer) clearInterval(timer);
+    };
+  }, [user]);
+
+  useEffect(() => {
     if (!isMobileMenuOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") setIsMobileMenuOpen(false);

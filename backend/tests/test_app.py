@@ -985,24 +985,23 @@ def gateway(monkeypatch):
     return client
 
 
-@pytest.mark.parametrize("tier,usd,inr", [
-    ("indie", (1900, 19000), (99900, 999900)),
-    ("startup", (4900, 49000), (299900, 2999900)),
-    ("agency", (12900, 129000), (799900, 7999900)),
+@pytest.mark.parametrize("tier,inr", [
+    ("indie", (99900, 999900)),
+    ("startup", (299900, 2999900)),
+    ("agency", (799900, 7999900)),
 ])
-@pytest.mark.parametrize("currency", ["USD", "INR"])
 @pytest.mark.parametrize("cycle", ["monthly", "yearly"])
-def test_checkout_prices(isolated_api, gateway, tier, usd, inr, currency, cycle):
+def test_checkout_prices(isolated_api, gateway, tier, inr, cycle):
     tc = isolated_api["client"]
-    payload = {"tier": tier, "plan": cycle, "currency": currency}
+    payload = {"tier": tier, "plan": cycle, "currency": "INR"}
     for _ in range(2):
         res = tc.post("/api/subscriptions", json=payload)
         assert res.json() == {"key": "rzp_test_dummy", "subscription_id": "sub_1"}
     gateway.subscription.create.assert_called_once()
     plan = gateway.plan.create.call_args.args[0]
     assert plan["period"] == cycle and plan["interval"] == 1
-    assert plan["item"]["currency"] == currency
-    assert plan["item"]["amount"] == (usd if currency == "USD" else inr)[cycle == "yearly"]
+    assert plan["item"]["currency"] == "INR"
+    assert plan["item"]["amount"] == inr[cycle == "yearly"]
     assert gateway.subscription.create.call_args.args[0]["total_count"] == (120 if cycle == "monthly" else 10)
 
 
@@ -1012,18 +1011,85 @@ def test_rejected_checkout_currency_is_not_retried_or_converted(isolated_api, ga
         "Currency provided is not supported"
     )
     tc = isolated_api["client"]
-    res = tc.post("/api/subscriptions", json={"tier": "indie", "plan": "monthly", "currency": "USD"})
+    res = tc.post("/api/subscriptions", json={"tier": "indie", "plan": "monthly", "currency": "INR"})
     assert res.status_code == 422
     assert res.json()["detail"]["code"] == "TUFF_SUBSCRIPTION_CURRENCY_UNAVAILABLE"
-    assert res.json()["detail"]["currency"] == "USD"
+    assert res.json()["detail"]["currency"] == "INR"
     gateway.plan.create.assert_called_once()
     assert gateway.subscription.create.call_count == (1 if stage == "subscription" else 0)
     assert tc.get("/api/subscriptions").json()["status"] is None
 
 
+@pytest.mark.parametrize("cycle,unit,price,grant", [
+    ("monthly", "MONTH", "19.00", 25000), ("yearly", "YEAR", "190.00", 300000),
+])
+def test_paypal_checkout_renewals_and_cancellation(isolated_api, gateway, monkeypatch, cycle, unit, price, grant):
+    monkeypatch.setenv("PAYPAL_MODE", "sandbox")
+    monkeypatch.setenv(f"PAYPAL_PLAN_INDIE_{cycle.upper()}", "P-INDIE")
+    monkeypatch.setattr(app_module, "_configured_origins", ["https://tuff.example"])
+    approval = "https://www.sandbox.paypal.com/webapps/billing/subscriptions?ba_token=example"
+    sub = {"id": "I-DEMO", "plan_id": "P-INDIE", "status": "APPROVAL_PENDING"}
+    plan = {"id": "P-INDIE", "status": "ACTIVE", "billing_cycles": [
+        {"tenure_type": "REGULAR", "total_cycles": 0, "frequency": {"interval_unit": unit, "interval_count": 1},
+         "pricing_scheme": {"fixed_price": {"currency_code": "USD", "value": price}}},
+    ]}
+    verified = False
+
+    def request(paypal, method, path, *, body=None, request_id=None):
+        if path.endswith("/verify-webhook-signature"):
+            return {"verification_status": "SUCCESS" if verified else "FAILURE"}
+        if path == "/v1/billing/plans/P-INDIE":
+            return plan
+        if path == "/v1/billing/subscriptions":
+            assert method == "POST" and request_id and body["plan_id"] == "P-INDIE"
+            assert body["application_context"]["return_url"].startswith("https://tuff.example/")
+            return {**sub, "links": [{"rel": "approve", "href": approval}]}
+        if path.endswith("/cancel"):
+            sub["status"] = "CANCELLED"
+            return {}
+        assert method == "GET" and path == "/v1/billing/subscriptions/I-DEMO"
+        return sub
+
+    monkeypatch.setattr(app_module.PayPalBilling, "request", request)
+    tc = isolated_api["client"]
+    checkout = {"currency": "USD", "tier": "indie", "plan": cycle}
+    fixed_price = plan["billing_cycles"][0]["pricing_scheme"]["fixed_price"]
+    fixed_price["value"] = "1.00"
+    assert tc.post("/api/subscriptions", json=checkout).status_code == 503
+    fixed_price["value"] = price
+    for _ in range(2):
+        response = tc.post("/api/subscriptions", json=checkout)
+        assert response.json() == {"provider": "paypal", "approval_url": approval}
+    assert tc.post("/api/subscriptions", json={"currency": "INR"}).status_code == 409
+    gateway.subscription.create.assert_not_called()
+    headers = {f"paypal-{field}": "test" for field in
+               ("auth-algo", "cert-url", "transmission-id", "transmission-sig", "transmission-time")}
+    sub["status"] = "ACTIVE"
+    event = {"event_type": "PAYMENT.SALE.COMPLETED", "resource": {
+        "id": "sale-1", "billing_agreement_id": "I-DEMO",
+        "amount": {"total": price, "currency": "USD"}, "create_time": datetime.now(timezone.utc).isoformat(),
+    }}
+    assert tc.post("/api/webhooks/paypal", json=event, headers=headers).status_code == 401
+    assert not tc.get("/api/subscriptions").json()["has_access"]
+    verified = True
+    event["resource"]["amount"]["currency"] = "EUR"
+    assert tc.post("/api/webhooks/paypal", json=event, headers=headers).status_code == 422
+    assert not tc.get("/api/subscriptions").json()["has_access"]
+    event["resource"]["amount"]["currency"] = "USD"
+    for _ in range(2):
+        assert tc.post("/api/webhooks/paypal", json=event, headers=headers).status_code == 200
+    assert tc.post("/api/user/sync").json()["credits"] == 1000 + grant
+    event["resource"]["id"] = "sale-2"
+    assert tc.post("/api/webhooks/paypal", json=event, headers=headers).status_code == 200
+    assert tc.post("/api/user/sync").json()["credits"] == 1000 + 2 * grant
+    cancelled = tc.post("/api/subscriptions/cancel").json()
+    assert cancelled["status"] == "cancelled"
+    assert cancelled["has_access"]
+
+
 def test_recurring_subscription(isolated_api, gateway):
     tc = isolated_api["client"]
-    assert tc.post("/api/subscriptions", json={"currency": "USD"}).status_code == 200
+    assert tc.post("/api/subscriptions", json={"currency": "INR"}).status_code == 200
     verify = "/api/user/verify-payment"
     payload = {"razorpay_subscription_id": "sub_other", "razorpay_payment_id": "pay_1",
                "razorpay_signature": "invalid"}

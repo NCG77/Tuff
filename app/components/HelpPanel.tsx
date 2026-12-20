@@ -192,7 +192,7 @@ export default function HelpPanel({ onUpgradeClick }: { onUpgradeClick: () => vo
 
           <div className={styles.helpBody}>
             <p>
-              Choose monthly or yearly billing (save ~17% yearly) in USD or INR via Razorpay. USD subscriptions use cards.
+              Choose monthly or yearly billing in USD via PayPal or INR via Razorpay.
             </p>
             <ul>
               <li>
