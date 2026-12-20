@@ -89,6 +89,9 @@ cp .env.example .env
 - `GROQ_API_KEY` / `OPENROUTER_API_KEY` - AI provider key(s) for ZDR AI insights (`GROQ_API_KEY` alone is enough for local/dev; OpenRouter requests enforce `provider: {"zdr": true, "data_collection": "deny"}`)
 - `RAZORPAY_KEY_ID` / `RAZORPAY_KEY_SECRET` - Backend credentials for both USD and INR subscriptions. Only non-placeholder credentials with an `rzp_live_` or `rzp_test_` key ID and a configured webhook secret enable checkout. Server startup and frontend builds reject client-exposed Razorpay secrets.
 - `RAZORPAY_WEBHOOK_SECRET` - HMAC-SHA256 webhook secret for `POST /api/webhooks/razorpay`
+- `RAZORPAY_MERCHANT_ID` - Optional logical merchant account tag used in the canonical `razorpay_plans.catalog_key` (default: `default`; decoupled from API key rotation).
+- `RAZORPAY_PRICING_VERSION` - Optional pricing catalog version tag used in `razorpay_plans.catalog_key` (default: `v1`)
+- `TUFF_ADMIN_SECRET` - Optional shared secret (`X-Tuff-Admin-Secret` header) enabling `GET /api/admin/billing/health`. Leave unset/blank to disable the endpoint (`503`).
 - `TUFF_MCP_ALLOW_WRITE` - MCP server mutation gate (`false` by default; `true` or `--allow-write` required for live MCP remediations)
 - `TUFF_MCP_BEARER_TOKEN` - Shared bearer token for MCP `streamable-http` transport (alternative to Firebase ID tokens; optionally pair with `TUFF_MCP_USER_ID`)
 - `ENCRYPTION_KEY` - Optional/legacy backend-only 16+ character AES key if local dev key-based fallback is used on `/api/analyze` or `/api/execute` (not required for startup and no longer paired with `NEXT_PUBLIC_ENCRYPTION_KEY`)
@@ -192,10 +195,34 @@ python apply_rls.py --revert
 ### Razorpay subscriptions
 
 1. Enable the Razorpay **Subscriptions** product in **both Test and Live modes** in the Razorpay Dashboard (otherwise `/v1/plans` and `/v1/subscriptions` return `401 Unauthorized` even when `/v1/orders` works), and request international card activation for USD. Use a separate database and API credentials for test and live modes.
-2. Configure all three `RAZORPAY_*` values from `backend/.env.example` in the backend. Generate a separate random webhook secret. The frontend gets the public key ID from authenticated checkout. Keep both secrets server-side.
-3. In the same dashboard mode, register `https://YOUR-API-HOST/api/webhooks/razorpay` with that webhook secret. Subscribe to all subscription events, especially `subscription.charged`, `subscription.activated`, `subscription.pending`, `subscription.halted`, `subscription.paused`, `subscription.resumed`, `subscription.cancelled` and `subscription.completed`. Use a public HTTPS tunnel for local test delivery. Keep order.paid and payment.captured for outstanding legacy orders.
-4. Restart the backend with schema creation permissions. It adds billing columns and caches plans in `razorpay_plans`. A plan is created on first checkout for each tier, cycle, currency, amount and key ID and committed immediately so failed `subscription.create` calls do not orphan plans in Razorpay (the user row is then re-locked before creating the subscription). No manual plan IDs are required.
-5. Test both currencies and cycles (`PricingModal.tsx` defaults checkout currency to `INR`; users can still toggle to `USD`), verify webhook delivery and cancel from Manage billing. Checkout expires after 30 minutes. Subscriptions run for up to 120 monthly or 10 yearly charges. The signed callback and webhooks reconcile Razorpay's paid count under a row lock. Access lasts through the paid period. Plan changes require waiting until the previous subscription ends. If Subscriptions is disabled/unauthorized in Razorpay, checkout returns `503`; currency/international enablement rejections return `502` with a switch-between-`INR`-and-`USD` hint. Both log redacted warnings server-side.
+2. Configure `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, and `RAZORPAY_WEBHOOK_SECRET` in `backend/.env` (see `backend/.env.example`). Optionally set `RAZORPAY_MERCHANT_ID`, `RAZORPAY_PRICING_VERSION`, and `TUFF_ADMIN_SECRET` (for `GET /api/admin/billing/health`). Generate a separate random webhook secret. The frontend gets the public key ID from authenticated checkout. Keep all secrets server-side.
+3. In the same dashboard mode, register `https://YOUR-API-HOST/api/webhooks/razorpay` with that webhook secret. Subscribe to all subscription events (`subscription.charged`, `subscription.activated`, `subscription.pending`, `subscription.halted`, `subscription.paused`, `subscription.resumed`, `subscription.cancelled`, `subscription.completed`), plus `payment.failed` for failure telemetry, and keep `order.paid` / `payment.captured` for outstanding legacy orders. Use a public HTTPS tunnel for local test delivery.
+4. Apply the idempotent PostgreSQL billing schema migration (safe to run multiple times; never drops or truncates data):
+   ```bash
+   psql "$DATABASE_URL" -f backend/migrations/001_razorpay_billing.sql
+   # Roll back added metadata columns and indexes only (preserves all rows):
+   psql "$DATABASE_URL" -f backend/migrations/001_razorpay_billing_rollback.sql
+   ```
+   This adds metadata columns (`mode`, `merchant_account`, `pricing_version`, `tier`, `billing_cycle`, `currency`, `amount`, `status`, `last_verified_at`, `created_at`, `updated_at`) and indexes (`ix_razorpay_plans_mode_version`, `ix_razorpay_plans_plan_id`) to `razorpay_plans`, plus the partial unique index `uq_user_subscriptions_razorpay_subscription_id` on `user_subscriptions (razorpay_subscription_id) WHERE razorpay_subscription_id IS NOT NULL`. Startup `_upgrade_scan_schema()` also applies these additive columns and PostgreSQL indexes automatically when the backend has DDL permissions.
+5. **Pre-provision Razorpay plans before enabling checkout.** Customer checkout never creates plans lazily — `POST /api/subscriptions` performs a strictly read-only lookup in `razorpay_plans` using the key-rotation-safe `catalog_key` (`{mode}:{merchant_account}:{pricing_version}:{tier}:{cycle}:{CURRENCY}:{amount}`) and returns `503` if a mapping is missing or stale. Run from `backend/`:
+   ```bash
+   # Audit remote plans and DB mappings without creating or updating anything (default)
+   python -m scripts.sync_razorpay_plans --dry-run
+
+   # Create missing plans in Test mode and persist verified mappings
+   python -m scripts.sync_razorpay_plans --apply --mode test
+
+   # Create missing plans in Live mode (requires explicit --confirm-live)
+   python -m scripts.sync_razorpay_plans --apply --mode live --confirm-live
+   ```
+   **Useful CLI flags:**
+   - `--currencies INR,USD` — Comma-separated currencies to check/sync (default: `INR,USD`).
+   - `--pricing-version <ver>` — Pricing catalog version tag (defaults to `$RAZORPAY_PRICING_VERSION` or `v1`).
+   - `--merchant-account <id>` — Logical merchant account tag decoupled from key rotation (defaults to `$RAZORPAY_MERCHANT_ID` or `default`).
+   - `--json` — Emit structured JSON report instead of human-readable summary.
+   - **Safeguards:** `--mode` must match the configured `RAZORPAY_KEY_ID` prefix (`rzp_test_*` or `rzp_live_*`), and `--apply --mode live` refuses to run without `--confirm-live` (exit code `2`). Existing remote plans are reused by `notes.tuff_catalog_key` first and then exact `(period, interval, currency, amount)` match. Exit code is `0` when `summary.ok` is `true`, `1` on sync/catalog errors or blocking issues (`errors`, `mismatched`, `missing` in dry-run, `unsupported` in apply), and `2` on invalid flags/config/safeguard failure.
+6. Verify readiness (when `TUFF_ADMIN_SECRET` is configured) via `GET /api/admin/billing/health` with header `X-Tuff-Admin-Secret: <secret>`.
+7. Test both currencies and cycles (`PricingModal.tsx` defaults checkout currency to `INR`; users can toggle to `USD`), verify webhook delivery, and cancel from Manage billing. Checkout expires after 30 minutes (`expire_by`). Subscriptions run for up to 120 monthly or 10 yearly charges. Signed callbacks and webhooks reconcile Razorpay's paid count under a row lock with a monotonic terminal-status guard. All outbound Razorpay HTTP calls use the direct `httpx` `RazorpayGateway` (no retries on non-idempotent POSTs, redacted warnings with correlation IDs). Access lasts through the paid period; plan changes require waiting until the previous subscription ends.
 
 Review existing external subscriptions before cutover. Existing mandates cannot be transferred by changing code. Coordinate cancellation and reauthorization to avoid duplicate charges, and review legacy paid accounts without expiry dates. Review international tax and invoicing responsibilities before going live.
 
@@ -252,7 +279,7 @@ CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
 
 - **CI (`.github/workflows/ci.yml`)**: Runs on pushes and pull requests to `main`:
   - `Frontend (Type-check, Lint, Build)`: Node.js 20 — `npm ci`, `npm run type-check`, `npm run lint`, and `npm run build` (uses CI placeholder `NEXT_PUBLIC_*` env vars during build)
-  - `Backend (Pytest)`: Python 3.11 — installs `backend/requirements.txt` and `pytest`, then runs `pytest backend/tests` (`test_ai_insights.py`, `test_app.py`, `test_aws_engine.py`, `test_db.py`, `test_mcp_server.py`, and `test_security.py`)
+  - `Backend (Pytest)`: Python 3.11 — installs `backend/requirements.txt` and `pytest`, then runs `pytest backend/tests` (`test_ai_insights.py`, `test_app.py`, `test_aws_engine.py`, `test_db.py`, `test_mcp_server.py`, `test_razorpay_service.py`, and `test_security.py`)
 - **Dependabot Updates (`.github/dependabot.yml`)**: Checks weekly on Mondays (max 5 open PRs per ecosystem) for `npm` (`/`) and `pip` (`/backend`), grouping PRs into `*-security-patch`, `*-patch-updates`, and `*-minor-updates`.
 - **Dependabot Auto-Merge (`.github/workflows/dependabot.yml`)**: Triggered via `workflow_run` when `CI` completes with `success` for a `dependabot[bot]` PR targeting `main`. Verifies from the PR title/body/commits that every package transition is strictly a non-prerelease semver patch bump (`X.Y.Z` → `X.Y.W`), re-checks both required CI jobs on the head commit, waits for Vercel check-runs/commit statuses (up to 10 minutes, or proceeds after a 120-second grace period if no Vercel check is reported), and squash-merges with `--delete-branch --match-head-commit`.
 
