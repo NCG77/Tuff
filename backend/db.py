@@ -174,7 +174,7 @@ class UserSubscription(Base):
     ai_month = Column(String, nullable=True)
     ai_used = Column(Integer, nullable=True)
     razorpay_customer_id = Column(String, nullable=True)                  
-    razorpay_subscription_id = Column(String, nullable=True)
+    razorpay_subscription_id = Column(String, nullable=True, index=True)
     billing_plan_id = Column(String)
     billing_tier = Column(String)
     billing_currency = Column(String)
@@ -200,6 +200,22 @@ class BillingPlan(Base):
 
     catalog_key = Column(String, primary_key=True)
     plan_id = Column(String, nullable=False)
+    mode = Column(String, nullable=True)
+    merchant_account = Column(String, nullable=True)
+    pricing_version = Column(String, nullable=True)
+    tier = Column(String, nullable=True)
+    billing_cycle = Column(String, nullable=True)
+    currency = Column(String, nullable=True)
+    amount = Column(Integer, nullable=True)
+    status = Column(String, nullable=True, default="active")
+    last_verified_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=True, default=utcnow)
+    updated_at = Column(DateTime, nullable=True, default=utcnow, onupdate=utcnow)
+
+    __table_args__ = (
+        Index("ix_razorpay_plans_mode_version", "mode", "pricing_version", "status"),
+        Index("ix_razorpay_plans_plan_id", "plan_id"),
+    )
 
 
 class PaymentOrder(Base):
@@ -375,6 +391,19 @@ def _upgrade_scan_schema(connection):
             "paid_until": "TIMESTAMP", "cancel_requested": "BOOLEAN",
             "razorpay_subscription_id": "VARCHAR", "razorpay_customer_id": "VARCHAR",
         }),
+        ("razorpay_plans", {
+            "mode": "VARCHAR",
+            "merchant_account": "VARCHAR",
+            "pricing_version": "VARCHAR",
+            "tier": "VARCHAR",
+            "billing_cycle": "VARCHAR",
+            "currency": "VARCHAR",
+            "amount": "INTEGER",
+            "status": "VARCHAR DEFAULT 'active'",
+            "last_verified_at": "TIMESTAMP",
+            "created_at": "TIMESTAMP",
+            "updated_at": "TIMESTAMP",
+        }),
     ):
         if not inspector.has_table(table):
             continue
@@ -383,6 +412,29 @@ def _upgrade_scan_schema(connection):
             if name not in existing:
                 guard = "IF NOT EXISTS " if connection.dialect.name == "postgresql" else ""
                 connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {guard}{name} {kind}"))
+
+    if connection.dialect.name == "postgresql":
+        if inspector.has_table("razorpay_plans"):
+            connection.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_razorpay_plans_mode_version "
+                    "ON razorpay_plans (mode, pricing_version, status)"
+                )
+            )
+            connection.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_razorpay_plans_plan_id "
+                    "ON razorpay_plans (plan_id)"
+                )
+            )
+        if inspector.has_table("user_subscriptions"):
+            connection.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_user_subscriptions_razorpay_subscription_id "
+                    "ON user_subscriptions (razorpay_subscription_id) "
+                    "WHERE razorpay_subscription_id IS NOT NULL"
+                )
+            )
 
 
 def init_db(max_retries: int = 3, retry_delay: float = 1.5):
