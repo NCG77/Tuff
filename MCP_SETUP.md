@@ -1,6 +1,6 @@
 # Tuff Model Context Protocol (MCP) Server
 
-The **Tuff MCP Server** connects AI development environments—such as Claude Desktop, Cursor, Claude Code, Antigravity, and Windsurf—directly to Tuff's Cloud Infrastructure Analysis Engine. It exposes 7 tools for AWS cost optimization, security audits, root-cause diagnostics, Terraform/CLI Fix-as-a-PR artifacts, and gated remediation over `stdio` or Bearer-authenticated `streamable-http`.
+The **Tuff MCP Server** connects AI development environments—such as Claude Desktop, Cursor, Claude Code, Antigravity, and Windsurf—directly to Tuff's Cloud Infrastructure Analysis Engine. It exposes 8 tools for AWS cost optimization, security audits, root-cause diagnostics, Terraform/CLI Fix-as-a-PR artifacts, single-use confirmation preparation, and gated remediation over `stdio` or multi-tenant Bearer-authenticated `streamable-http`.
 
 ```mermaid
 flowchart LR
@@ -15,16 +15,16 @@ flowchart LR
     subgraph Server["Tuff MCP Server (tuff-mcp / mcp_server.py)"]
         direction TB
         AUTH["BearerAuthMiddleware\n(streamable-http only)"]
-        T["7 MCP Tools, Prompts & Resource\n(ToolAnnotations + --allow-write gate)"]
-        E["AWSEngine (boto3)\nSTS AssumeRole / Ambient Creds"]
-        AI["ZDR AI Insights Engine\n(Regex Pseudonymization)"]
-        DB["PostgreSQL (RLS Context) / SQLite"]
+        T["8 MCP Tools, Prompts & Resource\n(ToolAnnotations + --allow-write gate)"]
+        E["AWSEngine (boto3)\nPer-Tenant AwsConnection / Ambient (stdio)"]
+        AI["ZDR AI Insights Engine\n(Fail-Closed ZDR + Redaction)"]
+        DB["PostgreSQL (bind_rls_user) / SQLite"]
     end
 
     subgraph Cloud["AWS & External Services"]
         direction TB
         AWS["12 AWS Services\n(EC2, EBS, S3, RDS, VPC, NAT, EIP, Snapshots, ELB, Logs, SG, AI)"]
-        LLM["ZDR AI Providers\n(OpenRouter ZDR / Groq)"]
+        LLM["ZDR AI Providers\n(OpenRouter ZDR / Opt-In Groq ZDR)"]
     end
 
     Clients -- "stdio (local) / streamable-http + Bearer" --> AUTH
@@ -62,9 +62,9 @@ You can also invoke `backend/.venv/Scripts/python.exe backend/mcp_server.py` (Wi
 Every tool declares explicit MCP `ToolAnnotations` so AI clients know which calls are safe to auto-approve and which can mutate infrastructure:
 
 1. **Read-Only Tools (`readOnlyHint=True`, `destructiveHint=False`):**
-   `tuff_audit_aws`, `tuff_get_cost_waste_report`, `tuff_get_security_risks`, `tuff_explain_finding`, `tuff_get_least_privilege_iam_policy`, and `tuff_get_scan_history`.
+   `tuff_audit_aws`, `tuff_get_cost_waste_report`, `tuff_get_security_risks`, `tuff_explain_finding`, `tuff_get_least_privilege_iam_policy`, `tuff_get_scan_history`, and **`tuff_prepare_remediation`** (issues a single-use 5-minute confirmation token).
 2. **Remediation Tool (`readOnlyHint=False`, `destructiveHint=True`):**
-   `tuff_remediate_resource` defaults to `dry_run=True` and is **blocked from live execution by default**. Calling it with `dry_run=False` returns `"status": "blocked_read_only"` along with deterministic Terraform HCL and AWS CLI remediation `artifacts` unless the server was explicitly started with `--allow-write` or `TUFF_MCP_ALLOW_WRITE=true`.
+   `tuff_remediate_resource` defaults to `dry_run=True` and is **blocked from live execution by default**. Calling it with `dry_run=False` returns `"status": "blocked_read_only"` along with deterministic Terraform HCL and AWS CLI remediation `artifacts` unless started with `--allow-write` or `TUFF_MCP_ALLOW_WRITE=true`. In `streamable-http` mode, live execution also requires a single-use `confirmation_token` from `tuff_prepare_remediation` (and Startup+ tier + `TUFF_ALLOW_LIVE_DESTRUCTIVE=true` for destructive actions).
 
 ---
 
@@ -209,7 +209,7 @@ Returns the official least-privilege AWS IAM policy JSON required for Tuff to in
 ### 6. `tuff_get_scan_history`
 *Annotations:* `readOnlyHint=True`, `destructiveHint=False`
 
-Retrieves past audit records and summaries for the current tenant (`_current_tenant_id`, enforced via PostgreSQL RLS context `set_rls_user_context`), ordered newest first.
+Retrieves past audit records and summaries for the current tenant (`_current_tenant_id`, enforced via PostgreSQL RLS context `bind_rls_user`), ordered newest first.
 
 * **Parameters:**
   * `limit` *(integer, default: `5`)*: Maximum number of historical records to return.
@@ -229,33 +229,42 @@ Retrieves past audit records and summaries for the current tenant (`_current_ten
 
 ---
 
-### 7. `tuff_remediate_resource`
-*Annotations:* `readOnlyHint=False`, `destructiveHint=True`
+### 7. `tuff_prepare_remediation`
+*Annotations:* `readOnlyHint=True`, `destructiveHint=False` · *HTTP Rate Limit:* `20 / 60s`
+
+Runs read-only preflight checks and issues a single-use, 5-minute SHA-256-hashed `confirmation_token` bound to `(user_id, resource_id, region, action_type, target_type)`. Returns deterministic `artifacts`, `is_destructive`, `snapshot_available`, `rollback_note`, and `expires_at`.
+
+* **Parameters:**
+  * `resource_id` *(string, required)*: Target resource ID.
+  * `action_type` *(string, required)*: One of the 12 supported actions below.
+  * `region` *(string, default: `"us-east-1"`)*: Resource AWS region.
+  * `target_type` *(string, default: `"t3.micro"`)*: Target instance type for `scale_instance`.
+  * `retention_days` *(integer, default: `30`)*: Log retention days for `set_log_retention`.
+  * `connection_id` *(integer, optional)*: Specific tenant `AwsConnection` ID.
+  * `scan_id` *(string, default: `""`)*: Optional originating scan ID.
+
+---
+
+### 8. `tuff_remediate_resource`
+*Annotations:* `readOnlyHint=False`, `destructiveHint=True` · *HTTP Rate Limit:* `10 / 60s`
 
 Validates or executes automated remediation actions on flagged AWS resources. Always generates deterministic Fix-as-a-PR `artifacts` (`cli_command`, `terraform_diff`, `reversible`, `summary`).
 
 > [!CAUTION]
-> Always run with `dry_run=true` (the default) first. Live execution (`dry_run=false`) requires starting the MCP server with `--allow-write` or `TUFF_MCP_ALLOW_WRITE=true`; otherwise it returns `status: "blocked_read_only"` alongside deterministic `artifacts`.
+> Always run with `dry_run=true` (the default) first. Live execution (`dry_run=false`) requires `--allow-write` or `TUFF_MCP_ALLOW_WRITE=true`; in `streamable-http` mode it also requires a single-use `confirmation_token` from `tuff_prepare_remediation` (and Startup+ tier + `TUFF_ALLOW_LIVE_DESTRUCTIVE=true` for destructive actions).
 
-* **Supported Actions (`action_type`):**
-  * `stop_instance`: Stops an idle EC2 instance.
-  * `delete_instance`: Terminates an abandoned EC2 instance.
-  * `delete_volume`: Creates a safety EBS snapshot and deletes an unattached EBS volume.
-  * `delete_vpc`: Safely deletes an empty VPC and disassociates dangling gateways.
-  * `stop_rds`: Stops an idle RDS instance.
-  * `secure_s3`: Enables S3 Public Access Block on a public bucket.
-  * `scale_instance`: Rightsizes an over-provisioned EC2 instance to `target_type` (default: `t3.micro`).
-  * `set_log_retention`: Applies CloudWatch Logs retention policy (`retention_days`, default: `30`).
-  * `release_eip`: Releases an unattached Elastic IP allocation.
-  * `delete_nat_gateway`: Deletes an idle NAT Gateway.
-  * `revoke_sg_ingress`: Revokes overly permissive `0.0.0.0/0` and `::/0` SSH, RDP, or all-traffic ingress rules on a Security Group.
+* **Supported Actions (`action_type` — 12 total, parity with REST API):**
+  * Non-destructive: `stop_instance`, `scale_instance`, `stop_rds`, `secure_s3`, `set_log_retention`, `revoke_sg_ingress`
+  * Destructive: `delete_instance`, `delete_volume`, `delete_vpc`, `delete_rds`, `delete_nat_gateway`, `release_eip`
 * **Parameters:**
   * `resource_id` *(string, required)*: Target resource ID.
-  * `action_type` *(string, required)*: One of the 11 supported actions above.
+  * `action_type` *(string, required)*: One of the 12 supported actions above.
   * `region` *(string, default: `"us-east-1"`)*: Resource AWS region.
   * `dry_run` *(boolean, default: `true`)*: When `true`, runs pre-flight checks without mutating AWS.
   * `target_type` *(string, default: `"t3.micro"`)*: Target instance type when resizing via `scale_instance`.
   * `retention_days` *(integer, default: `30`)*: Log retention period in days for `set_log_retention`.
+  * `confirmation_token` *(string, default: `""`)*: Single-use token from `tuff_prepare_remediation` (required for live `streamable-http` runs).
+  * `connection_id` *(integer, optional)*: Specific tenant `AwsConnection` ID.
 * **Returns:**
   ```json
   {
@@ -289,10 +298,12 @@ Validates or executes automated remediation actions on flagged AWS resources. Al
 
 ## 🔑 AWS Credential Resolution (No Raw Key Tool Args)
 
-MCP tools **never** accept `aws_access_key` or `aws_secret_key` arguments. Instead, `_resolve_aws_engine()` resolves AWS credentials in the following order:
-1. **Cross-Account IAM Role (`sts:AssumeRole`):** Set `TUFF_AWS_ROLE_ARN` (and optionally `TUFF_AWS_EXTERNAL_ID`) in your environment or MCP client `"env"` block.
-2. **Ambient AWS Credentials:** Standard `boto3` credential chain (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` env vars, AWS SSO session, `~/.aws/credentials` profile, or an active EC2/ECS/Lambda IAM role).
-3. **Region Resolution:** Tool `region` argument (defaults to `"us-east-1"`), falling back to `AWS_REGION` / `AWS_DEFAULT_REGION`.
+MCP tools **never** accept `aws_access_key` or `aws_secret_key` arguments. Resolution depends on transport mode:
+- **Multi-Tenant `streamable-http` Mode:** Resolves strictly from the authenticated tenant's saved `AwsConnection` in the database and **requires a non-empty `external_id`** (fails closed otherwise). **Never** reads server environment credentials or ambient `boto3` credentials.
+- **Local `stdio` Mode:**
+  1. **Cross-Account IAM Role (`sts:AssumeRole`):** Uses `TUFF_AWS_ROLE_ARN` (and optionally `TUFF_AWS_EXTERNAL_ID`) from the environment or MCP client `"env"` block.
+  2. **Ambient AWS Credentials:** Standard `boto3` credential chain (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`, AWS SSO, `~/.aws/credentials`, or instance/task role).
+  3. **Region Resolution:** Tool `region` argument (default `"us-east-1"`), falling back to `AWS_REGION` / `AWS_DEFAULT_REGION`.
 
 > [!TIP]
 > If your workstation is already configured with AWS SSO or `~/.aws/credentials`, or if you configure `TUFF_AWS_ROLE_ARN` + `TUFF_AWS_EXTERNAL_ID`, you do not need to put static AWS access keys into any MCP client JSON file.
@@ -303,10 +314,10 @@ MCP tools **never** accept `aws_access_key` or `aws_secret_key` arguments. Inste
 
 Because MCP clients (Claude Desktop, Cursor, Windsurf) may launch `tuff-mcp` from any working directory, `mcp_server.py` resolves environment files relative to its own `backend/` directory:
 
-1. **AI & App Settings (`backend/mcp_server.py`, `backend/ai_insights.py`):** Loads `backend/.env.local`, then `backend/.env` (without overriding variables passed in the MCP client JSON `"env"` block). Set `GROQ_API_KEY` or `OPENROUTER_API_KEY` in `backend/.env` (or `"env"`) if you want `tuff_explain_finding` or `tuff_audit_aws(..., explain_with_ai=true)` to use live ZDR LLM analysis.
+1. **AI & App Settings (`backend/mcp_server.py`, `backend/ai_insights.py`):** Loads `backend/.env.local`, then `backend/.env` (without overriding variables passed in the MCP client JSON `"env"` block). OpenRouter ZDR is enforced; Groq fallback requires `TUFF_GROQ_ZDR_VERIFIED=true`.
 2. **Database Persistence & RLS (`backend/db.py`):** Loads `backend/.env.local`, then `backend/.env`, then falls back to the repository root `.env` (e.g., `DATABASE_URL` created by `neon init`).
-   - Every scan and remediation log call sets PostgreSQL RLS tenant context via `set_rls_user_context(db, tenant_id)` (`local_stdio_user` in `stdio` mode, or the authenticated Bearer/Firebase UID in `streamable-http` mode).
-   - If `DATABASE_URL` is unset, `backend/db.py` falls back to `sqlite:///./tuff_local.db`.
+   - Every scan, confirmation, and remediation log call binds PostgreSQL RLS tenant context via `bind_rls_user(db, tenant_id)` (`local_stdio_user` in `stdio` mode, or the authenticated Bearer/Firebase UID in `streamable-http` mode).
+   - If `DATABASE_URL` is unset outside production, `backend/db.py` falls back to `sqlite:///./tuff_local.db`.
 
 ---
 
@@ -414,12 +425,15 @@ export TUFF_MCP_USER_ID="team-finops-agent"
 uvx --from ./backend tuff-mcp --transport streamable-http --host 127.0.0.1 --port 8001
 ```
 
-### Authentication & Tenant Isolation
+### Authentication, Multi-Tenancy, Quotas & Rate Limits
 - `BearerAuthMiddleware` requires `Authorization: Bearer <token>` on every HTTP request and returns `401 Unauthorized` (`WWW-Authenticate: Bearer`) when missing or invalid.
 - Supports either:
-  1. Static `TUFF_MCP_BEARER_TOKEN` verified in constant time (`hmac.compare_digest`), mapped to `TUFF_MCP_USER_ID` (default `mcp-local-user`), or
-  2. Cryptographically verified Firebase ID tokens (using `FIREBASE_PROJECT_ID`), automatically scoping scans and history to the caller's Firebase `uid`.
-- `_tenant_context_middleware` binds the verified `uid` into the async task context (`_current_tenant_id`) and database PostgreSQL RLS session (`set_rls_user_context`).
+  1. Static `TUFF_MCP_BEARER_TOKEN` (**minimum 32 characters** — shorter tokens are rejected as weak) verified in constant time (`hmac.compare_digest`), mapped to `TUFF_MCP_USER_ID` (default `mcp-local-user`), or
+  2. Cryptographically verified Firebase ID tokens (`check_revoked=True`, 5-min cache via `FIREBASE_PROJECT_ID`), scoping scans, connections, confirmations, and history to the caller's Firebase `uid`.
+- `_tenant_context_middleware` binds the verified `uid` into `_current_tenant_id` and `_transport_mode="streamable-http"`, and DB sessions call `bind_rls_user(db, tenant_id)`.
+- **Per-tenant rate limits (HTTP mode):** `tuff_audit_aws` (`10/60s`), `tuff_explain_finding` (`30/60s`), `tuff_get_least_privilege_iam_policy` (`60/60s`), `tuff_get_scan_history` (`30/60s`), `tuff_prepare_remediation` (`20/60s`), `tuff_remediate_resource` (`10/60s`).
+- **AI quotas (HTTP mode):** Shares the single `ai_explanations_per_month` allowance (`free: 15`, `indie: 10,000`, `startup: 50,000`, `agency: 200,000`; legacy `pro` maps to `startup`).
+- **Error sanitization:** Tool errors pass through `_ClientSafeError` and `redact_secrets_in_text` (`backend/redaction.py`) so stack traces, ARNs, webhook URLs, and tokens are never returned to MCP clients.
 
 **Minimal cURL verification (unauthenticated rejected, authenticated accepted):**
 ```bash
@@ -448,8 +462,8 @@ npx @modelcontextprotocol/inspector uvx --from ./backend tuff-mcp
 
 ## 🔒 Security & Safety Controls
 
-1. **Read-Only by Default (`--allow-write` Gate):** All 6 inspection tools declare `ToolAnnotations(readOnlyHint=True, destructiveHint=False)` and only issue read-only AWS API calls (`Describe*`, `Get*`, `List*`). `tuff_remediate_resource` declares `ToolAnnotations(readOnlyHint=False, destructiveHint=True)`, defaults to `dry_run=True`, and refuses live mutations unless started with `--allow-write` or `TUFF_MCP_ALLOW_WRITE=true`.
-2. **No Static AWS Key Arguments:** Tools never accept `aws_access_key` or `aws_secret_key` parameters—credentials resolve strictly via `sts:AssumeRole` (`TUFF_AWS_ROLE_ARN` + `TUFF_AWS_EXTERNAL_ID`) or ambient AWS SDK credentials.
-3. **Authenticated Remote Transport:** Unauthenticated SSE is disabled; `streamable-http` enforces `BearerAuthMiddleware` with constant-time token comparison or Firebase ID token verification.
-4. **Execution & Tenant Audit Logging:** Live remediation actions and scan summaries persist to PostgreSQL/SQLite scoped by `set_rls_user_context(db, tenant_id)`.
-5. **Least-Privilege IAM:** Read `tuff://policies/read-only-iam` or invoke `tuff_get_least_privilege_iam_policy(include_remediation=false)` for the exact minimal IAM policy.
+1. **Read-Only by Default (`--allow-write` Gate):** All 7 inspection/preparation tools declare `ToolAnnotations(readOnlyHint=True, destructiveHint=False)`. `tuff_remediate_resource` declares `ToolAnnotations(readOnlyHint=False, destructiveHint=True)`, defaults to `dry_run=True`, and refuses live mutations unless started with `--allow-write` or `TUFF_MCP_ALLOW_WRITE=true` (plus a single-use `confirmation_token` from `tuff_prepare_remediation` in HTTP mode).
+2. **No Static AWS Key Arguments & Strict Multi-Tenancy:** Tools never accept `aws_access_key` or `aws_secret_key` parameters. In `streamable-http` mode, credentials come strictly from the caller's `AwsConnection` with a mandatory `external_id`—never server env or ambient AWS credentials.
+3. **Authenticated Remote Transport:** Unauthenticated SSE is disabled; `streamable-http` enforces `BearerAuthMiddleware` with a `>=32`-char `TUFF_MCP_BEARER_TOKEN` or verified Firebase ID tokens, per-tenant rate limits, and shared monthly AI quotas.
+4. **Execution & Tenant Audit Logging:** Live remediation actions, confirmation tokens, and scan summaries persist to PostgreSQL/SQLite scoped by `bind_rls_user(db, tenant_id)`.
+5. **Sanitized Errors & Least-Privilege IAM:** All returned errors are secret-redacted. Read `tuff://policies/read-only-iam` or invoke `tuff_get_least_privilege_iam_policy(include_remediation=false)` for the exact minimal IAM policy.

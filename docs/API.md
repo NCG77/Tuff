@@ -12,35 +12,45 @@ Authorization: Bearer <FIREBASE_ID_TOKEN>
 Content-Type: application/json
 ```
 
-Webhook endpoints use provider-specific signature or secret headers instead of Firebase Bearer auth:
-- `POST /api/webhooks/razorpay`: `x-razorpay-signature` (and optional `x-razorpay-event-id`)
-- `POST /api/webhooks/aws`: `X-Tuff-Webhook-Secret`
+Webhook and internal endpoints use dedicated headers instead of Firebase Bearer auth:
+- `POST /api/webhooks/razorpay`: `x-razorpay-signature` (and optional `x-razorpay-event-id`); 1 MiB body cap.
+- `POST /api/webhooks/paypal`: PayPal webhook signature headers verified via PayPal API; 1 MiB body cap.
+- `POST /api/webhooks/aws`: Per-connection `X-Tuff-Webhook-Token` (no global `AWS_WEBHOOK_SECRET` or `?user_id=`); 1 MiB body cap.
+- `GET /api/admin/billing/health` & `POST /api/internal/scheduled-scans/run`: `X-Tuff-Admin-Secret`.
+
+All API responses set `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Strict-Transport-Security: max-age=63072000; includeSubDomains`, and `Referrer-Policy: strict-origin-when-cross-origin`.
 
 Common error responses:
-- `401 Unauthorized` — Missing/invalid Firebase ID token or webhook signature.
-- `422 Unprocessable Entity` — Request validation failure. A custom `RequestValidationError` handler returns plain-English field messages and never echoes raw input values (preventing accidental reflection of pasted secrets).
-- `429 Too Many Requests` — Rate limit exceeded (includes `Retry-After` header).
-- `500 Internal Server Error` — Generic, sanitized error copy (`"Something went wrong on our side..."` from the global exception handler, or `"Sign-in verification is temporarily unavailable..."` when `FIREBASE_PROJECT_ID` is unset). Stack traces, secrets, and internal env var names are never returned.
-- `503 Service Unavailable` — Temporary database unavailability (on onboarding/connection save) or missing AI provider configuration (`use_ai=true`).
+- `401 Unauthorized` — Missing/invalid/revoked Firebase ID token (`check_revoked=True`, 5-min verified cache), webhook signature, or admin secret.
+- `402 Payment Required` — Tier quota or feature gate (`TUFF_ACCOUNT_LIMIT_REACHED`, `TUFF_CREDITS_EXHAUSTED`, `TUFF_FEATURE_REQUIRES_UPGRADE`).
+- `422 Unprocessable Entity` — Request validation failure (returns plain-English field messages; never echoes raw input values).
+- `429 Too Many Requests` — Rate limit exceeded (includes `Retry-After` header; backed by Upstash Redis REST when configured).
+- `500 Internal Server Error` — Generic, sanitized error copy. Stack traces, secrets, and internal env var names are never returned.
+- `503 Service Unavailable` — Temporary database unavailability, missing secret encryption key in production, or missing AI provider configuration.
 
-*Error sanitization contract:* Backend handlers map upstream AWS/botocore and GitHub failures to plain-English copy (`_humanize_aws_error`, `_humanize_github_error`) and redact key-like tokens (`AKIA`/`ASIA`, `gh*_*`, `sk-*`) and credentialed URIs (`_redact_secrets_in_text`) before logging or storing failure strings. On the client, `app/lib/config.ts` exposes `sanitizeErrorText` and `extractSafeErrorMessageFromBody` to guard against leaking stack traces, internal env var names, DB internals, HTML error pages, or secret patterns.
+*Error sanitization contract:* Backend handlers map upstream AWS/botocore and GitHub failures to plain-English copy (`_humanize_aws_error`, `_humanize_github_error`) and redact secrets, webhook URLs, DB URIs, and auth headers via `backend/redaction.py` (`redact_secrets_in_text`) before logging, storing failures, or sending Sentry events. On the client, `app/lib/config.ts` exposes `sanitizeErrorText` and `extractSafeErrorMessageFromBody`.
 
 ---
 
 ## Health & Diagnostics
 
+### `GET /api/health/live`
+Zero-DB liveness probe (used by Docker `HEALTHCHECK`, Render `healthCheckPath`, and Better Stack).
+
+**Response (`200 OK`):** `{"status": "ok"}`
+
+### `GET /api/health/ready`
+Readiness probe verifying DB initialization and `SELECT 1` connectivity without triggering DDL. Returns `200 OK` (`{"status": "ok"}`) or `503 Service Unavailable` (`{"status": "degraded"}`).
+
 ### `GET /api/health`
-Unauthenticated service health check.
+Public health summary without exposing internal configuration flags.
 
 **Response (`200 OK`):**
 ```json
 {
   "status": "healthy",
   "service": "TUFF Backend",
-  "version": "1.0.0",
-  "ai_configured": true,
-  "payments_configured": true,
-  "live_destructive_enabled": false
+  "version": "1.0.0"
 }
 ```
 
@@ -69,26 +79,32 @@ Provisions a `free` tier profile (`1000` initial credits) on first sign-in or re
   "entitlements": {
     "max_aws_accounts": 1,
     "ai_explanations_per_month": 15,
+    "drift_history": false,
+    "alerts": false,
+    "scheduled_scans": false,
+    "notifications": false,
+    "destructive_remediation": false,
     "github_pr": false,
     "audit_reports": false,
-    "cloudtrail_iam": false
+    "cloudtrail_iam": false,
+    "white_label_reports": false,
+    "portfolio_rollup": false
   },
   "aws_accounts_count": 0
 }
 ```
 
-The profile includes `ai_remaining` for the current UTC calendar month. Each successful AI explanation uses one allowance. Deferred findings still receive rule-based analysis. Once the allowance is exhausted, AI scans return HTTP 402 and `use_ai=false` remains available. The legacy credits balance is separate from this allowance.
+The profile includes `ai_remaining` for the current UTC calendar month (single AI quota across `/api/analyze` and `/api/humanize`). Once exhausted, AI scans return HTTP `402` and `use_ai=false` remains available.
 
-GitHub PR creation, audit exports and CloudTrail IAM synthesis return HTTP 402 (`TUFF_FEATURE_REQUIRES_UPGRADE`) without the corresponding entitlement. Production scans require saved IAM roles.
+Tier-gated endpoints return HTTP `402` (`TUFF_FEATURE_REQUIRES_UPGRADE`) without the required entitlement. Legacy stored `pro` tier values are normalized internally to `startup` and are excluded from the catalog.
 
-**`TIER_ENTITLEMENTS` by Plan Tier:**
-| Tier | `max_aws_accounts` | `ai_explanations_per_month` | `github_pr` | `audit_reports` | `cloudtrail_iam` |
+**`TIER_ENTITLEMENTS` by Plan Tier (`backend/scan_runner.py`):**
+| Tier | `max_aws_accounts` | `ai_explanations_per_month` | Indie+ (`drift_history`, `alerts`, `scheduled_scans`, `notifications`) | Startup+ (`destructive_remediation`, `github_pr`, `audit_reports`, `cloudtrail_iam`) | Agency (`white_label_reports`, `portfolio_rollup`) |
 | --- | --- | --- | --- | --- | --- |
 | `free` | `1` | `15` | `false` | `false` | `false` |
-| `indie` | `3` | `10000` | `false` | `false` | `false` |
-| `startup` | `10` | `50000` | `true` | `true` | `true` |
+| `indie` | `3` | `10000` | `true` | `false` | `false` |
+| `startup` | `10` | `50000` | `true` | `true` | `false` |
 | `agency` | `25` | `200000` | `true` | `true` | `true` |
-| `pro` *(legacy)* | `10` | `50000` | `true` | `true` | `true` |
 
 ### `GET /api/me/bootstrap`
 Loads dashboard slices in a single authenticated database session. When `profile` is included, `payload.profile` returns `tier`, `credits`, `user_id`, `credits_per_finding`, `entitlements`, and `aws_accounts_count`.
@@ -110,7 +126,7 @@ curl -H "Authorization: Bearer $FIREBASE_TOKEN" \
 ## Zero-Custody AWS Onboarding & Connections
 
 ### `GET /api/aws/onboarding`
-Generates or returns the caller's unique `ExternalId`, CloudFormation YAML template, AWS Quick-Create console URL, onboarding readiness flag, and saved `AwsConnection` records.
+Generates or returns the caller's unique `ExternalId`, CloudFormation YAML template, Terraform module (`terraform_module`), AWS Quick-Create console URL, onboarding readiness flag, and saved `AwsConnection` records.
 
 **Response (`200 OK`):**
 ```json
@@ -119,6 +135,7 @@ Generates or returns the caller's unique `ExternalId`, CloudFormation YAML templ
   "tuff_aws_account_id": "123456789012",
   "onboarding_configured": true,
   "cloudformation_template": "AWSTemplateFormatVersion: '2010-09-09'...",
+  "terraform_module": "resource \"aws_iam_role\" \"tuff_audit\" { ... }",
   "quick_create_url": "https://console.aws.amazon.com/cloudformation/home?#/stacks/quickcreate?...",
   "connections": []
 }
@@ -191,6 +208,27 @@ curl -X POST http://localhost:8000/api/aws/connection/2/default \
 ### `DELETE /api/aws/connection/{connection_id}`
 Deletes a saved AWS connection owned by the caller (`404` if not found) and promotes the most recently updated remaining connection to `is_default: true` if needed.
 
+### `POST /api/aws/connection/{connection_id}/webhook-token`
+Rate limit: `10` requests per `300s` per user.
+
+Generates or rotates a per-connection SNS webhook token (stored SHA-256 hashed in `aws_connections.webhook_token_hash`, clears pinned `webhook_topic_arn`). Returns the raw token once for use in `X-Tuff-Webhook-Token`.
+
+**Response (`200 OK`):**
+```json
+{
+  "status": "success",
+  "connection_id": 2,
+  "webhook_token": "<urlsafe-token>",
+  "header": "X-Tuff-Webhook-Token",
+  "created_at": "2026-12-21T10:00:00+00:00"
+}
+```
+
+```bash
+curl -X POST http://localhost:8000/api/aws/connection/2/webhook-token \
+  -H "Authorization: Bearer $FIREBASE_TOKEN"
+```
+
 ---
 
 ## Infrastructure Scanning & Remediation
@@ -205,11 +243,14 @@ Runs regional and global AWS scanners across 12 AWS service scopes: EC2, EBS, S3
 {
   "region": "us-east-1",
   "use_ai": false,
-  "role_arn": "arn:aws:iam::123456789012:role/TuffReadOnlyAuditRole"
+  "role_arn": "arn:aws:iam::123456789012:role/TuffReadOnlyAuditRole",
+  "services": ["ec2", "ebs", "s3", "sg"]
 }
 ```
 - `region` accepts a valid AWS region or `"all"`.
-- `use_ai: false` runs **No-AI Deterministic Mode** (`0` credits consumed).
+- `services` *(optional array, max 20)* restricts scanning to a subset of the 12 service scopes (`ec2`, `ebs`, `s3`, `rds`, `vpc`, `nat`, `eip`, `snapshots`, `elb`, `logs`, `sg`, `ai`).
+- `use_ai: false` runs **No-AI Deterministic Mode** (`0` AI quota consumed).
+- Pricing uses the free, 7-day-cached AWS Price List API (`backend/aws_pricing.py`), never Cost Explorer. Scanners include `gp2`→`gp3` EBS upgrades, DB/cache SG port checks (`3306`, `5432`, `1433`, `27017`, `6379`, `9200`, `2375`), S3 hardening, ASG guards, and Bedrock CloudWatch checks.
 
 **Errors:**
 - `400` — Missing/invalid AWS credentials, fatal AWS auth error (fails fast across `region: "all"`), or all regions unreadable. Returns sanitized plain-English copy; stored failure `error_message` values are secret-redacted.
@@ -223,14 +264,10 @@ curl -X POST http://localhost:8000/api/analyze \
   -d '{"region":"us-east-1","use_ai":false}'
 ```
 
-### `POST /api/execute`
+### `POST /api/execute/confirm`
 Rate limit: `30` requests per `300s` per user.
 
-Validates (`dry_run: true`) or executes (`dry_run: false`) a remediation action and returns deterministic AWS CLI and Terraform HCL `artifacts`.
-
-**Supported `action_type` values:**
-- Non-destructive: `stop_instance`, `scale_instance`, `stop_rds`, `secure_s3`, `revoke_sg_ingress`, `set_log_retention`, `release_eip`
-- Destructive (gated by `TUFF_ALLOW_LIVE_DESTRUCTIVE=true` when `dry_run=false`): `delete_instance`, `delete_volume`, `delete_vpc`, `delete_rds`, `delete_nat_gateway`
+Runs read-only preflight checks and issues a single-use, 5-minute SHA-256-hashed `confirmation_token` required by `POST /api/execute` when `dry_run=false`. Destructive actions require Startup+ (`destructive_remediation`) and `TUFF_ALLOW_LIVE_DESTRUCTIVE=true`.
 
 **Request Body:**
 ```json
@@ -238,18 +275,73 @@ Validates (`dry_run: true`) or executes (`dry_run: false`) a remediation action 
   "resource_id": "i-0123456789abcdef0",
   "action_type": "stop_instance",
   "region": "us-east-1",
-  "dry_run": true,
-  "target_type": "t3.micro"
+  "target_type": "t3.micro",
+  "scan_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6"
 }
 ```
 
+**Response (`200 OK`):** Returns `confirmation_token`, `expires_at`, `is_destructive`, `snapshot_available`, `rollback_note`, and deterministic `artifacts`.
+
+### `POST /api/execute`
+Rate limit: `30` requests per `300s` per user.
+
+Validates (`dry_run: true`) or executes (`dry_run: false`) a remediation action and returns deterministic AWS CLI and Terraform HCL `artifacts`. Live runs require `confirmation_token` from `/api/execute/confirm`; destructive live runs also require `confirm_resource_id` matching `resource_id`, Startup+ tier, and `TUFF_ALLOW_LIVE_DESTRUCTIVE=true`.
+
+**Supported `action_type` values:**
+- Non-destructive: `stop_instance`, `scale_instance` *(async — returns `202 Accepted` with `job_id`)*, `stop_rds`, `secure_s3`, `revoke_sg_ingress`, `set_log_retention`
+- Destructive (gated by Startup+ + `TUFF_ALLOW_LIVE_DESTRUCTIVE=true` + `confirm_resource_id`): `delete_instance`, `delete_volume`, `delete_vpc`, `delete_rds`, `delete_nat_gateway`, `release_eip`
+
+**Request Body:**
+```json
+{
+  "resource_id": "i-0123456789abcdef0",
+  "action_type": "stop_instance",
+  "region": "us-east-1",
+  "dry_run": false,
+  "target_type": "t3.micro",
+  "confirmation_token": "<token-from-execute-confirm>",
+  "confirm_resource_id": "i-0123456789abcdef0"
+}
+```
+
+**Responses:**
+- `200 OK` — Synchronous remediation completed (or `dry_run: true` validation passed).
+- `202 Accepted` — `scale_instance` started asynchronously (`{"status": "stopping", "job_id": "...", ...}`); poll `GET /api/execute/jobs/{job_id}`.
+
 **Errors:**
-- `403` — `dry_run=false` on a destructive action while `TUFF_ALLOW_LIVE_DESTRUCTIVE=false` (returns `detail.artifacts` with CLI & Terraform diffs).
-- `400` — Invalid `region`, `resource_id`, `action_type`, `target_type`, or missing AWS credentials.
-- `502` — AWS API error or pre-flight validation failure (returns sanitized plain-English copy; RDS deletion-protection errors return user guidance, and stored `result.error` values are secret-redacted).
+- `402` — Destructive live action without Startup+ `destructive_remediation` entitlement.
+- `403` — `dry_run=false` on a destructive action while `TUFF_ALLOW_LIVE_DESTRUCTIVE=false` (returns `detail.artifacts`).
+- `400` — Missing/invalid/expired/reused `confirmation_token`, mismatched `confirm_resource_id`, invalid inputs, or missing AWS credentials.
+- `502` — AWS API error or pre-flight failure (sanitized plain-English copy).
+
+### `GET /api/execute/jobs/{job_id}`
+Rate limit: `60` requests per `60s` per user.
+
+Polls and advances an asynchronous remediation job (e.g., `scale_instance`) owned by the caller (`404` if not found).
 
 ### `GET /api/scans/drift`
-Compares the active IAM role's two most recent `completed` or `partial` `InfrastructureLog` scans to compute scan-over-scan security drift and monthly waste delta. Findings are matched by `(id/resource_id, type/res_type/resource_type)`; security drift counts new findings affecting S3, Security Groups, or IAM.
+*Requires Indie+ (`drift_history`).* Compares the active IAM role's two most recent `completed` or `partial` `InfrastructureLog` scans to compute scan-over-scan security drift and monthly waste delta. Findings are matched by `(id/resource_id, type/res_type/resource_type)`; security drift counts new findings affecting S3, Security Groups, or IAM.
+
+### `GET /api/portfolio/summary`
+*Requires Agency (`portfolio_rollup`).* Aggregates latest scan findings, monthly cost, monthly savings, and critical count across every connected AWS account owned by the caller.
+
+### `GET /api/schedules`, `POST /api/schedules`, `DELETE /api/schedules/{schedule_id}`
+*Requires Indie+ (`scheduled_scans`).* Manages automated daily or weekly scan schedules (max 25 per user).
+
+**`POST /api/schedules` Request Body:**
+```json
+{
+  "connection_id": 2,
+  "cadence": "daily",
+  "regions": ["us-east-1", "eu-west-1"],
+  "use_ai": false,
+  "send_digest": true,
+  "enabled": true
+}
+```
+
+### `POST /api/internal/scheduled-scans/run`
+Internal cron endpoint authenticated via `X-Tuff-Admin-Secret` (`TUFF_ADMIN_SECRET`); rate limit `10/60s` per IP. Executes all due enabled schedules (invoked daily by `.github/workflows/scheduled-scans.yml`).
 
 **Response (`200 OK`):**
 ```json
@@ -319,10 +411,10 @@ Returns Tuff's baseline `TUFFReadOnlyAccess`, `TUFFRemediationAccess`, `TUFFAuto
 ## Integrations (Slack/Discord, GitHub PRs, Audit Reports)
 
 ### `GET /api/integrations/notifications`
-Lists registered Slack and Discord webhook channels for the caller.
+*Requires Indie+ (`notifications`).* Lists registered Slack, Discord, and email channels with masked previews.
 
 ### `POST /api/integrations/notifications`
-Registers an HTTPS webhook channel (`channel_type`: `"slack"` or `"discord"`). Rejects non-HTTPS, embedded credentials, and private/loopback/internal hosts (`400`).
+*Requires Indie+ (`notifications`).* Registers an SSRF-validated `"slack"`, `"discord"`, or Resend `"email"` channel. Targets are encrypted at rest with HKDF-SHA256 + AES-256-GCM (`v3.` envelope via `TUFF_SECRET_ENCRYPTION_KEY`; returns `503` if unset in production). Webhook URLs must match strict HTTPS/443 host/path allowlists and resolve to globally routable non-RFC 6598 IPs (`backend/egress.py`); outbound POSTs pin the resolved IP with TLS SNI.
 
 ```bash
 curl -X POST http://localhost:8000/api/integrations/notifications \
@@ -335,12 +427,12 @@ curl -X POST http://localhost:8000/api/integrations/notifications \
 Deletes a notification channel owned by the caller (`404` if not found).
 
 ### `POST /api/integrations/notifications/digest`
-Dispatches a summary of the active role's latest completed or partial `InfrastructureLog` scan to all enabled notification channels. When at least two `completed`/`partial` scans exist (`has_comparison: true`), Slack and Discord payloads include the scan-over-scan drift summary (`new_findings_count`, `new_security_drift_count`, `resolved_findings_count`, and `waste_delta`).
+*Requires Indie+ (`notifications`).* Dispatches a summary of the active role's latest completed or partial `InfrastructureLog` scan (plus drift deltas when `has_comparison: true`) to all enabled Slack, Discord, and Resend email channels.
 
 ### `POST /api/integrations/github/pr`
-Rate limit: `10` requests per `300s` per user.
+*Requires Startup+ (`github_pr`).* Rate limit: `10` requests per `300s` per user.
 
-Creates a branch from `base_branch`, appends/writes `terraform_diff` to `file_path`, and opens a GitHub Pull Request.
+Creates a branch from `base_branch` and opens a GitHub Pull Request containing a safe Markdown remediation proposal at `.tuff/remediations/<slug>.md` (referencing `file_path`, which must end in `.tf` or `.hcl`, without mutating live Terraform files directly).
 
 **Request Body:**
 ```json
@@ -370,14 +462,13 @@ Creates a branch from `base_branch`, appends/writes `terraform_diff` to `file_pa
 - `502` — Upstream GitHub API failure (mapped by `_humanize_github_error` for `401`, `403`, `404`, `422`, and other statuses without exposing raw responses).
 
 ### `GET /api/reports/audit`
-Reports, drift and digests use the saved default role. An alias customizes the report label only. Historical scans without a recorded role remain in user history and are excluded when a saved role is active.
-
-Exports the caller's latest scan in `json`, `markdown`, or white-label `html` format.
+*Requires Startup+ (`audit_reports`); custom `brand_name` or `logo_url` requires Agency (`white_label_reports`).* Reports, drift and digests use the saved default role. Exports the caller's latest scan in `json`, `markdown` (table cells pipe-escaped), or `html` (`Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'` and `Content-Disposition: attachment; filename="tuff-audit-report.html"`).
 
 **Query Parameters:**
 - `format` *(default: `"json"`)* — `"json"`, `"markdown"`, or `"html"` (`400` otherwise).
-- `brand_name` *(default: `"Tuff FinOps"`, `1..100` chars)* — Custom agency title in exported report.
-- `account_alias` *(optional string, max `100` chars)* — Custom AWS account alias displayed in the report (`account_alias` in JSON, `- **Account:**` in Markdown, `<strong>Account:</strong>` in HTML). When omitted or blank, falls back to the `account_alias` of the caller's active/default `AwsConnection`.
+- `brand_name` *(default: `"Tuff FinOps"`, `1..100` chars)* — Custom agency title (Agency tier).
+- `logo_url` *(optional `https://` URL, max `512` chars)* — Custom logo URL in HTML export (Agency tier).
+- `account_alias` *(optional string, max `100` chars)* — Custom AWS account alias displayed in the report. Falls back to the active/default `AwsConnection.account_alias`.
 
 ```bash
 curl -H "Authorization: Bearer $FIREBASE_TOKEN" \
@@ -394,6 +485,11 @@ Authenticated checkout accepts `{"tier":"indie","plan":"monthly","currency":"USD
 
 With `PAYPAL_PRODUCT_ID` configured, checkout finds or creates the requested USD plan under that product and caches the plan ID for future requests.
 
+### `POST /api/subscriptions/upgrade`
+Rate limit: `10` requests per `300s` per user.
+
+Starts an `indie` → `startup` → `agency` upgrade (`{"tier":"startup","plan":"monthly","currency":"USD"}`). Preserves existing active tier and `paid_until` until payment completes. Returns `400` if the target tier is not strictly higher than the caller's current tier.
+
 ### `POST /api/user/verify-payment`
 
 Send the Razorpay callback fields `razorpay_subscription_id`, `razorpay_payment_id` and `razorpay_signature`. A confirmed charge returns the user's tier and credits. A 202 response means payment is pending.
@@ -402,16 +498,19 @@ Send the Razorpay callback fields `razorpay_subscription_id`, `razorpay_payment_
 
 Check status and paid-through time or request cancellation. Active subscriptions cancel at cycle end. Unfinished checkouts cancel immediately.
 
+### `GET /api/admin/billing/health`
+Admin-only readiness probe requiring `X-Tuff-Admin-Secret` (`TUFF_ADMIN_SECRET`); reports `razorpay_enabled`, `razorpay_webhook_configured`, `paypal_enabled`, and `paypal_mode`.
+
 ### `POST /api/webhooks/razorpay`
 
-Verifies the raw body signature. Subscription events reconcile the locally bound subscription against Razorpay. Paid cycles grant credits once, including when callbacks and webhook retries overlap. Legacy order verification remains available for open orders. The API checks payment amount, currency, order ID and capture status before fulfillment.
+Enforces a 1 MiB body cap and IP rate limit (`120/60s`). Verifies the raw body signature. Subscription events reconcile the locally bound subscription against Razorpay. Paid cycles grant credits once, including when callbacks and webhook retries overlap. Legacy order verification remains available for open orders. The API checks payment amount, currency, order ID and capture status before fulfillment.
 
 ### `POST /api/webhooks/paypal`
 
-Verifies the event with PayPal using the configured webhook ID. A matching completed USD sale extends access and grants credits once per sale ID. Lifecycle events update the subscription status. See [PayPal setup](../SETUP.md#paypal-usd-subscriptions) for the webhook event list.
+Enforces a 1 MiB body cap and IP rate limit (`120/60s`). Verifies the event with PayPal using the configured webhook ID. A matching completed USD sale extends access and grants credits once per sale ID. Lifecycle events update the subscription status. See [PayPal setup](../SETUP.md#paypal-usd-subscriptions) for the webhook event list.
 
 ### `POST /api/webhooks/aws`
-Requires `X-Tuff-Webhook-Secret` matching `AWS_WEBHOOK_SECRET` and query param `user_id`. Confirms trusted AWS SNS subscriptions (`https://sns.*.amazonaws.com`) and prunes findings for deleted EC2/EBS/RDS/S3/VPC resources.
+Requires per-connection `X-Tuff-Webhook-Token` header (generated via `POST /api/aws/connection/{connection_id}/webhook-token`; no `?user_id=` or global `AWS_WEBHOOK_SECRET`). Enforces a 1 MiB body cap, IP rate limiting, SNS X.509 signature + strict `SigningCertURL` + `TopicArn` verification, `MessageId` deduplication (`aws_webhook_events`), and prunes findings for deleted EC2/EBS/RDS/S3/VPC/NAT/EIP resources.
 
 ---
 
@@ -420,6 +519,6 @@ Requires `X-Tuff-Webhook-Secret` matching `AWS_WEBHOOK_SECRET` and query param `
 - `GET /api/logs/infrastructure` & `GET /api/logs/infrastructure/{scan_id}` — Scan history (`limit` `1..200`).
 - `GET /api/logs/execution` — Live remediation audit trail (`limit` `1..200`).
 - `POST /api/action-logs` & `GET /api/action-logs` — Approve/Dismiss finding log (`action`: `"Approved" | "Dismissed"`).
-- `POST /api/alerts/config`, `GET /api/alerts/config`, `DELETE /api/alerts/config/{config_id}` — Alert threshold rules (`metric`: `"cpu" | "save" | "cur"`, `thresholdType`: `"above" | "below"`).
-- `POST /api/alerts/evaluate` & `GET /api/alerts/triggered` — Threshold evaluation (1-hour per-config/resource deduplication) and alert history.
-- `POST /api/humanize` — Rewrites technical finding text into plain English via ZDR AI with pre-inference pseudonymization.
+- `POST /api/alerts/config`, `GET /api/alerts/config`, `DELETE /api/alerts/config/{config_id}` — *Indie+ (`alerts`).* Alert threshold rules (`metric`: `"cpu" | "save" | "cur"`, `thresholdType`: `"above" | "below"`).
+- `POST /api/alerts/evaluate` & `GET /api/alerts/triggered` — *Indie+ (`alerts`).* Threshold evaluation (1-hour per-config/resource deduplication) and alert history.
+- `POST /api/humanize` — Rate limit `30/300s`. Rewrites technical finding text into plain English via ZDR AI (consuming 1 unit of `ai_explanations_per_month` with refund on provider failure). Gracefully returns a deterministic fallback (`fallback: true`, `reason: "ai_unconfigured" | "quota_exhausted" | "provider_error"`).

@@ -11,17 +11,17 @@ Tuff connects to your AWS environment via short-lived cross-account IAM roles (`
 
 ## ✨ Features
 
-- **12 AWS Service Scanners:** Read-only audits across **EC2** (idle, stopped, and rightsizing candidates), **EBS** (unattached volumes), **S3** (public access exposure), **VPC** (unused VPCs and dangling dependencies), **RDS** (idle DB instances), **NAT Gateways**, **Elastic IPs**, **Aged EBS Snapshots**, **Idle Load Balancers (ELB/ALB/NLB)**, **CloudWatch Logs** (unbounded retention), **Security Groups** (open `0.0.0.0/0` and `::/0` SSH/RDP/all-traffic ingress with `revoke_sg_ingress` remediation), and **Idle AI Endpoints** (zero-invocation SageMaker real-time endpoints and active Bedrock provisioned model throughputs).
-- **Zero-Custody AWS Onboarding & Multi-Account Workspaces (`sts:AssumeRole` + `ExternalId`):** Server-generated per-tenant `ExternalId` with one-click AWS CloudFormation Quick-Create (`GET /api/aws/onboarding`), multi-account role connection management (`POST /api/aws/connection`, `POST /api/aws/connection/{connection_id}/default`, `DELETE /api/aws/connection/{connection_id}`), and per-tier AWS account quotas (`TIER_ENTITLEMENTS`)—no static AWS access keys stored in the database or browser bundle.
-- **Scan-over-Scan Security Drift & Cost Delta Engine:** Compares consecutive scans (`GET /api/scans/drift`) to surface newly introduced findings, resolved findings, security posture drift (S3, Security Groups, IAM), and monthly waste deltas (`waste_delta`).
-- **ZDR LLM Routing, Pseudonymization & No-AI Mode:** Enforces Zero Data Retention on OpenRouter (`zdr: true`, `data_collection: "deny"`) with Groq ZDR fallback, strips tags and pseudonymizes ARNs, resource IDs, IPv4 addresses, and AWS account IDs before inference, and supports a deterministic **No-AI mode** (`use_ai=false`) that costs 0 credits.
-- **CloudTrail Least-Privilege IAM + Access Analyzer:** Synthesizes minimal IAM policies from CloudTrail `lookup_events` history (`POST /api/iam/least-privilege`) and validates them with AWS IAM Access Analyzer (`validate_policy`).
-- **Fix-as-a-PR Terraform & CLI Diffs:** Deterministic Terraform HCL diffs and AWS CLI remediation commands for every finding, with direct GitHub Pull Request creation (`POST /api/integrations/github/pr`) and a `TUFF_ALLOW_LIVE_DESTRUCTIVE=false` safety gate.
-- **Slack & Discord Drift Digests:** Configure outbound Slack and Discord webhook channels (`/api/integrations/notifications`) and dispatch scan + drift summaries (`/api/integrations/notifications/digest`).
-- **White-Label Audit Reports:** Export audit summaries in JSON, Markdown, or HTML with custom agency branding and account alias labeling (`GET /api/reports/audit?brand_name=...&account_alias=...`).
+- **12 AWS Service Scanners:** Read-only audits across **EC2** (idle, stopped, rightsizing candidates, and ASG guards), **EBS** (unattached volumes and `gp2`→`gp3` online migration), **S3** (public access exposure & hardening), **VPC** (unused VPCs and dangling dependencies), **RDS** (idle DB instances), **NAT Gateways**, **Elastic IPs**, **Aged EBS Snapshots**, **Idle Load Balancers (ELB/ALB/NLB)**, **CloudWatch Logs** (unbounded retention), **Security Groups** (open `0.0.0.0/0` and `::/0` SSH/RDP, DB/cache ports, and all-traffic ingress with `revoke_sg_ingress` remediation), and **Idle AI Endpoints** (zero-invocation SageMaker real-time endpoints and Bedrock provisioned model throughputs with CloudWatch checks). Pricing uses the free, 7-day-cached AWS Price List API (`backend/aws_pricing.py`) — never paid Cost Explorer.
+- **Zero-Custody AWS Onboarding & Multi-Account Workspaces (`sts:AssumeRole` + `ExternalId`):** Server-generated per-tenant `ExternalId` with one-click AWS CloudFormation Quick-Create and Terraform module (`terraform_module`) via `GET /api/aws/onboarding`, multi-account role connection management (`POST /api/aws/connection`, `POST /api/aws/connection/{connection_id}/default`, `DELETE /api/aws/connection/{connection_id}`), per-connection SNS webhook tokens (`POST /api/aws/connection/{connection_id}/webhook-token`), and per-tier AWS account quotas (`TIER_ENTITLEMENTS`)—no static AWS access keys stored in the database or browser bundle.
+- **Scan-over-Scan Security Drift & Agency Portfolio Rollup:** Compares consecutive scans (`GET /api/scans/drift`, Indie+) to surface newly introduced findings, resolved findings, security posture drift (S3, Security Groups, IAM), and monthly waste deltas (`waste_delta`). Agency plans also get cross-account portfolio summaries (`GET /api/portfolio/summary`).
+- **Fail-Closed ZDR LLM Routing, Pseudonymization & No-AI Mode:** Enforces Zero Data Retention on OpenRouter (`zdr: true`, `data_collection: "deny"`). Groq fallback is **fail-closed** and disabled unless `TUFF_GROQ_ZDR_VERIFIED=true`. Strips tags and pseudonymizes ARNs, resource IDs, IPv4/IPv6 addresses, AWS account IDs, and secret values (`backend/redaction.py`) before inference, and supports a deterministic **No-AI mode** (`use_ai=false`) that costs 0 quota.
+- **CloudTrail Least-Privilege IAM + Access Analyzer:** Synthesizes minimal IAM policies from CloudTrail `lookup_events` history (`POST /api/iam/least-privilege`, Startup+) and validates them with AWS IAM Access Analyzer (`validate_policy`).
+- **Safe Fix-as-a-PR Proposals & Gated Remediation:** Deterministic Terraform HCL diffs and AWS CLI remediation commands for every finding. GitHub PRs (`POST /api/integrations/github/pr`, Startup+) open safe Markdown proposals under `.tuff/remediations/*.md` rather than mutating live `.tf` files directly. Live mutations require single-use 5-minute confirmation tokens (`POST /api/execute/confirm`), async polling for `scale_instance` (`202` + `GET /api/execute/jobs/{job_id}`), and `TUFF_ALLOW_LIVE_DESTRUCTIVE=true` + Startup+ tier + typed `confirm_resource_id` for destructive actions (including `release_eip`).
+- **Scheduled Scans & Encrypted Notifications (Slack, Discord, Email):** Manage daily/weekly schedules (`/api/schedules`, Indie+, triggered via `.github/workflows/scheduled-scans.yml`), register SSRF-safe Slack, Discord, and Resend email channels (`/api/integrations/notifications`) encrypted at rest with HKDF-SHA256 + AES-256-GCM (`v3.` envelopes in `backend/crypto.py`), and dispatch drift digests.
+- **White-Label Audit Reports:** Export audit summaries in JSON, Markdown (pipe-escaped), or HTML (`Content-Security-Policy` + `Content-Disposition: attachment`) via `GET /api/reports/audit` (Startup+; custom `brand_name`/`logo_url` Agency).
 - **Security & Trust Pack (`/security`):** Dedicated transparency page detailing zero-custody architecture, read-only defaults, ZDR AI routing, sub-processor isolation, and liability terms.
-- **One-Command Local MCP Server (`uvx tuff-mcp`):** 7-tool Model Context Protocol server (`uvx --from ./backend tuff-mcp` or `uvx tuff-mcp`) covering all 12 AWS service scopes (including `sg` and `ai`) and 11 remediation actions (including `revoke_sg_ingress`) for Claude Desktop, Cursor, Claude Code, and Windsurf—read-only by default (`--allow-write` opt-in) with `ToolAnnotations` and Bearer-authenticated `streamable-http` transport.
-- **Responsive Light & Dark UI:** System-aware light/dark theme switching (`ThemeProvider` / `ThemeToggle`) across landing, auth, `/security`, and dashboard views.
+- **8-Tool Multi-Tenant MCP Server (`uvx tuff-mcp`):** Model Context Protocol server (`uvx --from ./backend tuff-mcp` or `uvx tuff-mcp`) covering all 12 AWS service scopes and 12 remediation actions (including `delete_rds` and `revoke_sg_ingress`), adding `tuff_prepare_remediation` for single-use confirmation tokens. Read-only by default (`--allow-write` opt-in), with per-tenant `AwsConnection` + mandatory `external_id`, rate limits, AI quotas, sanitized errors, and `>=32`-char `TUFF_MCP_BEARER_TOKEN` in `streamable-http` mode.
+- **Responsive Light & Dark UI:** System-aware light/dark theme switching (`ThemeProvider` / `ThemeToggle`) across landing, auth, `/security`, and dashboard views, with compressed WebP background assets.
 
 ## 💳 Pricing (2026 Plans)
 
@@ -30,9 +30,9 @@ PayPal handles USD subscriptions. Razorpay handles INR subscriptions. Both suppo
 | Plan | USD (Monthly / Yearly) | INR (Monthly / Yearly) | Highlights |
 | --- | --- | --- | --- |
 | **Free / Local MCP** | `$0` | `₹0` | 1 AWS account, manual scans across 12 AWS services, 15 AI explanations/mo, CLI & Terraform Fix-as-a-PR diffs, unlimited local `uvx tuff-mcp` |
-| **Indie / Builder** | `$19/mo` · `$190/yr` | `₹999/mo` · `₹9,999/yr` | Up to 3 AWS accounts, scheduled scans via cron, Slack & Discord waste alerts, 10,000 AI explanations per month |
-| **Startup / Team** | `$49/mo` · `$490/yr` | `₹2,999/mo` · `₹29,999/yr` | Up to 10 AWS accounts, 50,000 AI explanations per month, GitHub Fix-as-a-PR automation, CloudTrail least-privilege IAM + Access Analyzer, branded audit exports |
-| **Agency / Consultant** | `$129/mo` · `$1,290/yr` | `₹7,999/mo` · `₹79,999/yr` | Up to 25 client AWS accounts, 200,000 AI explanations per month, branded HTML/JSON/Markdown reports, everything in Startup |
+| **Indie / Builder** | `$19/mo` · `$190/yr` | `₹999/mo` · `₹9,999/yr` | Up to 3 AWS accounts, drift history, alerts, scheduled scans, Slack/Discord/Email notifications, 10,000 AI explanations/mo |
+| **Startup / Team** | `$49/mo` · `$490/yr` | `₹2,999/mo` · `₹29,999/yr` | Up to 10 AWS accounts, 50,000 AI explanations/mo, destructive remediation (gated), GitHub Fix-as-a-PR proposals, CloudTrail least-privilege IAM + Access Analyzer, audit exports |
+| **Agency / Consultant** | `$129/mo` · `$1,290/yr` | `₹7,999/mo` · `₹79,999/yr` | Up to 25 client AWS accounts, 200,000 AI explanations/mo, white-label HTML/JSON/Markdown reports, cross-account portfolio rollup |
 
 ## 🚀 Quick Start
 
@@ -66,23 +66,23 @@ uvx tuff-mcp
 # Opt in to live AWS mutations (otherwise dry-run / Fix-as-a-PR artifacts only):
 uvx --from ./backend tuff-mcp --allow-write
 
-# Or run Bearer-authenticated streamable-http transport on port 8001:
-TUFF_MCP_BEARER_TOKEN="your-secret-token" uvx --from ./backend tuff-mcp --transport streamable-http --port 8001
+# Or run Bearer-authenticated streamable-http transport on port 8001 (32+ char token):
+TUFF_MCP_BEARER_TOKEN="$(openssl rand -hex 32)" uvx --from ./backend tuff-mcp --transport streamable-http --port 8001
 ```
 *See [MCP_SETUP.md](MCP_SETUP.md) for Claude Desktop, Cursor, Claude Code, Windsurf, `ToolAnnotations`, and `streamable-http` configuration instructions.*
 
 ## 🛠️ Tech Stack
 
-- **Frontend:** Next.js, React, TypeScript, Tailwind CSS, Firebase Auth
-- **Backend:** Python 3.11+, FastAPI, PostgreSQL (Neon Serverless PostgreSQL with Row-Level Security & local SQLite fallback), SQLAlchemy
-- **Cloud & Security:** AWS SDK (Boto3 STS `AssumeRole`, CloudTrail, IAM Access Analyzer), Zero Data Retention AI (OpenRouter ZDR / Groq ZDR)
+- **Frontend:** Next.js, React, TypeScript, Tailwind CSS, Firebase Auth, Vitest (`npm run test:unit`)
+- **Backend:** Python 3.11+ (`.python-version`), FastAPI, SQLAlchemy, Alembic (`0001_baseline`–`0003_saas_launch_tables`), `psycopg[binary]` v3, PostgreSQL (Neon Serverless PostgreSQL with Row-Level Security & non-owner `tuff_app` role; local SQLite fallback)
+- **Cloud, Security & Observability:** AWS SDK (Boto3 STS `AssumeRole`, CloudTrail, IAM Access Analyzer, free cached Price List API), HKDF + AES-256-GCM (`v3.`), SSRF-pinned egress, fail-closed ZDR AI (OpenRouter ZDR / opt-in Groq ZDR), Upstash Redis REST rate limiting, Sentry, Resend Email, Cloudflare Turnstile, structured JSON logging
 - **Billing:** PayPal Subscriptions (USD) and Razorpay Subscriptions (INR)
-- **Tooling & CI:** `uv` / `uvx` (`backend/pyproject.toml`), Neon CLI config (`neon.ts`), GitHub Actions (`.github/workflows/ci.yml`)
+- **Tooling, Deployment & CI:** `uv` / `uvx` (`backend/pyproject.toml`), `backend/Dockerfile`, `render.yaml`, `.nvmrc`, Neon CLI (`neon.ts`), GitHub Actions (`ci.yml`, `scheduled-scans.yml`, `db-backup.yml`, `neon-pr-branch.yml`)
 
 ## Documentation
 
-- [SETUP.md](SETUP.md) — Production deployment, environment variables, Razorpay webhooks, `TUFF_ALLOW_LIVE_DESTRUCTIVE`, and PostgreSQL RLS setup
-- [MCP_SETUP.md](MCP_SETUP.md) — `uvx tuff-mcp` (`backend/pyproject.toml`), `--allow-write` gate, `ToolAnnotations`, and Bearer-authenticated `streamable-http` transport
+- [SETUP.md](SETUP.md) — Production deployment (`Dockerfile`, `render.yaml`), env vars, Alembic migrations, `tuff_app` RLS role, billing webhooks, `TUFF_ALLOW_LIVE_DESTRUCTIVE`, CI/CD, and Better Stack / Sentry / Upstash / Resend / Turnstile setup
+- [MCP_SETUP.md](MCP_SETUP.md) — 8-tool `uvx tuff-mcp` server, `tuff_prepare_remediation`, `--allow-write` gate, multi-tenant `streamable-http` transport, and `>=32`-char `TUFF_MCP_BEARER_TOKEN`
 - [docs/API.md](docs/API.md) — FastAPI REST endpoint schemas, auth headers, response payloads, error codes, and cURL examples
 
 ---
