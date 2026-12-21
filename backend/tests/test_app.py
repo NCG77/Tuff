@@ -1025,6 +1025,7 @@ def test_rejected_checkout_currency_is_not_retried_or_converted(isolated_api, ga
 ])
 def test_paypal_checkout_renewals_and_cancellation(isolated_api, gateway, monkeypatch, cycle, unit, price, grant):
     monkeypatch.setenv("PAYPAL_MODE", "sandbox")
+    monkeypatch.delenv("PAYPAL_PRODUCT_ID", raising=False)
     monkeypatch.setenv(f"PAYPAL_PLAN_INDIE_{cycle.upper()}", "P-INDIE")
     monkeypatch.setattr(app_module, "_configured_origins", ["https://tuff.example"])
     approval = "https://www.sandbox.paypal.com/webapps/billing/subscriptions?ba_token=example"
@@ -1085,6 +1086,68 @@ def test_paypal_checkout_renewals_and_cancellation(isolated_api, gateway, monkey
     cancelled = tc.post("/api/subscriptions/cancel").json()
     assert cancelled["status"] == "cancelled"
     assert cancelled["has_access"]
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_paypal_provisions_expected_plan_and_reuses_it(isolated_api, monkeypatch, existing):
+    monkeypatch.setenv("PAYPAL_PRODUCT_ID", "tuff-cloud")
+    monkeypatch.setenv("PAYPAL_MODE", "sandbox")
+    monkeypatch.setattr(app_module, "_configured_origins", ["https://tuff.example"])
+    plans = {}
+    created = []
+    if existing:
+        plans["P-EXISTING"] = {
+            "id": "P-EXISTING", "product_id": "tuff-cloud", "name": "Tuff Startup Yearly", "status": "ACTIVE",
+            "billing_cycles": [{
+                "tenure_type": "REGULAR", "total_cycles": 0,
+                "frequency": {"interval_unit": "YEAR", "interval_count": 1},
+                "pricing_scheme": {"fixed_price": {"currency_code": "USD", "value": "490.00"}},
+            }],
+        }
+    listed = []
+
+    def request(paypal, method, path, *, body=None, request_id=None):
+        if method == "GET" and path.startswith("/v1/billing/plans?"):
+            assert "product_id=tuff-cloud" in path
+            listed.append(path)
+            return {"plans": list(plans.values()), "total_pages": 1}
+        if method == "GET" and path.startswith("/v1/billing/plans/"):
+            return plans[path.rsplit("/", 1)[-1]]
+        if method == "POST" and path == "/v1/billing/plans":
+            assert body["product_id"] == "tuff-cloud" and body["status"] == "ACTIVE"
+            assert body["payment_preferences"]["auto_bill_outstanding"] is False
+            assert body["billing_cycles"] == [{
+                "tenure_type": "REGULAR", "total_cycles": 0, "sequence": 1,
+                "frequency": {"interval_unit": "YEAR", "interval_count": 1},
+                "pricing_scheme": {"fixed_price": {"currency_code": "USD", "value": "490.00"}},
+            }]
+            assert request_id and request_id not in created
+            created.append(request_id)
+            plan_id = f"P-NEW{len(created)}"
+            plans[plan_id] = {**body, "id": plan_id}
+            return {"id": plan_id}
+        assert method == "POST" and path == "/v1/billing/subscriptions"
+        assert body["plan_id"] == ("P-EXISTING" if existing else "P-NEW1")
+        return {"id": "I-STARTUP", "links": [
+            {"rel": "approve", "href": "https://www.sandbox.paypal.com/checkout"},
+        ]}
+
+    monkeypatch.setattr(app_module.PayPalBilling, "request", request)
+    response = isolated_api["client"].post("/api/subscriptions", json={
+        "currency": "USD", "tier": "startup", "plan": "yearly",
+    })
+    assert response.status_code == 200 and response.json()["provider"] == "paypal"
+    assert len(created) == (0 if existing else 1)
+    paypal = app_module.PayPalBilling()
+    with isolated_api["session_cls"]() as db:
+        first_id = paypal.plan(db, "startup", "yearly", 49000)
+        assert len(listed) == 1
+        plans[first_id]["status"] = "INACTIVE"
+        replacement = paypal.plan(db, "startup", "yearly", 49000)
+        assert replacement != first_id
+        db.commit()
+        assert paypal.plan(db, "startup", "yearly", 49000) == replacement
+        assert len(listed) == 2
 
 
 def test_recurring_subscription(isolated_api, gateway):

@@ -200,15 +200,15 @@ python apply_rls.py --revert
 ### PayPal USD subscriptions
 
 1. In the [PayPal Developer Dashboard](https://developer.paypal.com/dashboard/applications/), open Apps & Credentials and create or select a REST app. Start in Sandbox with a separate database. Use Live with your receiving-enabled PayPal Business account for production.
-2. In the same PayPal mode, create six active USD subscription plans. Each needs one regular billing cycle repeating indefinitely, with no setup fee, trial, or additional PayPal tax.
+2. In the same PayPal mode, create or reuse the Tuff subscription product. Set `PAYPAL_PRODUCT_ID` to its product ID, for example `tuff-cloud`. Tuff reuses a matching active plan with the expected name and terms or creates one on first checkout. Existing subscriptions keep their original PayPal plan IDs.
 
-   | Render environment variables | Monthly | Yearly |
+   | Tuff tier | Monthly | Yearly |
    | --- | ---: | ---: |
-   | `PAYPAL_PLAN_INDIE_MONTHLY` / `PAYPAL_PLAN_INDIE_YEARLY` | $19 | $190 |
-   | `PAYPAL_PLAN_STARTUP_MONTHLY` / `PAYPAL_PLAN_STARTUP_YEARLY` | $49 | $490 |
-   | `PAYPAL_PLAN_AGENCY_MONTHLY` / `PAYPAL_PLAN_AGENCY_YEARLY` | $129 | $1,290 |
+   | Indie | $19 | $190 |
+   | Startup | $49 | $490 |
+   | Agency | $129 | $1,290 |
 
-   Set each value to its corresponding PayPal plan ID beginning with `P-`.
+   The older `PAYPAL_PLAN_<TIER>_<CYCLE>` values still work when `PAYPAL_PRODUCT_ID` is unset.
 
 3. Add a webhook to the same REST app with the URL `https://tuff-gwuw.onrender.com/api/webhooks/paypal` for production. Select:
 
@@ -220,7 +220,7 @@ python apply_rls.py --revert
    - `BILLING.SUBSCRIPTION.EXPIRED`
    - `BILLING.SUBSCRIPTION.PAYMENT.FAILED`
 
-4. Set `PAYPAL_MODE=live`, `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET` and `PAYPAL_WEBHOOK_ID` on the Render backend. The webhook ID comes from PayPal after saving the webhook. Set the six plan IDs there too. Keep `FRONTEND_URL` set to the public HTTPS app origin. PayPal redirects customers back to that origin and the backend verifies webhook signatures through PayPal. No frontend PayPal variables are needed.
+4. Set `PAYPAL_MODE=live`, `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET`, `PAYPAL_WEBHOOK_ID` and `PAYPAL_PRODUCT_ID` on the Render backend. The webhook ID comes from PayPal after saving the webhook. Keep `FRONTEND_URL` set to the public HTTPS app origin. PayPal redirects customers back to that origin and the backend verifies webhook signatures through PayPal. No frontend PayPal variables are needed.
 5. In sandbox, confirm approval, first charge delivery, credit deduplication, cancellation and paid-through access. A browser return or an activation event alone never grants paid access. Handle refunds and reversals through your support process; this release does not automate entitlement adjustments for them.
 
 Review existing external subscriptions before cutover. Existing mandates cannot be transferred by changing code. Coordinate cancellation and reauthorization to avoid duplicate charges, and review legacy paid accounts without expiry dates. Review international tax and invoicing responsibilities before going live.

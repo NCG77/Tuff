@@ -392,6 +392,8 @@ curl -H "Authorization: Bearer $FIREBASE_TOKEN" \
 
 Authenticated checkout accepts `{"tier":"indie","plan":"monthly","currency":"USD"}`. Choose indie, startup or agency, monthly or yearly, USD or INR. USD returns `provider: "paypal"` and an `approval_url` to open in the browser. INR returns `subscription_id` and the public `key` for Razorpay Checkout. Matching unfinished checkouts are reused. Conflicting subscriptions return 409.
 
+With `PAYPAL_PRODUCT_ID` configured, checkout finds or creates the requested USD plan under that product and caches the plan ID for future requests.
+
 ### `POST /api/user/verify-payment`
 
 Send the Razorpay callback fields `razorpay_subscription_id`, `razorpay_payment_id` and `razorpay_signature`. A confirmed charge returns the user's tier and credits. A 202 response means payment is pending.

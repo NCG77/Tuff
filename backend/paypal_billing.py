@@ -1,12 +1,16 @@
 """Server-side PayPal Subscriptions and webhook verification."""
 
+import hashlib
 import os
 import re
 from decimal import Decimal, InvalidOperation
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 from fastapi import HTTPException
+from sqlalchemy.exc import IntegrityError
+
+from db import BillingPlan
 
 
 class PayPalBilling:
@@ -50,11 +54,19 @@ class PayPalBilling:
         })
         return result.get("verification_status") == "SUCCESS"
 
-    def plan(self, tier, cycle, cents):
-        plan_id = os.getenv(f"PAYPAL_PLAN_{tier.upper()}_{cycle.upper()}", "").strip()
+    def _plan_details(self, plan_id, *, missing_ok=False):
         if not re.fullmatch(r"P-[A-Za-z0-9]+", plan_id):
             raise HTTPException(503, "This PayPal plan is temporarily unavailable.")
-        plan = self.request("GET", f"/v1/billing/plans/{plan_id}")
+        try:
+            return self.request("GET", f"/v1/billing/plans/{plan_id}")
+        except HTTPException as exc:
+            error = exc.__cause__
+            if missing_ok and isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 404:
+                return {}
+            raise
+
+    @staticmethod
+    def _matches_plan(plan, plan_id, cycle, cents):
         cycles = plan.get("billing_cycles", [])
         preferences = plan.get("payment_preferences", {})
         fee = preferences.get("setup_fee") or {"value": "0"}
@@ -63,7 +75,7 @@ class PayPalBilling:
             regular = cycles[0]
             frequency = regular.get("frequency", {})
             price = regular.get("pricing_scheme", {}).get("fixed_price", {})
-            if (
+            return (
                 regular.get("tenure_type") == "REGULAR"
                 and regular.get("total_cycles") == 0
                 and frequency.get("interval_unit") == ("MONTH" if cycle == "monthly" else "YEAR")
@@ -72,9 +84,77 @@ class PayPalBilling:
                 and decimal_amount(price.get("value")) == Decimal(cents) / 100
                 and decimal_amount(fee.get("value")) == 0
                 and decimal_amount(tax.get("percentage")) == 0
-            ):
+            )
+        return False
+
+    def plan(self, db, tier, cycle, cents):
+        product_id = os.getenv("PAYPAL_PRODUCT_ID", "").strip()
+        if not product_id:
+            plan_id = os.getenv(f"PAYPAL_PLAN_{tier.upper()}_{cycle.upper()}", "").strip()
+            if self._matches_plan(self._plan_details(plan_id), plan_id, cycle, cents):
                 return plan_id
-        raise HTTPException(503, "This PayPal plan does not match Tuff's published pricing.")
+            raise HTTPException(503, "This PayPal plan does not match Tuff's published pricing.")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{6,50}", product_id):
+            raise HTTPException(503, "The PayPal product ID is invalid.")
+
+        account_key = hashlib.sha256(self.client_id.encode()).hexdigest()
+        key = f"paypal:{self.mode}:{account_key}:{product_id}:{tier}:{cycle}:USD:{cents}"
+        cached = db.get(BillingPlan, key)
+        previous_id = cached.plan_id if cached else ""
+        if cached:
+            plan = self._plan_details(previous_id, missing_ok=True)
+            if plan.get("product_id") == product_id and self._matches_plan(plan, previous_id, cycle, cents):
+                return previous_id
+
+        name = f"Tuff {tier.title()} {cycle.title()}"
+        plan_id = self._find_or_create_plan(product_id, name, cycle, cents, key, previous_id)
+        if cached:
+            cached.plan_id = plan_id
+        else:
+            try:
+                with db.begin_nested():
+                    db.add(BillingPlan(catalog_key=key, plan_id=plan_id))
+            except IntegrityError:
+                return db.get(BillingPlan, key).plan_id
+        return plan_id
+
+    def _find_or_create_plan(self, product_id, name, cycle, cents, key, previous_id):
+        # PayPal's list response is a summary. Check the full terms before reuse.
+        page = 1
+        while True:
+            query = urlencode({"product_id": product_id, "page_size": 20, "page": page,
+                               "total_required": "true"})
+            result = self.request("GET", f"/v1/billing/plans?{query}")
+            for candidate in result.get("plans", []):
+                if candidate.get("name", "").casefold() != name.casefold() or candidate.get("status") != "ACTIVE":
+                    continue
+                plan_id = candidate["id"]
+                plan = self._plan_details(plan_id, missing_ok=True)
+                if plan.get("product_id") == product_id and self._matches_plan(plan, plan_id, cycle, cents):
+                    return plan_id
+            if page >= result.get("total_pages", 1):
+                break
+            page += 1
+
+        request_id = hashlib.sha256(f"create-plan:{key}:{previous_id}".encode()).hexdigest()[:36]
+        created = self.request("POST", "/v1/billing/plans", request_id=request_id, body={
+            "product_id": product_id,
+            "name": name,
+            "status": "ACTIVE",
+            "billing_cycles": [{
+                "frequency": {"interval_unit": "MONTH" if cycle == "monthly" else "YEAR", "interval_count": 1},
+                "tenure_type": "REGULAR",
+                "sequence": 1,
+                "total_cycles": 0,
+                "pricing_scheme": {"fixed_price": {"currency_code": "USD", "value": f"{Decimal(cents) / 100:.2f}"}},
+            }],
+            "payment_preferences": {"auto_bill_outstanding": False, "payment_failure_threshold": 2},
+        })
+        plan_id = created.get("id", "")
+        plan = self._plan_details(plan_id)
+        if plan.get("product_id") == product_id and self._matches_plan(plan, plan_id, cycle, cents):
+            return plan_id
+        raise HTTPException(502, "PayPal did not return a matching active plan.")
 
     def approval_url(self, subscription):
         host = "www.paypal.com" if self.mode == "live" else "www.sandbox.paypal.com"

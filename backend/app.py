@@ -1298,7 +1298,7 @@ def _start_paypal_checkout(db, user, req, origin):
         raise HTTPException(503, "PayPal checkout requires an HTTPS return address.")
     if urlparse(origin).scheme not in {"http", "https"}:
         raise HTTPException(503, "PayPal checkout requires a configured return address.")
-    plan = paypal.plan(req.tier, req.plan, PLAN_CATALOG[req.tier][req.plan]["usd_cents"])
+    plan = paypal.plan(db, req.tier, req.plan, PLAN_CATALOG[req.tier][req.plan]["usd_cents"])
     return_url = f"{origin.rstrip('/')}/src/main_page"
     request_id = hashlib.sha256(
         f"{user.user_id}:{user.paypal_subscription_id}:{user.razorpay_subscription_id}:{plan}:{origin}".encode()
