@@ -22,6 +22,7 @@ from mcp_server import (
     _ensure_http_auth_configured,
     _resolve_aws_engine,
     _tenant_context_middleware,
+    _transport_mode,
     audit_cloud_costs,
     audit_security_hardening,
     create_streamable_http_app,
@@ -34,6 +35,7 @@ from mcp_server import (
     tuff_get_least_privilege_iam_policy,
     tuff_get_scan_history,
     tuff_get_security_risks,
+    tuff_prepare_remediation,
     tuff_remediate_resource,
 )
 
@@ -133,6 +135,7 @@ class TestMCPServerRegistrations:
             "tuff_explain_finding",
             "tuff_get_least_privilege_iam_policy",
             "tuff_get_scan_history",
+            "tuff_prepare_remediation",
             "tuff_remediate_resource",
         ]
         for expected in expected_tools:
@@ -140,7 +143,7 @@ class TestMCPServerRegistrations:
 
     def test_zero_raw_aws_key_parameters_on_all_tools(self):
         tools = asyncio.run(mcp.list_tools())
-        assert len(tools) == 7
+        assert len(tools) == 8
         for tool in tools:
             props = (tool.input_schema or {}).get("properties", {})
             assert "aws_access_key" not in props, f"{tool.name} exposes aws_access_key"
@@ -156,6 +159,7 @@ class TestMCPServerRegistrations:
             "tuff_explain_finding",
             "tuff_get_least_privilege_iam_policy",
             "tuff_get_scan_history",
+            "tuff_prepare_remediation",
         ]
         for name in read_only_tools:
             ann = tools[name].annotations
@@ -342,11 +346,15 @@ class TestMCPToolsInvocation:
 
     @patch("mcp_server._resolve_aws_engine")
     def test_tuff_audit_aws_handles_scan_exception_gracefully(self, mock_resolve_engine):
-        mock_resolve_engine.side_effect = RuntimeError("AWS Authentication Failure")
+        mock_resolve_engine.side_effect = RuntimeError(
+            "AWS Authentication Failure AKIAIOSFODNN7EXAMPLE secret=supersecret"
+        )
 
         result = tuff_audit_aws(region="us-east-1")
         assert result["status"] == "failed"
-        assert "AWS Authentication Failure" in result["error"]
+        assert "AKIAIOSFODNN7EXAMPLE" not in result["error"]
+        assert "supersecret" not in result["error"]
+        assert result["error"] == "AWS audit failed. Check credentials and try again."
         assert result["region"] == "us-east-1"
 
     @patch("mcp_server._resolve_aws_engine")
@@ -654,9 +662,9 @@ class TestMCPToolsInvocation:
         assert "ap-south-1" in sec_prompt
         assert "tuff_get_security_risks" in sec_prompt
 
-    @patch("mcp_server.set_rls_user_context")
+    @patch("mcp_server.bind_rls_user")
     @patch("mcp_server.SessionLocal")
-    def test_tuff_get_scan_history(self, mock_session_local, mock_set_rls):
+    def test_tuff_get_scan_history(self, mock_session_local, mock_bind_rls):
         mock_db = MagicMock()
         mock_session_local.return_value = mock_db
 
@@ -681,7 +689,7 @@ class TestMCPToolsInvocation:
         assert len(history) == 1
         assert history[0]["scan_id"] == "test-scan-123"
         assert history[0]["status"] == "completed"
-        mock_set_rls.assert_called_once_with(mock_db, "tenant-xyz")
+        mock_bind_rls.assert_called_once_with(mock_db, "tenant-xyz")
         query_mock.filter.assert_called_once()
         filter_expr = query_mock.filter.call_args[0][0]
         assert filter_expr.left.key == "user_id"
@@ -990,38 +998,45 @@ class TestMCPStreamableHttpAuth:
         protected_app = BearerAuthMiddleware(downstream_app)
         http_client = TestClient(protected_app)
 
+        static_token = "super-secret-mcp-token-at-least-32-chars"
         with patch("security.FIREBASE_PROJECT_ID", ""), patch.dict(
             os.environ,
             {
-                "TUFF_MCP_BEARER_TOKEN": "super-secret-mcp-token",
+                "TUFF_MCP_BEARER_TOKEN": static_token,
                 "TUFF_MCP_USER_ID": "tenant-mcp-42",
                 "FIREBASE_PROJECT_ID": "",
             },
             clear=False,
         ):
-            # Missing header -> 401
+            # Missing header -> 401 generic error
             unauth_resp = http_client.get("/mcp")
             assert unauth_resp.status_code == 401
             assert unauth_resp.headers.get("www-authenticate") == "Bearer"
+            assert unauth_resp.json()["detail"] == "Invalid or missing bearer token"
 
-            # Wrong token -> 401
+            # Wrong token -> 401 generic error
             bad_resp = http_client.get("/mcp", headers={"Authorization": "Bearer wrong-token"})
             assert bad_resp.status_code == 401
+            assert bad_resp.json()["detail"] == "Invalid or missing bearer token"
 
             # Valid token -> 200 and tenant propagated
             ok_resp = http_client.get(
-                "/mcp", headers={"Authorization": "Bearer super-secret-mcp-token"}
+                "/mcp", headers={"Authorization": f"Bearer {static_token}"}
             )
             assert ok_resp.status_code == 200
             assert ok_resp.json()["tenant"] == "tenant-mcp-42"
 
         assert observed_tenants == [("tenant-mcp-42", "tenant-mcp-42")]
         assert _current_tenant_id.get() == "local_stdio_user"
+        assert _transport_mode.get() == "stdio"
 
     def test_create_streamable_http_app_wraps_with_bearer_middleware(self):
         with patch.dict(
             os.environ,
-            {"TUFF_MCP_BEARER_TOKEN": "mcp-ci-token", "TUFF_MCP_USER_ID": "ci-tenant"},
+            {
+                "TUFF_MCP_BEARER_TOKEN": "mcp-ci-token-with-at-least-32-characters",
+                "TUFF_MCP_USER_ID": "ci-tenant",
+            },
             clear=False,
         ):
             asgi_app = create_streamable_http_app(host="127.0.0.1")
@@ -1030,6 +1045,7 @@ class TestMCPStreamableHttpAuth:
         http_client = TestClient(asgi_app)
         unauth = http_client.post("/mcp", json={})
         assert unauth.status_code == 401
+        assert unauth.json()["detail"] == "Invalid or missing bearer token"
 
     def test_tenant_context_middleware_propagates_request_state_uid(self):
         seen = []
@@ -1064,3 +1080,458 @@ class TestMCPMainEntrypoint:
         with patch.object(sys, "argv", ["mcp_server.py", "--transport", "websocket"]):
             with pytest.raises(ValueError, match="Unsupported transport"):
                 main()
+
+
+class TestMCPHttpMultiTenantHardening:
+    """End-to-end hardening tests for streamable-http multi-tenant MCP execution."""
+
+    @pytest.fixture
+    def http_db(self):
+        """Real in-memory SQLite DB wired into mcp_server.SessionLocal."""
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from db import ActionConfirmation, AwsConnection, Base, ExecutionLog, InfrastructureLog, UserSubscription
+
+        engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+        Base.metadata.create_all(
+            bind=engine,
+            tables=[
+                AwsConnection.__table__,
+                UserSubscription.__table__,
+                ActionConfirmation.__table__,
+                InfrastructureLog.__table__,
+                ExecutionLog.__table__,
+            ],
+        )
+        TestingSession = sessionmaker(bind=engine)
+        with patch("mcp_server.SessionLocal", TestingSession):
+            yield TestingSession
+        engine.dispose()
+
+    @staticmethod
+    def _http_context(tenant_id: str):
+        class _Ctx:
+            def __enter__(self):
+                self._t = _current_tenant_id.set(tenant_id)
+                self._m = _transport_mode.set("streamable-http")
+                return self
+
+            def __exit__(self, *_args):
+                _transport_mode.reset(self._m)
+                _current_tenant_id.reset(self._t)
+
+        return _Ctx()
+
+    @staticmethod
+    def _seed_connection(session_cls, user_id, role_arn, external_id, region="us-east-1", is_default=True):
+        from db import AwsConnection
+
+        db = session_cls()
+        try:
+            conn = AwsConnection(
+                user_id=user_id,
+                role_arn=role_arn,
+                external_id=external_id,
+                region=region,
+                is_default=is_default,
+            )
+            db.add(conn)
+            db.commit()
+            db.refresh(conn)
+            return conn.id
+        finally:
+            db.close()
+
+    @staticmethod
+    def _seed_subscription(session_cls, user_id, tier="free", ai_month=None, ai_used=0):
+        from db import UserSubscription
+
+        db = session_cls()
+        try:
+            sub = UserSubscription(
+                user_id=user_id,
+                subscription_tier=tier,
+                ai_month=ai_month,
+                ai_used=ai_used,
+            )
+            db.add(sub)
+            db.commit()
+        finally:
+            db.close()
+
+    @patch("mcp_server.AWSEngine")
+    def test_http_mode_never_uses_env_or_ambient_creds(self, mock_engine_cls, http_db):
+        env = {
+            "TUFF_AWS_ROLE_ARN": "arn:aws:iam::999999999999:role/ServerAdminRole",
+            "TUFF_AWS_EXTERNAL_ID": "server-ext-secret",
+            "AWS_ACCESS_KEY_ID": "AKIAIOSFODNN7EXAMPLE",
+            "AWS_SECRET_ACCESS_KEY": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        }
+        with patch.dict(os.environ, env, clear=False), self._http_context("tenant-a"):
+            with pytest.raises(PermissionError, match="No saved AWS connection"):
+                _resolve_aws_engine(region="us-east-1")
+        mock_engine_cls.assert_not_called()
+
+    @patch("mcp_server.AWSEngine")
+    def test_http_mode_tenant_a_cannot_use_tenant_b_connection(self, mock_engine_cls, http_db):
+        self._seed_connection(
+            http_db,
+            user_id="tenant-a",
+            role_arn="arn:aws:iam::111111111111:role/TenantARole",
+            external_id="ext-tenant-a",
+        )
+        tenant_b_conn_id = self._seed_connection(
+            http_db,
+            user_id="tenant-b",
+            role_arn="arn:aws:iam::222222222222:role/TenantBRole",
+            external_id="ext-tenant-b",
+        )
+        with self._http_context("tenant-a"):
+            # Explicit connection_id belonging to tenant B must fail closed.
+            with pytest.raises(PermissionError, match="No saved AWS connection"):
+                _resolve_aws_engine(region="us-east-1", connection_id=tenant_b_conn_id)
+
+            # Default lookup strictly uses tenant A's connection (ignoring caller-supplied role/ext).
+            _resolve_aws_engine(
+                region="us-west-2",
+                role_arn="arn:aws:iam::222222222222:role/TenantBRole",
+                external_id="spoofed-ext",
+            )
+
+        mock_engine_cls.assert_called_once_with(
+            region_name="us-west-2",
+            role_arn="arn:aws:iam::111111111111:role/TenantARole",
+            external_id="ext-tenant-a",
+        )
+
+    @patch("mcp_server.AWSEngine")
+    def test_http_mode_rejects_missing_external_id(self, mock_engine_cls, http_db):
+        self._seed_connection(
+            http_db,
+            user_id="tenant-no-ext",
+            role_arn="arn:aws:iam::111111111111:role/NoExtRole",
+            external_id="   ",
+        )
+        with self._http_context("tenant-no-ext"):
+            with pytest.raises(PermissionError, match="external ID"):
+                _resolve_aws_engine(region="us-east-1")
+        mock_engine_cls.assert_not_called()
+
+    def test_input_validation_rejects_malformed_parameters(self, http_db):
+        with self._http_context("tenant-val"):
+            bad_region = tuff_audit_aws(region="us-east-1; rm -rf /")
+            assert bad_region["status"] == "failed"
+            assert "region" in bad_region["error"].lower()
+
+            bad_res = tuff_remediate_resource("i-123;whoami", "stop_instance", dry_run=True)
+            assert bad_res["status"] == "failed"
+            assert "resource_id" in bad_res["error"].lower()
+
+            bad_type = tuff_remediate_resource(
+                "i-123", "scale_instance", dry_run=True, target_type="t3.micro$(id)"
+            )
+            assert bad_type["status"] == "failed"
+            assert "target_type" in bad_type["error"].lower()
+
+            bad_explain = tuff_explain_finding(
+                resource_id="bad id with spaces!",
+                issue="Idle",
+                resource_type="ec2",
+            )
+            assert bad_explain["status"] == "failed"
+
+            bad_prepare = tuff_prepare_remediation(
+                resource_id="i-123",
+                action_type="stop_instance",
+                region="not_a_region",
+            )
+            assert bad_prepare["status"] == "failed"
+
+    def test_get_scan_history_clamps_limit(self, http_db):
+        with patch("mcp_server.bind_rls_user"):
+            res = tuff_get_scan_history(limit=9999)
+        assert res == []
+        assert mcp_server._validate_limit(9999) == 50
+        assert mcp_server._validate_limit(0) == 1
+        assert mcp_server._validate_limit(-10) == 1
+
+    @patch("mcp_server.AWSEngine")
+    def test_http_live_write_requires_confirmation_token(self, mock_engine_cls, http_db):
+        self._seed_connection(
+            http_db,
+            user_id="tenant-confirm",
+            role_arn="arn:aws:iam::111111111111:role/Role",
+            external_id="ext-confirm",
+        )
+        self._seed_subscription(http_db, "tenant-confirm", tier="startup")
+        mock_engine = MagicMock(spec=AWSEngine)
+        mock_engine_cls.return_value = mock_engine
+
+        with patch.object(mcp_server, "ALLOW_WRITE", True), \
+             self._http_context("tenant-confirm"):
+            res = tuff_remediate_resource("i-123", "stop_instance", dry_run=False)
+
+        assert res["status"] == "blocked_confirmation_required"
+        mock_engine.client.assert_not_called()
+
+    @pytest.mark.parametrize("action,resource_id", [
+        ("delete_volume", "vol-abc123"),
+        ("release_eip", "eipalloc-abc123"),
+        ("delete_rds", "db-prod-1"),
+    ])
+    @patch("mcp_server.AWSEngine")
+    def test_http_destructive_blocked_without_env_or_startup_tier(
+        self, mock_engine_cls, http_db, action, resource_id
+    ):
+        self._seed_connection(
+            http_db,
+            user_id="tenant-tier",
+            role_arn="arn:aws:iam::111111111111:role/Role",
+            external_id="ext-tier",
+        )
+        mock_engine = MagicMock(spec=AWSEngine)
+        mock_engine_cls.return_value = mock_engine
+
+        # 1. Blocked when TUFF_ALLOW_LIVE_DESTRUCTIVE=false (even on startup tier)
+        self._seed_subscription(http_db, "tenant-tier", tier="startup")
+        with patch.object(mcp_server, "ALLOW_WRITE", True), \
+             patch.dict(os.environ, {"TUFF_ALLOW_LIVE_DESTRUCTIVE": "false"}, clear=False), \
+             self._http_context("tenant-tier"):
+            res_env = tuff_remediate_resource(resource_id, action, dry_run=False)
+        assert res_env["status"] == "blocked_destructive_disabled"
+
+        # 2. Blocked on free tier even when TUFF_ALLOW_LIVE_DESTRUCTIVE=true
+        db = http_db()
+        try:
+            from db import UserSubscription
+            sub = db.query(UserSubscription).filter_by(user_id="tenant-tier").one()
+            sub.subscription_tier = "free"
+            db.commit()
+        finally:
+            db.close()
+
+        with patch.object(mcp_server, "ALLOW_WRITE", True), \
+             patch.dict(os.environ, {"TUFF_ALLOW_LIVE_DESTRUCTIVE": "true"}, clear=False), \
+             self._http_context("tenant-tier"):
+            res_free = tuff_remediate_resource(resource_id, action, dry_run=False)
+        assert res_free["status"] == "blocked_tier_required"
+        assert res_free["status_code"] == 402
+
+        # 3. Blocked on indie tier even when TUFF_ALLOW_LIVE_DESTRUCTIVE=true
+        db = http_db()
+        try:
+            from db import UserSubscription
+            sub = db.query(UserSubscription).filter_by(user_id="tenant-tier").one()
+            sub.subscription_tier = "indie"
+            db.commit()
+        finally:
+            db.close()
+
+        with patch.object(mcp_server, "ALLOW_WRITE", True), \
+             patch.dict(os.environ, {"TUFF_ALLOW_LIVE_DESTRUCTIVE": "true"}, clear=False), \
+             self._http_context("tenant-tier"):
+            res_indie = tuff_remediate_resource(resource_id, action, dry_run=False)
+        assert res_indie["status"] == "blocked_tier_required"
+        assert res_indie["status_code"] == 402
+        mock_engine.client.assert_not_called()
+
+    @patch("mcp_server.AWSEngine")
+    def test_prepare_then_execute_succeeds_once_and_rejects_replay(self, mock_engine_cls, http_db):
+        self._seed_connection(
+            http_db,
+            user_id="tenant-flow",
+            role_arn="arn:aws:iam::111111111111:role/Role",
+            external_id="ext-flow",
+        )
+        self._seed_subscription(http_db, "tenant-flow", tier="startup")
+        mock_engine = MagicMock(spec=AWSEngine)
+        mock_engine_cls.return_value = mock_engine
+        mock_engine.snapshot_volume_before_delete.return_value = "snap-123"
+        mock_ec2 = MagicMock()
+        mock_engine.client.return_value = mock_ec2
+
+        with patch.object(mcp_server, "ALLOW_WRITE", True), \
+             patch.dict(os.environ, {"TUFF_ALLOW_LIVE_DESTRUCTIVE": "true"}, clear=False), \
+             self._http_context("tenant-flow"):
+            prepared = tuff_prepare_remediation("vol-123", "delete_volume", region="us-east-1")
+            assert prepared["status"] == "prepared"
+            assert prepared["is_destructive"] is True
+            assert prepared["snapshot_available"] is True
+            assert "snapshot" in prepared["warning"].lower()
+            token = prepared["confirmation_token"]
+            assert token
+
+            first = tuff_remediate_resource(
+                "vol-123",
+                "delete_volume",
+                region="us-east-1",
+                dry_run=False,
+                confirmation_token=token,
+            )
+            assert first["status"] == "executed"
+            assert first["snapshot_id"] == "snap-123"
+            mock_ec2.delete_volume.assert_called_once_with(VolumeId="vol-123")
+
+            replay = tuff_remediate_resource(
+                "vol-123",
+                "delete_volume",
+                region="us-east-1",
+                dry_run=False,
+                confirmation_token=token,
+            )
+            assert replay["status"] == "blocked_invalid_confirmation"
+            assert mock_ec2.delete_volume.call_count == 1
+
+    @patch("mcp_server.AWSEngine")
+    def test_prepare_release_eip_warns_no_snapshot_rollback(self, mock_engine_cls, http_db):
+        self._seed_connection(
+            http_db,
+            user_id="tenant-eip",
+            role_arn="arn:aws:iam::111111111111:role/Role",
+            external_id="ext-eip",
+        )
+        mock_engine_cls.return_value = MagicMock(spec=AWSEngine)
+        with self._http_context("tenant-eip"):
+            prepared = tuff_prepare_remediation("eipalloc-123", "release_eip", region="us-east-1")
+        assert prepared["status"] == "prepared"
+        assert prepared["is_destructive"] is True
+        assert prepared["snapshot_available"] is False
+        assert "NO snapshot rollback" in prepared["warning"]
+
+    @patch("mcp_server.AWSEngine")
+    def test_delete_rds_respects_deletion_protection_and_takes_final_snapshot(self, mock_engine_cls, http_db):
+        self._seed_connection(
+            http_db,
+            user_id="tenant-rds",
+            role_arn="arn:aws:iam::111111111111:role/Role",
+            external_id="ext-rds",
+        )
+        self._seed_subscription(http_db, "tenant-rds", tier="agency")
+        mock_engine = MagicMock(spec=AWSEngine)
+        mock_engine_cls.return_value = mock_engine
+        mock_rds = MagicMock()
+        mock_engine.client.return_value = mock_rds
+
+        # Protected DB blocked in prepare
+        mock_rds.describe_db_instances.return_value = {"DBInstances": [{"DeletionProtection": True}]}
+        with self._http_context("tenant-rds"):
+            prep_blocked = tuff_prepare_remediation("db-protected", "delete_rds", region="us-east-1")
+        assert prep_blocked["status"] == "failed"
+        assert "deletion protection" in prep_blocked["error"].lower()
+
+        # Unprotected DB succeeds with SkipFinalSnapshot=False
+        mock_rds.describe_db_instances.return_value = {"DBInstances": [{"DeletionProtection": False}]}
+        with patch.object(mcp_server, "ALLOW_WRITE", True), \
+             patch.dict(os.environ, {"TUFF_ALLOW_LIVE_DESTRUCTIVE": "true"}, clear=False), \
+             self._http_context("tenant-rds"):
+            prep_ok = tuff_prepare_remediation("db-idle", "delete_rds", region="us-east-1")
+            assert prep_ok["status"] == "prepared"
+            res = tuff_remediate_resource(
+                "db-idle",
+                "delete_rds",
+                region="us-east-1",
+                dry_run=False,
+                confirmation_token=prep_ok["confirmation_token"],
+            )
+        assert res["status"] == "executed"
+        call_kwargs = mock_rds.delete_db_instance.call_args.kwargs
+        assert call_kwargs["SkipFinalSnapshot"] is False
+        assert call_kwargs["FinalDBSnapshotIdentifier"].startswith("tuff-final-db-idle-")
+
+    def test_http_ai_quota_enforced_and_refunded_on_failure(self, http_db):
+        month = mcp_server._utcnow_naive().strftime("%Y-%m")
+        self._seed_subscription(http_db, "tenant-ai-free", tier="free", ai_month=month, ai_used=15)
+
+        with patch("mcp_server.ai_insights.ai_configured", return_value=True), \
+             patch("mcp_server.ai_insights.explain_finding") as mock_explain, \
+             self._http_context("tenant-ai-free"):
+            res = tuff_explain_finding("i-123", "Idle Instance", "ec2")
+        assert res["status"] == "quota_exceeded"
+        assert res["status_code"] == 402
+        mock_explain.assert_not_called()
+
+        # Refund when LLM fails
+        self._seed_subscription(http_db, "tenant-ai-refund", tier="free", ai_month=month, ai_used=14)
+        with patch("mcp_server.ai_insights.ai_configured", return_value=True), \
+             patch("mcp_server.ai_insights.explain_finding", side_effect=RuntimeError("LLM timeout")), \
+             self._http_context("tenant-ai-refund"):
+            res_fb = tuff_explain_finding("i-123", "Idle Instance", "ec2")
+        assert res_fb["source"] == "tuff_expert_playbook"
+
+        from db import UserSubscription
+        db = http_db()
+        try:
+            sub = db.query(UserSubscription).filter_by(user_id="tenant-ai-refund").one()
+            assert sub.ai_used == 14
+        finally:
+            db.close()
+
+    @patch("mcp_server.AWSEngine")
+    def test_http_audit_ai_quota_exhausted_returns_402(self, mock_engine_cls, http_db):
+        month = mcp_server._utcnow_naive().strftime("%Y-%m")
+        self._seed_connection(
+            http_db,
+            user_id="tenant-audit-ai",
+            role_arn="arn:aws:iam::111111111111:role/Role",
+            external_id="ext-audit-ai",
+        )
+        self._seed_subscription(http_db, "tenant-audit-ai", tier="free", ai_month=month, ai_used=15)
+        mock_engine = MagicMock(spec=AWSEngine)
+        mock_engine_cls.return_value = mock_engine
+        mock_engine.scan_public_s3.return_value = [
+            {"resource_id": "pub-bucket", "issue": "Public S3", "severity": "critical"}
+        ]
+
+        with patch("mcp_server.ai_insights.ai_configured", return_value=True), \
+             patch("mcp_server.ai_insights.explain_finding") as mock_explain, \
+             self._http_context("tenant-audit-ai"):
+            res = tuff_audit_aws(region="us-east-1", services="s3", include_global=True, explain_with_ai=True)
+        assert res["status"] == "quota_exceeded"
+        assert res["status_code"] == 402
+        mock_explain.assert_not_called()
+
+    def test_http_rate_limit_enforced(self, http_db):
+        with patch("mcp_server.security.check_rate_limit", return_value=42) as mock_rl, \
+             self._http_context("tenant-rl"):
+            res = tuff_audit_aws(region="us-east-1")
+        assert res["status"] == "rate_limited"
+        assert res["status_code"] == 429
+        assert res["retry_after_seconds"] == 42
+        mock_rl.assert_called_once_with("mcp:tuff_audit_aws:tenant-rl", 10, 60)
+
+    def test_bearer_auth_401_does_not_leak_internal_error(self):
+        async def noop(_scope, _receive, _send):
+            raise AssertionError("Should not reach downstream app")
+
+        app = BearerAuthMiddleware(noop)
+        client = TestClient(app)
+        with patch(
+            "mcp_server.verify_mcp_bearer_token",
+            side_effect=ValueError("SECRET_INTERNAL_TOKEN_HINT sk-ant-1234567890abcdef1234"),
+        ):
+            resp = client.get("/mcp", headers={"Authorization": "Bearer anything"})
+        assert resp.status_code == 401
+        assert resp.json()["detail"] == "Invalid or missing bearer token"
+        assert "SECRET_INTERNAL_TOKEN_HINT" not in resp.text
+        assert "sk-ant-" not in resp.text
+
+    def test_tool_exception_sanitization_redacts_secrets(self, http_db):
+        with patch(
+            "mcp_server._resolve_aws_engine",
+            side_effect=RuntimeError(
+                "postgres://admin:supersecret@db.internal/tuff sk-1234567890abcdefghijklmnop"
+            ),
+        ):
+            res = tuff_remediate_resource("i-123", "stop_instance", dry_run=True)
+        assert res["status"] == "failed"
+        assert "supersecret" not in res["error"]
+        assert "sk-1234567890" not in res["error"]
+        assert res["error"] == "Remediation failed. Verify resource state and permissions."
+
+    def test_pro_tier_maps_to_startup_ai_limit(self, http_db):
+        month = mcp_server._utcnow_naive().strftime("%Y-%m")
+        self._seed_subscription(http_db, "tenant-pro", tier="pro", ai_month=month, ai_used=49_999)
+        reserved, _ = mcp_server._reserve_ai_quota("tenant-pro", 2, partial=True)
+        assert reserved == 1
+        reserved_next, _ = mcp_server._reserve_ai_quota("tenant-pro", 1, partial=False)
+        assert reserved_next == 0

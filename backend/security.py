@@ -13,7 +13,6 @@ import threading
 import time
 from collections import deque
 from typing import Deque, Dict, Optional, Tuple
-from urllib.parse import urlparse
 
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import padding as sym_padding
@@ -22,6 +21,10 @@ from dotenv import load_dotenv
 from fastapi import Depends, HTTPException, Request, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from crypto import CryptoError, decrypt_secret
+from redaction import redact_secrets_in_text
+from sns_verify import is_strict_sns_url
+
 _HERE = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(_HERE, ".env.local"))
 load_dotenv(os.path.join(_HERE, ".env"))
@@ -29,8 +32,10 @@ load_dotenv(os.path.join(_HERE, os.pardir, ".env"))
 
 logger = logging.getLogger(__name__)
 
-ENVIRONMENT = os.getenv("ENVIRONMENT", "development").strip().lower()
-IS_PRODUCTION = ENVIRONMENT == "production"
+# Fail-closed default: anything other than explicit development/test runs as production.
+ENVIRONMENT = os.getenv("ENVIRONMENT", "production").strip().lower()
+ENVIRONMENT_MODE = ENVIRONMENT
+IS_PRODUCTION = ENVIRONMENT not in {"development", "test"}
 
 FIREBASE_PROJECT_ID = os.getenv("FIREBASE_PROJECT_ID", "").strip()
 if not FIREBASE_PROJECT_ID:
@@ -49,6 +54,7 @@ _CLOCK_SKEW_SECONDS = 30
 # requests (and quick reloads) do not each pay a Firebase/Google cert round-trip.
 _TOKEN_CACHE_MAX = 2_048
 _TOKEN_CACHE_SKEW_SECONDS = 60
+_TOKEN_CACHE_MAX_TTL_SECONDS = 300
 _token_cache: Dict[str, Tuple[float, dict]] = {}
 _token_cache_lock = threading.Lock()
 
@@ -72,23 +78,28 @@ def _token_cache_get(token: str) -> Optional[dict]:
 
 
 def _token_cache_put(token: str, claims: dict) -> None:
+    now = time.time()
+    max_expires_at = now + _TOKEN_CACHE_MAX_TTL_SECONDS
     exp = claims.get("exp")
     try:
-        expires_at = float(exp) - _TOKEN_CACHE_SKEW_SECONDS if exp is not None else time.time() + 300
+        exp_based = float(exp) - _TOKEN_CACHE_SKEW_SECONDS if exp is not None else max_expires_at
     except (TypeError, ValueError):
-        expires_at = time.time() + 300
-    if expires_at <= time.time():
+        exp_based = max_expires_at
+    expires_at = min(exp_based, max_expires_at)
+    if expires_at <= now:
         return
     key = _token_cache_key(token)
     with _token_cache_lock:
         if len(_token_cache) >= _TOKEN_CACHE_MAX:
-            # Drop roughly the oldest half by expiry rather than scanning all keys
-            # on every put under load.
-            for stale_key, (stale_exp, _) in list(_token_cache.items())[: _TOKEN_CACHE_MAX // 2]:
-                if stale_exp <= time.time() + 1:
-                    _token_cache.pop(stale_key, None)
+            # Evict expired entries first without dropping valid cached sessions.
+            expired_keys = [k for k, (stale_exp, _) in _token_cache.items() if stale_exp <= now]
+            for stale_key in expired_keys:
+                _token_cache.pop(stale_key, None)
             if len(_token_cache) >= _TOKEN_CACHE_MAX:
-                _token_cache.clear()
+                overflow = len(_token_cache) - _TOKEN_CACHE_MAX + 1
+                soonest = sorted(_token_cache.items(), key=lambda item: item[1][0])
+                for stale_key, _ in soonest[:overflow]:
+                    _token_cache.pop(stale_key, None)
         _token_cache[key] = (expires_at, dict(claims))
 
 
@@ -120,7 +131,7 @@ class CredentialDecryptionError(Exception):
 
 
 def decrypt_credential(value: str, field_name: str = "credential") -> str:
-    """Decrypt a legacy ``v2.<iv>.<ciphertext>`` AES-CBC credential payload.
+    """Decrypt a ``v3.<nonce>.<ct>`` (AES-GCM) or legacy ``v2.<iv>.<ct>`` (AES-CBC) payload.
 
     Plaintext is accepted only outside production, so that curl-driven local
     testing keeps working while a real deployment cannot be tricked into
@@ -128,6 +139,14 @@ def decrypt_credential(value: str, field_name: str = "credential") -> str:
     """
     if not value:
         raise CredentialDecryptionError(f"{field_name} is empty")
+
+    if value.startswith("v3."):
+        try:
+            return decrypt_secret(value)
+        except CryptoError as exc:
+            raise CredentialDecryptionError(
+                f"{field_name} could not be decrypted; reconnect your AWS account"
+            ) from exc
 
     if not value.startswith(f"{_CIPHERTEXT_PREFIX}."):
         if IS_PRODUCTION:
@@ -176,10 +195,22 @@ def decrypt_credential(value: str, field_name: str = "credential") -> str:
 # ---------------------------------------------------------------------------
 
 _firebase_admin_ready = False
+_TERMINAL_FIREBASE_AUTH_ERRORS: Tuple[type, ...] = ()
 
 try:  # pragma: no cover - depends on deployment credentials
     import firebase_admin
     from firebase_admin import auth as firebase_auth
+
+    _TERMINAL_FIREBASE_AUTH_ERRORS = tuple(
+        exc_cls
+        for exc_cls in (
+            getattr(firebase_auth, "RevokedIdTokenError", None),
+            getattr(firebase_auth, "UserDisabledError", None),
+            getattr(firebase_auth, "InvalidIdTokenError", None),
+            getattr(firebase_auth, "ExpiredIdTokenError", None),
+        )
+        if exc_cls is not None
+    )
 
     if not firebase_admin._apps and FIREBASE_PROJECT_ID:
         firebase_admin.initialize_app(options={"projectId": FIREBASE_PROJECT_ID})
@@ -193,7 +224,7 @@ except Exception as exc:  # pragma: no cover
     logger.warning(
         "Firebase Admin SDK unavailable (%s); falling back to direct ID token "
         "verification against Google's public certificates.",
-        exc,
+        redact_secrets_in_text(str(exc)),
     )
 
 from google.auth.exceptions import TransportError  # noqa: E402
@@ -247,11 +278,18 @@ def _verify_firebase_token(token: str) -> dict:
     if _firebase_admin_ready:
         try:
             claims = firebase_auth.verify_id_token(
-                token, clock_skew_seconds=_CLOCK_SKEW_SECONDS
+                token,
+                check_revoked=True,
+                clock_skew_seconds=_CLOCK_SKEW_SECONDS,
             )
             verify_path = "admin_sdk"
-        except Exception:
-            logger.debug("Admin verification unavailable, trying Google certificates")
+        except _TERMINAL_FIREBASE_AUTH_ERRORS as exc:
+            raise ValueError("Invalid, expired, revoked, or disabled ID token") from exc
+        except Exception as exc:
+            logger.debug(
+                "Admin verification unavailable (%s), trying Google certificates",
+                type(exc).__name__,
+            )
 
     if claims is None:
         try:
@@ -330,9 +368,14 @@ def verify_mcp_bearer_token(auth_header: str) -> dict:
 
     token = parts[1].strip()
     expected_mcp_token = os.getenv("TUFF_MCP_BEARER_TOKEN", "").strip()
-    if expected_mcp_token and hmac.compare_digest(token, expected_mcp_token):
-        uid = os.getenv("TUFF_MCP_USER_ID", "mcp-local-user").strip() or "mcp-local-user"
-        return {"uid": uid, "auth_type": "mcp_bearer"}
+    if expected_mcp_token:
+        if len(expected_mcp_token) < 32:
+            logger.error(
+                "TUFF_MCP_BEARER_TOKEN must be at least 32 characters long; ignoring weak static token."
+            )
+        elif hmac.compare_digest(token, expected_mcp_token):
+            uid = os.getenv("TUFF_MCP_USER_ID", "mcp-local-user").strip() or "mcp-local-user"
+            return {"uid": uid, "auth_type": "mcp_bearer"}
 
     if not FIREBASE_PROJECT_ID:
         raise ValueError("Invalid MCP bearer token or FIREBASE_PROJECT_ID is not set")
@@ -346,29 +389,10 @@ def verify_mcp_bearer_token(auth_header: str) -> dict:
 
 AWS_WEBHOOK_SECRET = os.getenv("AWS_WEBHOOK_SECRET", "").strip()
 
-_ALLOWED_SNS_SUFFIXES = (".amazonaws.com", ".amazonaws.com.cn")
-
 
 def is_trusted_sns_url(url: str) -> bool:
-    """Guard the SNS subscription-confirmation callback against SSRF.
-
-    The URL arrives in an unauthenticated request body, so without this check
-    an attacker could make the backend issue GETs to arbitrary internal hosts
-    (cloud metadata endpoints, admin panels reachable only from the VPC).
-    """
-    try:
-        parsed = urlparse(url)
-    except Exception:
-        return False
-
-    if parsed.scheme != "https" or not parsed.hostname:
-        return False
-
-    host = parsed.hostname.lower()
-    if not any(host.endswith(suffix) for suffix in _ALLOWED_SNS_SUFFIXES):
-        return False
-    # Only the SNS control plane legitimately serves these confirmations.
-    return host.startswith("sns.")
+    """Guard SNS certificate fetches and callbacks against SSRF."""
+    return is_strict_sns_url(url)
 
 
 def verify_webhook_secret(request: Request) -> None:
@@ -441,12 +465,23 @@ def validate_startup_security() -> None:
             "DATABASE_URL must point to PostgreSQL (non-SQLite) when ENVIRONMENT=production."
         )
 
+    frontend_url = os.getenv("FRONTEND_URL", "").strip()
+    if (
+        not frontend_url
+        or frontend_url == "*"
+        or _is_placeholder_value(frontend_url)
+        or not frontend_url.lower().startswith("https://")
+    ):
+        raise RuntimeError(
+            "FRONTEND_URL must be set to an explicit https:// origin in production (never unset or '*')."
+        )
+
     rzp_id = os.getenv("RAZORPAY_KEY_ID", "").strip()
     rzp_secret = os.getenv("RAZORPAY_KEY_SECRET", "").strip()
     rzp_webhook = os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip()
 
     if bool(rzp_id) != bool(rzp_secret):
-        logger.error(
+        raise RuntimeError(
             "Razorpay is partially configured in production: both RAZORPAY_KEY_ID "
             "and RAZORPAY_KEY_SECRET must be set together."
         )
@@ -465,6 +500,17 @@ def validate_startup_security() -> None:
                 "RAZORPAY_WEBHOOK_SECRET is missing or placeholder in production; "
                 "server-to-server payment confirmation (/api/webhooks/razorpay) is disabled."
             )
+
+    pp_values = (
+        os.getenv("PAYPAL_CLIENT_ID", "").strip(),
+        os.getenv("PAYPAL_CLIENT_SECRET", "").strip(),
+        os.getenv("PAYPAL_WEBHOOK_ID", "").strip(),
+    )
+    if any(pp_values) and not all(pp_values):
+        raise RuntimeError(
+            "PayPal is partially configured in production: PAYPAL_CLIENT_ID, "
+            "PAYPAL_CLIENT_SECRET, and PAYPAL_WEBHOOK_ID must all be set together."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -507,11 +553,29 @@ class SlidingWindowLimiter:
 _limiter = SlidingWindowLimiter()
 
 
+def check_rate_limit(key: str, limit: int, window_seconds: int) -> Optional[int]:
+    """Check rate limit via Upstash ``rate_limit_store`` when available, else in-memory."""
+    try:
+        import rate_limit_store
+
+        checker = getattr(rate_limit_store, "check", None)
+        if callable(checker):
+            return checker(key, limit, window_seconds)
+    except ImportError:
+        pass
+    except Exception as exc:
+        logger.warning(
+            "External rate_limit_store unavailable (%s); falling back to in-memory limiter.",
+            type(exc).__name__,
+        )
+    return _limiter.check(key, limit, window_seconds)
+
+
 def rate_limit(limit: int, window_seconds: int, scope: str):
     """Build a dependency that throttles a route per authenticated user."""
 
     def dependency(current_user: dict = Depends(get_current_user)) -> dict:
-        retry_after = _limiter.check(
+        retry_after = check_rate_limit(
             f"{scope}:{current_user['uid']}", limit, window_seconds
         )
         if retry_after is not None:

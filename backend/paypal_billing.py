@@ -3,6 +3,8 @@
 import hashlib
 import os
 import re
+import threading
+import time
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlencode, urlsplit
 
@@ -24,27 +26,64 @@ class PayPalBilling:
             "live": "https://api-m.paypal.com",
         }.get(self.mode)
         self._token = None
+        self._token_expires_at = 0.0
+        self._token_lock = threading.Lock()
+
+    def _fetch_token(self, client: httpx.Client, *, force_refresh: bool = False) -> str:
+        with self._token_lock:
+            now = time.monotonic()
+            if not force_refresh and self._token and now < self._token_expires_at:
+                return self._token
+            token_resp = client.post(
+                "/v1/oauth2/token",
+                data={"grant_type": "client_credentials"},
+                auth=(self.client_id, self.secret),
+            )
+            token_resp.raise_for_status()
+            token_data = token_resp.json()
+            access_token = token_data["access_token"]
+            expires_in = token_data.get("expires_in", 300)
+            try:
+                ttl = max(0, int(expires_in) - 60)
+            except (TypeError, ValueError):
+                ttl = 240
+            self._token = access_token
+            self._token_expires_at = time.monotonic() + ttl
+            return access_token
+
+    @staticmethod
+    def _validate_id(value: str, pattern: str, label: str) -> str:
+        cleaned = (value or "").strip()
+        if not re.fullmatch(pattern, cleaned):
+            raise HTTPException(503, f"Invalid PayPal {label}.")
+        return cleaned
 
     def request(self, method, path, *, body=None, request_id=None):
         if not self.base_url or not all((self.client_id, self.secret, self.webhook_id)):
             raise HTTPException(503, "PayPal subscriptions are temporarily unavailable.")
         try:
-            with httpx.Client(base_url=self.base_url, timeout=10) as client:
-                if self._token is None:
-                    token = client.post("/v1/oauth2/token", data={"grant_type": "client_credentials"},
-                                        auth=(self.client_id, self.secret))
-                    token.raise_for_status()
-                    self._token = token.json()["access_token"]
-                headers = {"Authorization": f"Bearer {self._token}"}
+            with httpx.Client(
+                base_url=self.base_url,
+                timeout=10,
+                follow_redirects=False,
+            ) as client:
+                token = self._fetch_token(client)
+                headers = {"Authorization": f"Bearer {token}"}
                 if request_id:
                     headers["PayPal-Request-Id"] = request_id
                 response = client.request(method, path, json=body, headers=headers)
+                if response.status_code == 401:
+                    token = self._fetch_token(client, force_refresh=True)
+                    headers["Authorization"] = f"Bearer {token}"
+                    response = client.request(method, path, json=body, headers=headers)
                 response.raise_for_status()
                 return response.json() if response.content else {}
         except (httpx.HTTPError, ValueError, KeyError) as exc:
             raise HTTPException(502, "PayPal could not complete the billing request. Please retry.") from exc
 
     def verify_event(self, headers, event):
+        if not re.fullmatch(r"[A-Za-z0-9_-]{6,64}", self.webhook_id):
+            return False
         fields = ("auth_algo", "cert_url", "transmission_id", "transmission_sig", "transmission_time")
         proof = {field: headers.get("paypal-" + field.replace("_", "-")) for field in fields}
         if not all(proof.values()):
@@ -53,6 +92,10 @@ class PayPalBilling:
             **proof, "webhook_id": self.webhook_id, "webhook_event": event,
         })
         return result.get("verification_status") == "SUCCESS"
+
+    def _subscription_details(self, subscription_id: str):
+        valid_id = self._validate_id(subscription_id, r"I-[A-Za-z0-9]+", "subscription ID")
+        return self.request("GET", f"/v1/billing/subscriptions/{valid_id}")
 
     def _plan_details(self, plan_id, *, missing_ok=False):
         if not re.fullmatch(r"P-[A-Za-z0-9]+", plan_id):
