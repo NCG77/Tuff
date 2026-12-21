@@ -235,7 +235,37 @@ class TestAppEndpoints:
         assert payload["status"] == "healthy"
         assert "service" in payload
         assert "version" in payload
-        assert "ai_configured" in payload
+        assert "ai_configured" not in payload
+        assert "payments_configured" not in payload
+        assert "live_destructive_enabled" not in payload
+        assert response.headers["x-content-type-options"] == "nosniff"
+        assert response.headers["x-frame-options"] == "DENY"
+        assert response.headers["referrer-policy"] == "strict-origin-when-cross-origin"
+        assert "max-age=63072000" in response.headers["strict-transport-security"]
+        assert response.headers["cache-control"] == "no-store"
+        assert response.headers["x-request-id"]
+
+    def test_health_live_and_ready_endpoints(self):
+        live = client.get("/api/health/live")
+        assert live.status_code == 200
+        assert live.json() == {"status": "ok"}
+
+        with patch.object(app_module.db_module, "_db_initialized", True):
+            ready = client.get("/api/health/ready")
+            assert ready.status_code == 200
+            assert ready.json() == {"status": "ok"}
+
+        with patch.object(app_module.db_module, "_db_initialized", False):
+            degraded = client.get("/api/health/ready")
+            assert degraded.status_code == 503
+            assert degraded.json() == {"status": "degraded"}
+
+    def test_cors_rejects_wildcard_in_production(self):
+        assert app_module._validate_cors_origins(["*"], is_production=False) == ["*"]
+        with pytest.raises(RuntimeError, match="Wildcard"):
+            app_module._validate_cors_origins(["*"], is_production=True)
+        with pytest.raises(RuntimeError, match="Wildcard"):
+            app_module._validate_cors_origins(["https://tuff.example", "*"], is_production=True)
 
     def test_protected_routes_require_auth(self):
         # Without authorization header, protected endpoints should return 401
@@ -509,7 +539,7 @@ class TestAwsOnboardingAndConnections:
         )
         assert "AKIAIOSFODNN7EXAMPLE" not in redacted
         assert "supersecret" not in redacted
-        assert "[REDACTED]" in redacted
+        assert "[REDACTED" in redacted
 
         # Verify NoCredentialsError produces friendly setup copy without botocore class name
         no_creds_msg = app_module._humanize_aws_error(NoCredentialsError(), action="verify")
@@ -563,14 +593,25 @@ class TestAwsOnboardingAndConnections:
         # Verify /api/execute does not leak raw AWS messages
         with patch("app._build_aws_engine") as mock_build:
             mock_engine = MagicMock(spec=app_module.AWSEngine)
-            mock_engine.assert_instance_stoppable.side_effect = client_err
             mock_build.return_value = mock_engine
+            conf_res = tc.post(
+                "/api/execute/confirm",
+                json={
+                    "resource_id": "i-0123456789abcdef0",
+                    "action_type": "stop_instance",
+                    "region": "us-east-1",
+                },
+            )
+            assert conf_res.status_code == 200
+            tok = conf_res.json()["confirmation_token"]
+            mock_engine.assert_instance_stoppable.side_effect = client_err
             res_exec = tc.post(
                 "/api/execute",
                 json={
                     "resource_id": "i-0123456789abcdef0",
                     "action_type": "stop_instance",
                     "region": "us-east-1",
+                    "confirmation_token": tok,
                 },
             )
         assert res_exec.status_code == 502
@@ -603,9 +644,16 @@ class TestAwsOnboardingAndConnections:
         assert sync_body["entitlements"] == {
             "max_aws_accounts": 1,
             "ai_explanations_per_month": 15,
+            "drift_history": False,
+            "alerts": False,
+            "scheduled_scans": False,
+            "notifications": False,
+            "destructive_remediation": False,
             "github_pr": False,
             "audit_reports": False,
             "cloudtrail_iam": False,
+            "white_label_reports": False,
+            "portfolio_rollup": False,
         }
 
         boot_res = tc.get("/api/me/bootstrap", params={"include": "profile"})
@@ -803,10 +851,10 @@ class TestAnalyzeExecuteAndIamRoutes:
             assert call.kwargs["role_arn"] == role_arn
             assert call.kwargs["external_id"] == "server-stored-ext-id-999"
 
-    def test_execute_destructive_403_gate_and_dry_run(self, isolated_api):
-        tc = isolated_api["client"]
-        uid = isolated_api["uid"]
-        SessionCls = isolated_api["session_cls"]
+    def test_execute_destructive_403_gate_and_dry_run(self, startup_api):
+        tc = startup_api["client"]
+        uid = startup_api["uid"]
+        SessionCls = startup_api["session_cls"]
 
         role_arn = "arn:aws:iam::123456789012:role/TuffRemediateRole"
         with SessionCls() as db:
@@ -839,6 +887,9 @@ class TestAnalyzeExecuteAndIamRoutes:
         detail = blocked_res.json()["detail"]
         assert "Live destructive remediation is disabled" in detail["message"]
         assert "aws ec2 delete-volume --volume-id vol-123456" in detail["artifacts"]["cli_command"]
+
+        # release_eip is also in DESTRUCTIVE_ACTIONS
+        assert "release_eip" in app_module.DESTRUCTIVE_ACTIONS
 
         # dry_run=True succeeds with preflight check and returns deterministic artifacts
         mock_engine = MagicMock(spec=app_module.AWSEngine)
@@ -950,6 +1001,33 @@ class TestAnalyzeExecuteAndIamRoutes:
         assert "revoke-security-group-ingress" in dry_res.json()["artifacts"]["cli_command"]
         mock_engine.revoke_security_group_ingress.assert_not_called()
 
+        # Live execution without confirmation_token is rejected with 400
+        missing_tok = tc.post(
+            "/api/execute",
+            json={
+                "role_arn": role_arn,
+                "region": "us-east-1",
+                "resource_id": "sg-0123456789abcdef0",
+                "action_type": "revoke_sg_ingress",
+                "dry_run": False,
+            },
+        )
+        assert missing_tok.status_code == 400
+
+        # Obtain a single-use confirmation token via /api/execute/confirm
+        with patch("app.AWSEngine", return_value=mock_engine):
+            confirm_res = tc.post(
+                "/api/execute/confirm",
+                json={
+                    "role_arn": role_arn,
+                    "region": "us-east-1",
+                    "resource_id": "sg-0123456789abcdef0",
+                    "action_type": "revoke_sg_ingress",
+                },
+            )
+        assert confirm_res.status_code == 200
+        token = confirm_res.json()["confirmation_token"]
+
         # Live execution invokes revoke_security_group_ingress and returns success
         with patch("app.AWSEngine", return_value=mock_engine):
             live_res = tc.post(
@@ -960,6 +1038,7 @@ class TestAnalyzeExecuteAndIamRoutes:
                     "resource_id": "sg-0123456789abcdef0",
                     "action_type": "revoke_sg_ingress",
                     "dry_run": False,
+                    "confirmation_token": token,
                 },
             )
         assert live_res.status_code == 200
@@ -968,6 +1047,20 @@ class TestAnalyzeExecuteAndIamRoutes:
         assert "sg-0123456789abcdef0" in live_body["message"]
         assert "revoke-security-group-ingress" in live_body["artifacts"]["cli_command"]
         mock_engine.revoke_security_group_ingress.assert_called_once_with("sg-0123456789abcdef0")
+
+        # Replaying the same single-use token is rejected with 400
+        replay_res = tc.post(
+            "/api/execute",
+            json={
+                "role_arn": role_arn,
+                "region": "us-east-1",
+                "resource_id": "sg-0123456789abcdef0",
+                "action_type": "revoke_sg_ingress",
+                "dry_run": False,
+                "confirmation_token": token,
+            },
+        )
+        assert replay_res.status_code == 400
 
 
 @pytest.fixture()
@@ -1025,6 +1118,7 @@ def test_rejected_checkout_currency_is_not_retried_or_converted(isolated_api, ga
 ])
 def test_paypal_checkout_renewals_and_cancellation(isolated_api, gateway, monkeypatch, cycle, unit, price, grant):
     monkeypatch.setenv("PAYPAL_MODE", "sandbox")
+    monkeypatch.setenv("PAYPAL_WEBHOOK_ID", "WH-TEST-123456")
     monkeypatch.delenv("PAYPAL_PRODUCT_ID", raising=False)
     monkeypatch.setenv(f"PAYPAL_PLAN_INDIE_{cycle.upper()}", "P-INDIE")
     monkeypatch.setattr(app_module, "_configured_origins", ["https://tuff.example"])
@@ -1399,32 +1493,32 @@ class TestNotificationsGitHubAndAuditReports:
             "https://user:pass@hooks.slack.com/services/T/B/X",
         ],
     )
-    def test_notifications_ssrf_rejects_unsafe_urls(self, isolated_api, bad_url):
-        tc = isolated_api["client"]
+    def test_notifications_ssrf_rejects_unsafe_urls(self, startup_api, bad_url):
+        tc = startup_api["client"]
         res = tc.post(
             "/api/integrations/notifications",
             json={"channel_type": "slack", "webhook_url": bad_url},
         )
         assert res.status_code == 400
 
-    def test_notifications_ssrf_rejects_private_dns_resolution(self, isolated_api):
-        tc = isolated_api["client"]
+    def test_notifications_ssrf_rejects_private_dns_resolution(self, startup_api):
+        tc = startup_api["client"]
         private_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.20.30.40", 0))]
-        with patch("app.socket.getaddrinfo", return_value=private_dns):
+        with patch("egress.socket.getaddrinfo", return_value=private_dns):
             res = tc.post(
                 "/api/integrations/notifications",
                 json={
                     "channel_type": "discord",
-                    "webhook_url": "https://evil-rebind.example.com/webhook",
+                    "webhook_url": "https://discord.com/api/webhooks/123456/secretToken",
                 },
             )
         assert res.status_code == 400
-        assert "disallowed private or internal IP" in res.json()["detail"]
+        assert "not permitted" in res.json()["detail"].lower()
 
-    def test_notifications_create_and_send_digest(self, isolated_api):
-        tc = isolated_api["client"]
-        uid = isolated_api["uid"]
-        SessionCls = isolated_api["session_cls"]
+    def test_notifications_create_and_send_digest(self, startup_api):
+        tc = startup_api["client"]
+        uid = startup_api["uid"]
+        SessionCls = startup_api["session_cls"]
 
         with SessionCls() as db:
             db.add(
@@ -1448,26 +1542,23 @@ class TestNotificationsGitHubAndAuditReports:
             db.commit()
 
         public_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
-        with patch("app.socket.getaddrinfo", return_value=public_dns):
+        with patch("egress.socket.getaddrinfo", return_value=public_dns):
             create_res = tc.post(
                 "/api/integrations/notifications",
                 json={
                     "channel_type": "slack",
-                    "webhook_url": "https://hooks.slack.com/services/T00/B00/SECRET",
+                    "webhook_url": "https://hooks.slack.com/services/T00/B00/SECRET9999",
                     "enabled": True,
                 },
             )
         assert create_res.status_code == 200
-        assert create_res.json()["channel"]["channel_type"] == "slack"
+        channel_data = create_res.json()["channel"]
+        assert channel_data["channel_type"] == "slack"
+        assert "webhook_url" not in channel_data
+        assert "SECRET9999" not in channel_data["webhook_url_preview"]
+        assert "9999" in channel_data["webhook_url_preview"]
 
-        mock_http_client = MagicMock()
-        mock_http_client.post = AsyncMock(return_value=MagicMock(status_code=200))
-        mock_cm = MagicMock()
-        mock_cm.__aenter__ = AsyncMock(return_value=mock_http_client)
-        mock_cm.__aexit__ = AsyncMock(return_value=None)
-
-        with patch("app.socket.getaddrinfo", return_value=public_dns), \
-             patch("app.httpx.AsyncClient", return_value=mock_cm):
+        with patch("app.safe_post_json", return_value=MagicMock(status_code=200)) as mock_post:
             digest_res = tc.post("/api/integrations/notifications/digest")
 
         assert digest_res.status_code == 200
@@ -1475,7 +1566,7 @@ class TestNotificationsGitHubAndAuditReports:
         assert body["sent"] == 1
         assert body["failed"] == 0
         assert body["scan_id"] == "scan-digest-1"
-        posted_json = mock_http_client.post.call_args.kwargs["json"]
+        posted_json = mock_post.call_args.args[1]
         assert "Tuff Drift Digest" in posted_json["text"]
 
     def test_github_pr_validation_and_success(self, startup_api):
@@ -1506,6 +1597,35 @@ class TestNotificationsGitHubAndAuditReports:
         )
         assert r2.status_code == 400
 
+        # Non-.tf/.hcl and URL-encoded query chars rejected
+        assert tc.post(
+            "/api/integrations/github/pr",
+            json={
+                "repo": "acme/infra",
+                "file_path": "infra/main.py",
+                "terraform_diff": "resource {}",
+                "github_token": "ghp_test",
+            },
+        ).status_code == 400
+        assert tc.post(
+            "/api/integrations/github/pr",
+            json={
+                "repo": "acme/infra",
+                "file_path": "infra/main%2e.tf",
+                "terraform_diff": "resource {}",
+                "github_token": "ghp_test",
+            },
+        ).status_code == 400
+        assert tc.post(
+            "/api/integrations/github/pr",
+            json={
+                "repo": "acme/..",
+                "file_path": "infra/main.tf",
+                "terraform_diff": "resource {}",
+                "github_token": "ghp_test",
+            },
+        ).status_code == 400
+
         # Empty diff rejected
         r3 = tc.post(
             "/api/integrations/github/pr",
@@ -1530,33 +1650,30 @@ class TestNotificationsGitHubAndAuditReports:
         )
         assert r4.status_code == 400
 
-        # Happy path with mocked GitHub API
+        # Happy path writes proposal under .tuff/remediations/<slug>.md (never mutates .tf directly)
         mock_gh = MagicMock()
-        mock_gh.get = AsyncMock(
-            side_effect=[
-                MagicMock(status_code=200, json=lambda: {"object": {"sha": "base_sha_123"}}),
-                MagicMock(status_code=404),
-            ]
-        )
-        mock_gh.post = AsyncMock(
-            side_effect=[
-                MagicMock(status_code=201),
-                MagicMock(
-                    status_code=201,
-                    json=lambda: {
-                        "html_url": "https://github.com/acme/infra/pull/42",
-                        "number": 42,
-                    },
-                ),
-            ]
-        )
-        mock_gh.put = AsyncMock(return_value=MagicMock(status_code=201))
+        mock_gh.get.side_effect = [
+            MagicMock(status_code=200, json=lambda: {"object": {"sha": "base_sha_123"}}),
+            MagicMock(status_code=404),
+            MagicMock(status_code=404),
+        ]
+        mock_gh.post.side_effect = [
+            MagicMock(status_code=201),
+            MagicMock(
+                status_code=201,
+                json=lambda: {
+                    "html_url": "https://github.com/acme/infra/pull/42",
+                    "number": 42,
+                },
+            ),
+        ]
+        mock_gh.put.return_value = MagicMock(status_code=201)
 
         mock_cm = MagicMock()
-        mock_cm.__aenter__ = AsyncMock(return_value=mock_gh)
-        mock_cm.__aexit__ = AsyncMock(return_value=None)
+        mock_cm.__enter__.return_value = mock_gh
+        mock_cm.__exit__.return_value = None
 
-        with patch("app.httpx.AsyncClient", return_value=mock_cm):
+        with patch("app.httpx.Client", return_value=mock_cm):
             ok_res = tc.post(
                 "/api/integrations/github/pr",
                 json={
@@ -1564,7 +1681,7 @@ class TestNotificationsGitHubAndAuditReports:
                     "file_path": "terraform/cleanup.tf",
                     "base_branch": "main",
                     "branch_name": "tuff/fix-nat",
-                    "terraform_diff": '- resource "aws_nat_gateway" "idle" {}',
+                    "terraform_diff": '- resource "aws_nat_gateway" "idle" {}\n```\nbreakout test',
                     "github_token": "ghp_valid_token",
                     "resource_id": "nat-123",
                 },
@@ -1575,14 +1692,22 @@ class TestNotificationsGitHubAndAuditReports:
         assert ok_body["status"] == "success"
         assert ok_body["pr_number"] == 42
         assert ok_body["pr_url"] == "https://github.com/acme/infra/pull/42"
+        assert ok_body["proposal_path"] == ".tuff/remediations/nat-123.md"
+        put_url = mock_gh.put.call_args.args[0]
+        assert ".tuff/remediations/nat-123.md" in put_url
+        assert "cleanup.tf" not in put_url
+        # Dynamic backtick fence is longer than the embedded ``` sequence
+        import base64 as _b64
+        decoded_md = _b64.b64decode(mock_gh.put.call_args.kwargs["json"]["content"]).decode("utf-8")
+        assert "````diff" in decoded_md
 
-    def test_audit_report_html_escapes_untrusted_fields(self, startup_api):
-        isolated_api = startup_api
+    def test_audit_report_html_escapes_untrusted_fields(self, isolated_api):
         tc = isolated_api["client"]
         uid = isolated_api["uid"]
         SessionCls = isolated_api["session_cls"]
 
         with SessionCls() as db:
+            db.add(UserSubscription(user_id=uid, subscription_tier="agency"))
             db.add(
                 InfrastructureLog(
                     scan_id="scan-xss-1",
@@ -1592,7 +1717,7 @@ class TestNotificationsGitHubAndAuditReports:
                         {
                             "id": '<script>alert("id")</script>',
                             "res_type": '<img src=x onerror=alert(1)>',
-                            "issue": "Public <B>Bucket</b>",
+                            "issue": "Public <B>Bucket</b> | pipe\nnewline",
                             "severity": "critical",
                             "cost": 0.0,
                             "save": 12.5,
@@ -1611,6 +1736,8 @@ class TestNotificationsGitHubAndAuditReports:
         )
         assert res.status_code == 200
         assert "text/html" in res.headers["content-type"]
+        assert res.headers["content-security-policy"] == "default-src 'none'; style-src 'unsafe-inline'"
+        assert "attachment" in res.headers["content-disposition"]
         body = res.text
 
         # Raw script / img tags must be escaped
@@ -1620,11 +1747,17 @@ class TestNotificationsGitHubAndAuditReports:
         assert "&lt;script&gt;alert(&quot;id&quot;)&lt;/script&gt;" in body
         assert "&lt;img src=x onerror=alert(1)&gt;" in body
 
+        # Markdown export escapes pipes and newlines in cells
+        md = tc.get("/api/reports/audit", params={"format": "markdown"})
+        assert md.status_code == 200
+        assert "\\| pipe newline" in md.text
+
         # Invalid format rejected
         bad_fmt = tc.get("/api/reports/audit", params={"format": "xml"})
         assert bad_fmt.status_code == 400
 
-    def test_scans_drift_no_comparison_and_with_comparison(self, isolated_api):
+    def test_scans_drift_no_comparison_and_with_comparison(self, startup_api):
+        isolated_api = startup_api
         tc = isolated_api["client"]
         uid = isolated_api["uid"]
         SessionCls = isolated_api["session_cls"]
@@ -1709,7 +1842,8 @@ class TestNotificationsGitHubAndAuditReports:
         assert {f["id"] for f in drift["new_findings"]} == {"sg-open", "nat-new"}
         assert [f["id"] for f in drift["resolved_findings"]] == ["i-old"]
 
-    def test_notification_digest_includes_drift_summary_when_has_comparison_true(self, isolated_api):
+    def test_notification_digest_includes_drift_summary_when_has_comparison_true(self, startup_api):
+        isolated_api = startup_api
         tc = isolated_api["client"]
         uid = isolated_api["uid"]
         SessionCls = isolated_api["session_cls"]
@@ -1748,21 +1882,13 @@ class TestNotificationsGitHubAndAuditReports:
             ])
             db.commit()
 
-        public_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
-        mock_http_client = MagicMock()
-        mock_http_client.post = AsyncMock(return_value=MagicMock(status_code=200))
-        mock_cm = MagicMock()
-        mock_cm.__aenter__ = AsyncMock(return_value=mock_http_client)
-        mock_cm.__aexit__ = AsyncMock(return_value=None)
-
-        with patch("app.socket.getaddrinfo", return_value=public_dns), \
-             patch("app.httpx.AsyncClient", return_value=mock_cm):
+        with patch("app.safe_post_json", return_value=MagicMock(status_code=200)) as mock_post:
             res = tc.post("/api/integrations/notifications/digest")
 
         assert res.status_code == 200
         assert res.json()["sent"] == 1
         assert res.json()["scan_id"] == "scan-digest-curr"
-        posted_json = mock_http_client.post.call_args.kwargs["json"]
+        posted_json = mock_post.call_args.args[1]
         assert "New findings: 1" in posted_json["text"]
         assert "Security drift: 1" in posted_json["text"]
         assert "Resolved: 1" in posted_json["text"]
@@ -1854,7 +1980,359 @@ def test_scheduled_scan_requires_paid_role_and_uses_no_ai(isolated_api):
         role = "arn:aws:iam::123456789012:role/Scheduled"
         db.add(AwsConnection(user_id=uid, role_arn=role, external_id="timer", is_default=True))
         db.commit()
-        with patch("app._scan_region", return_value=[]), patch("app._scan_global_resources", return_value=[]):
+        mock_engine = MagicMock()
+        mock_engine.execute_full_scan.return_value = []
+        mock_engine.scan_public_s3.return_value = []
+        mock_engine.scan_s3_hardening.return_value = []
+        with patch("scan_runner.AWSEngine", return_value=mock_engine):
             scan_id = run_scheduled_scan(db, uid, send_digest=True)
         assert db.query(InfrastructureLog).filter_by(scan_id=scan_id).one().role_arn == role
         assert not user.ai_used
+
+
+class TestWave2LaunchFeatures:
+    """Tests for Wave 2 security, billing, async jobs, schedules, and agency endpoints."""
+
+    def test_aws_webhook_per_tenant_token_pinning_and_dedupe(self, isolated_api):
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+        role = "arn:aws:iam::123456789012:role/WebhookRole"
+
+        with SessionCls() as db:
+            conn = AwsConnection(user_id=uid, role_arn=role, external_id="ext-wh", is_default=True)
+            db.add(conn)
+            db.add(InfrastructureLog(
+                scan_id="scan-wh-1",
+                user_id=uid,
+                role_arn=role,
+                region="us-east-1",
+                findings=[
+                    {"id": "nat-999", "res_type": "nat_gateway", "issue": "Idle NAT Gateway"},
+                    {"id": "eipalloc-111", "res_type": "elastic_ip", "issue": "Unattached EIP"},
+                ],
+                findings_count=2,
+                status="completed",
+            ))
+            db.commit()
+            conn_id = conn.id
+
+        # Rotate token (raw returned once)
+        tok_res = tc.post(f"/api/aws/connection/{conn_id}/webhook-token")
+        assert tok_res.status_code == 200
+        raw_token = tok_res.json()["webhook_token"]
+        assert tok_res.json()["header"] == "X-Tuff-Webhook-Token"
+
+        # Missing / invalid token rejected
+        assert tc.post("/api/webhooks/aws", json={}).status_code == 401
+        assert tc.post("/api/webhooks/aws", json={}, headers={"X-Tuff-Webhook-Token": "wrong"}).status_code == 401
+
+        evt_payload = {
+            "Type": "Notification",
+            "MessageId": "sns-msg-001",
+            "TopicArn": "arn:aws:sns:us-east-1:123456789012:tuff-events",
+            "Message": json.dumps({
+                "detail": {
+                    "eventName": "DeleteNatGateway",
+                    "requestParameters": {"natGatewayId": "nat-999"},
+                }
+            }),
+        }
+
+        # Bad SNS signature rejected
+        with patch("app.verify_sns_message", return_value=False):
+            assert tc.post(
+                "/api/webhooks/aws",
+                json=evt_payload,
+                headers={"X-Tuff-Webhook-Token": raw_token},
+            ).status_code == 401
+
+        # Valid signed notification pins TopicArn and prunes DeleteNatGateway
+        with patch("app.verify_sns_message", return_value=True):
+            r1 = tc.post(
+                "/api/webhooks/aws",
+                json=evt_payload,
+                headers={"X-Tuff-Webhook-Token": raw_token},
+            )
+            assert r1.status_code == 200
+            assert r1.json()["updated_logs"] == 1
+
+            # Duplicate MessageId deduped
+            r_dup = tc.post(
+                "/api/webhooks/aws",
+                json=evt_payload,
+                headers={"X-Tuff-Webhook-Token": raw_token},
+            )
+            assert r_dup.status_code == 200
+            assert r_dup.json()["status"] == "duplicate"
+
+            # Different TopicArn rejected with 403
+            r_bad_topic = tc.post(
+                "/api/webhooks/aws",
+                json={**evt_payload, "MessageId": "sns-msg-002", "TopicArn": "arn:aws:sns:us-east-1:999999999999:evil"},
+                headers={"X-Tuff-Webhook-Token": raw_token},
+            )
+            assert r_bad_topic.status_code == 403
+
+            # ReleaseAddress prunes EIP
+            r_eip = tc.post(
+                "/api/webhooks/aws",
+                json={
+                    "Type": "Notification",
+                    "MessageId": "sns-msg-003",
+                    "TopicArn": "arn:aws:sns:us-east-1:123456789012:tuff-events",
+                    "Message": json.dumps({
+                        "detail": {
+                            "eventName": "ReleaseAddress",
+                            "requestParameters": {"allocationId": "eipalloc-111"},
+                        }
+                    }),
+                },
+                headers={"X-Tuff-Webhook-Token": raw_token},
+            )
+            assert r_eip.status_code == 200
+            assert r_eip.json()["updated_logs"] == 1
+
+        with SessionCls() as db:
+            log = db.query(InfrastructureLog).filter_by(scan_id="scan-wh-1").one()
+            assert log.findings_count == 0
+
+    def test_webhook_1mib_body_cap_and_parse_order_plan_fail_closed(self, isolated_api):
+        tc = isolated_api["client"]
+        oversized = b"x" * (1024 * 1024 + 10)
+        assert tc.post("/api/webhooks/razorpay", content=oversized).status_code == 413
+        assert tc.post("/api/webhooks/paypal", content=oversized).status_code == 413
+        with pytest.raises(ValueError, match="Unknown billing tier"):
+            app_module._parse_order_plan("unknown:monthly")
+        with pytest.raises(ValueError, match="Unknown billing cycle"):
+            app_module._parse_order_plan("indie:decade")
+
+    def test_legacy_order_bad_sig_does_not_mutate_and_clears_paid_until(self, isolated_api, gateway):
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+        with SessionCls() as db:
+            db.add(UserSubscription(
+                user_id=uid, subscription_tier="free",
+                paid_until=datetime(2020, 1, 1), credits=1000,
+            ))
+            db.add(PaymentOrder(
+                order_id="order_legacy_1", user_id=uid, plan="indie:monthly",
+                amount=99900, currency="INR", status="created",
+            ))
+            db.commit()
+
+        with patch.object(app_module, "PAYMENTS_ENABLED", True):
+            bad = tc.post("/api/user/verify-payment", json={
+                "razorpay_order_id": "order_legacy_1",
+                "razorpay_payment_id": "pay_bad",
+                "razorpay_signature": "bad_sig",
+            })
+            assert bad.status_code == 400
+            with SessionCls() as db:
+                assert db.get(PaymentOrder, "order_legacy_1").status == "created"
+
+            valid_sig = hmac.new(b"test_secret", b"order_legacy_1|pay_ok", hashlib.sha256).hexdigest()
+            gateway.payment.fetch = MagicMock(return_value={
+                "amount": 99900, "order_id": "order_legacy_1", "currency": "INR", "status": "captured",
+            })
+            ok = tc.post("/api/user/verify-payment", json={
+                "razorpay_order_id": "order_legacy_1",
+                "razorpay_payment_id": "pay_ok",
+                "razorpay_signature": valid_sig,
+            })
+            assert ok.status_code == 200
+            assert ok.json()["tier"] == "indie"
+            with SessionCls() as db:
+                sub = db.get(UserSubscription, uid)
+                assert sub.paid_until is None
+                assert sub.effective_tier == "indie"
+
+    def test_async_scale_instance_job_lifecycle(self, startup_api):
+        tc = startup_api["client"]
+        uid = startup_api["uid"]
+        SessionCls = startup_api["session_cls"]
+        role = "arn:aws:iam::123456789012:role/ScaleRole"
+        with SessionCls() as db:
+            db.add(AwsConnection(user_id=uid, role_arn=role, external_id="ext-sc", is_default=True))
+            db.commit()
+
+        mock_engine = MagicMock(spec=app_module.AWSEngine)
+        mock_ec2 = MagicMock()
+        mock_engine.client.return_value = mock_ec2
+
+        with patch("app.AWSEngine", return_value=mock_engine):
+            conf = tc.post("/api/execute/confirm", json={
+                "role_arn": role, "region": "us-east-1", "resource_id": "i-scale1",
+                "action_type": "scale_instance", "target_type": "t3.micro",
+            })
+            assert conf.status_code == 200
+            tok = conf.json()["confirmation_token"]
+
+            start_res = tc.post("/api/execute", json={
+                "role_arn": role, "region": "us-east-1", "resource_id": "i-scale1",
+                "action_type": "scale_instance", "target_type": "t3.micro",
+                "dry_run": False, "confirmation_token": tok,
+            })
+            assert start_res.status_code == 202
+            job_id = start_res.json()["job_id"]
+            assert start_res.json()["status"] == "stopping"
+
+            mock_ec2.describe_instances.return_value = {
+                "Reservations": [{"Instances": [{"State": {"Name": "stopped"}}]}]
+            }
+            poll1 = tc.get(f"/api/execute/jobs/{job_id}")
+            assert poll1.status_code == 200
+            assert poll1.json()["status"] == "starting"
+            mock_ec2.modify_instance_attribute.assert_called_once()
+            mock_ec2.start_instances.assert_called_once_with(InstanceIds=["i-scale1"])
+
+            mock_ec2.describe_instances.return_value = {
+                "Reservations": [{"Instances": [{"State": {"Name": "running"}}]}]
+            }
+            poll2 = tc.get(f"/api/execute/jobs/{job_id}")
+            assert poll2.status_code == 200
+            assert poll2.json()["status"] == "completed"
+
+    def test_subscription_upgrade_preserves_active_tier(self, isolated_api, gateway):
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+        with SessionCls() as db:
+            db.add(UserSubscription(
+                user_id=uid, subscription_tier="indie", billing_tier="indie",
+                billing_status="active", paid_until=app_module.utcnow() + timedelta(days=20),
+            ))
+            db.commit()
+
+        # Downgrade/same tier rejected
+        assert tc.post("/api/subscriptions/upgrade", json={"tier": "indie", "plan": "monthly", "currency": "INR"}).status_code == 400
+
+        up = tc.post("/api/subscriptions/upgrade", json={"tier": "startup", "plan": "monthly", "currency": "INR"})
+        assert up.status_code == 200
+        body = up.json()
+        assert body["requires_confirmation"] is True
+        assert body["target_tier"] == "startup"
+        assert body["subscription_id"] == "sub_1"
+
+        with SessionCls() as db:
+            sub = db.get(UserSubscription, uid)
+            assert sub.effective_tier == "indie"  # Unchanged until paid!
+
+    def test_notifications_email_encrypted_and_alert_validation(self, startup_api, monkeypatch):
+        tc = startup_api["client"]
+        monkeypatch.setenv("TUFF_SECRET_ENCRYPTION_KEY", "a-super-strong-test-key-32-chars!!")
+        res = tc.post("/api/integrations/notifications", json={
+            "channel_type": "email",
+            "webhook_url": "alerts@example.com",
+            "enabled": True,
+        })
+        assert res.status_code == 200
+        ch = res.json()["channel"]
+        assert "webhook_url" not in ch
+        assert "***@example.com" in ch["webhook_url_preview"]
+        with startup_api["session_cls"]() as db:
+            row = db.query(NotificationChannel).filter_by(id=ch["id"]).one()
+            assert row.webhook_url is None
+            assert row.webhook_url_encrypted.startswith("v3.")
+
+        # Strict AlertFindingItem rejects non-object finding items
+        bad_eval = tc.post("/api/alerts/evaluate", json={"findings": ["not-an-object"]})
+        assert bad_eval.status_code == 422
+
+    def test_portfolio_summary_and_white_label_agency_gate(self, isolated_api):
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+        with SessionCls() as db:
+            db.add(UserSubscription(user_id=uid, subscription_tier="startup"))
+            db.commit()
+
+        assert tc.get("/api/portfolio/summary").status_code == 402
+        assert tc.get("/api/reports/audit", params={"brand_name": "Acme Corp"}).status_code == 402
+
+        with SessionCls() as db:
+            db.get(UserSubscription, uid).subscription_tier = "agency"
+            role1 = "arn:aws:iam::111111111111:role/A1"
+            role2 = "arn:aws:iam::222222222222:role/A2"
+            db.add_all([
+                AwsConnection(user_id=uid, role_arn=role1, external_id="ea1", account_alias="prod", is_default=True),
+                AwsConnection(user_id=uid, role_arn=role2, external_id="ea2", account_alias="staging", is_default=False),
+                InfrastructureLog(
+                    scan_id="ps1", user_id=uid, role_arn=role1, region="us-east-1", status="completed",
+                    findings=[{"id": "sg-1", "severity": "critical", "cost": 0, "save": 0}], findings_count=1,
+                ),
+                InfrastructureLog(
+                    scan_id="ps2", user_id=uid, role_arn=role2, region="us-west-2", status="completed",
+                    findings=[{"id": "vol-1", "severity": "high", "cost": 20, "save": 20}], findings_count=1,
+                ),
+            ])
+            db.commit()
+
+        summary = tc.get("/api/portfolio/summary").json()
+        assert summary["total_accounts"] == 2
+        assert summary["total_findings"] == 2
+        assert summary["critical_findings"] == 1
+        assert summary["total_monthly_savings"] == 20.0
+
+        # Non-HTTPS logo_url rejected
+        assert tc.get("/api/reports/audit", params={"logo_url": "http://evil.example/logo.png"}).status_code == 400
+        # Valid agency white-label succeeds
+        wl = tc.get("/api/reports/audit", params={"brand_name": "Acme FinOps", "logo_url": "https://cdn.acme.example/logo.png"})
+        assert wl.status_code == 200
+        assert wl.json()["brand_name"] == "Acme FinOps"
+
+    def test_schedules_and_internal_trigger_and_onboarding_terraform(self, isolated_api, monkeypatch):
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+        monkeypatch.setenv("TUFF_AWS_ACCOUNT_ID", "123456789012")
+        monkeypatch.setenv("TUFF_ADMIN_SECRET", "super-admin-secret-value")
+
+        ob = tc.get("/api/aws/onboarding").json()
+        assert 'resource "aws_iam_role" "tuff_readonly_audit"' in ob["terraform_module"]
+        assert "sagemaker:ListEndpoints" in ob["cloudformation_template"]
+        assert "pricing:GetProducts" in ob["cloudformation_template"]
+
+        # Free user blocked from schedules
+        assert tc.get("/api/schedules").status_code == 402
+
+        with SessionCls() as db:
+            db.get(UserSubscription, uid).subscription_tier = "indie"
+            conn = AwsConnection(user_id=uid, role_arn="arn:aws:iam::123456789012:role/Sched", external_id="es", is_default=True)
+            db.add(conn)
+            db.commit()
+            conn_id = conn.id
+
+        created = tc.post("/api/schedules", json={
+            "connection_id": conn_id, "cadence": "daily", "regions": ["us-east-1"], "send_digest": True,
+        })
+        assert created.status_code == 200
+        sched_id = created.json()["schedule"]["id"]
+        assert len(tc.get("/api/schedules").json()["schedules"]) == 1
+        assert tc.delete(f"/api/schedules/{sched_id}").status_code == 200
+
+        # Internal cron trigger requires admin secret
+        assert tc.post("/api/internal/scheduled-scans/run").status_code == 401
+        with patch("scheduled_scan.run_all_eligible_scans", return_value={"status": "ok", "succeeded": 0, "failed": 0, "skipped": 0}):
+            ok = tc.post("/api/internal/scheduled-scans/run", headers={"X-Tuff-Admin-Secret": "super-admin-secret-value"})
+            assert ok.status_code == 200
+
+    def test_humanize_quota_fallback_and_action_log_snooze(self, isolated_api):
+        tc = isolated_api["client"]
+        with patch("app.ai_configured", return_value=False):
+            res = tc.post("/api/humanize", json={
+                "explanation": "Idle EC2.", "business_impact": "Wastes $30/mo.", "recommended_action": "Stop it.",
+            })
+            assert res.status_code == 200
+            assert res.json()["fallback"] is True
+            assert "Idle EC2." in res.json()["humanized_text"]
+
+        snooze = tc.post("/api/action-logs", json={
+            "resource_id": "vol-snooze", "action": "Dismissed", "resource_type": "EBS_Volume",
+            "reason": "Temporary migration", "expires_at": "2027-01-01T00:00:00Z",
+        })
+        assert snooze.status_code == 200
+        logs = tc.get("/api/action-logs").json()["logs"]
+        assert logs[0]["reason"] == "Temporary migration"
+        assert logs[0]["expires_at"] == "2027-01-01T00:00:00Z"
