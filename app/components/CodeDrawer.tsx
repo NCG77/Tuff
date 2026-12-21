@@ -16,62 +16,77 @@ function sanitizeTfName(resourceId: string): string {
   return resourceId.replace(/[^a-zA-Z0-9_]/g, "_").replace(/^_+|_+$/g, "") || "target";
 }
 
+/**
+ * Strictly POSIX single-quote a string so shell metacharacters cannot execute
+ * when users copy and paste generated AWS CLI commands.
+ */
+export function shellQuote(val: string): string {
+  return `'${String(val).replace(/'/g, "'\\''")}'`;
+}
+
 function generateCliFallback(item: Finding): string {
   const lower = item.type.toLowerCase();
-  const region = item.region || "us-east-1";
+  const id = shellQuote(item.id);
+  const region = shellQuote(item.region || "us-east-1");
 
   if (lower.includes("nat")) {
-    return `aws ec2 delete-nat-gateway \\\n  --nat-gateway-id ${item.id} \\\n  --region ${region}`;
+    return `aws ec2 delete-nat-gateway \\\n  --nat-gateway-id ${id} \\\n  --region ${region}`;
   }
   if (lower.includes("elastic ip") || lower.includes("elastic_ip")) {
-    return `aws ec2 release-address \\\n  --allocation-id ${item.id} \\\n  --region ${region}`;
+    return `aws ec2 release-address \\\n  --allocation-id ${id} \\\n  --region ${region}`;
   }
   if (lower.includes("snapshot")) {
-    return `aws ec2 delete-snapshot \\\n  --snapshot-id ${item.id} \\\n  --region ${region}`;
+    return `aws ec2 delete-snapshot \\\n  --snapshot-id ${id} \\\n  --region ${region}`;
   }
   if (lower.includes("load balancer") || lower.includes("load_balancer")) {
-    return `aws elbv2 delete-load-balancer \\\n  --load-balancer-arn ${item.id} \\\n  --region ${region}`;
+    return `aws elbv2 delete-load-balancer \\\n  --load-balancer-arn ${id} \\\n  --region ${region}`;
   }
   if (lower.includes("log")) {
-    return `aws logs put-retention-policy \\\n  --log-group-name "${item.id}" \\\n  --retention-in-days 30 \\\n  --region ${region}`;
+    return `aws logs put-retention-policy \\\n  --log-group-name ${id} \\\n  --retention-in-days 30 \\\n  --region ${region}`;
   }
   if (lower.includes("volume")) {
+    const snapDescription = shellQuote(`tuff-pre-delete-${item.id}`);
     return (
-      `aws ec2 create-snapshot --volume-id ${item.id} --description "tuff-pre-delete-${item.id}" --region ${region} && \\\n` +
-      `aws ec2 delete-volume --volume-id ${item.id} --region ${region}`
+      `aws ec2 create-snapshot --volume-id ${id} --description ${snapDescription} --region ${region} && \\\n` +
+      `aws ec2 delete-volume --volume-id ${id} --region ${region}`
     );
   }
   if (lower.includes("rds")) {
-    return `aws rds stop-db-instance \\\n  --db-instance-identifier ${item.id} \\\n  --region ${region}`;
+    return `aws rds stop-db-instance \\\n  --db-instance-identifier ${id} \\\n  --region ${region}`;
   }
   if (lower.includes("vpc")) {
     if (item.actionable === false || item.metrics?.actionable === false) {
-      return `# Informational / blocked — do not delete from Tuff\n# ${item.recommended_action || "Review dependencies in the AWS console."}`;
+      const safeNote = String(
+        item.recommended_action || "Review dependencies in the AWS console.",
+      ).replace(/[\r\n]+/g, " ");
+      return `# Informational / blocked — do not delete from Tuff\n# ${safeNote}`;
     }
+    const vpcFilter = shellQuote(`Name=attachment.vpc-id,Values=${item.id}`);
     return (
       `# Ordered cleanup then delete (Tuff performs these steps)\n` +
-      `aws ec2 describe-internet-gateways --filters Name=attachment.vpc-id,Values=${item.id} --region ${region}\n` +
-      `aws ec2 delete-vpc --vpc-id ${item.id} --region ${region}`
+      `aws ec2 describe-internet-gateways --filters ${vpcFilter} --region ${region}\n` +
+      `aws ec2 delete-vpc --vpc-id ${id} --region ${region}`
     );
   }
   if (lower.includes("scaling")) {
-    const suggested = item.metrics?.suggested_type || "t3.micro";
+    const suggested = String(item.metrics?.suggested_type || "t3.micro");
+    const instanceTypePayload = shellQuote(JSON.stringify({ Value: suggested }));
     return (
-      `aws ec2 stop-instances --instance-ids ${item.id} --region ${region} && \\\n` +
-      `aws ec2 modify-instance-attribute --instance-id ${item.id} --instance-type '{"Value": "${suggested}"}' --region ${region} && \\\n` +
-      `aws ec2 start-instances --instance-ids ${item.id} --region ${region}`
+      `aws ec2 stop-instances --instance-ids ${id} --region ${region} && \\\n` +
+      `aws ec2 modify-instance-attribute --instance-id ${id} --instance-type ${instanceTypePayload} --region ${region} && \\\n` +
+      `aws ec2 start-instances --instance-ids ${id} --region ${region}`
     );
   }
   if (lower.includes("stopped")) {
-    return `aws ec2 terminate-instances \\\n  --instance-ids ${item.id} \\\n  --region ${region}`;
+    return `aws ec2 terminate-instances \\\n  --instance-ids ${id} \\\n  --region ${region}`;
   }
   if (lower.includes("security group") || lower.includes("security_group")) {
-    const proto = String(item.metrics?.protocol ?? "tcp");
-    const port = item.metrics?.from_port ?? item.metrics?.port ?? 22;
-    const cidr = String(item.metrics?.cidr ?? "0.0.0.0/0");
+    const proto = shellQuote(String(item.metrics?.protocol ?? "tcp"));
+    const port = shellQuote(String(item.metrics?.from_port ?? item.metrics?.port ?? 22));
+    const cidr = shellQuote(String(item.metrics?.cidr ?? "0.0.0.0/0"));
     return (
       `aws ec2 revoke-security-group-ingress \\\n` +
-      `  --group-id ${item.id} \\\n` +
+      `  --group-id ${id} \\\n` +
       `  --protocol ${proto} \\\n` +
       `  --port ${port} \\\n` +
       `  --cidr ${cidr} \\\n` +
@@ -81,7 +96,7 @@ function generateCliFallback(item: Finding): string {
   if (lower.includes("bedrock")) {
     return (
       `aws bedrock delete-provisioned-model-throughput \\\n` +
-      `  --provisioned-model-id "${item.id}" \\\n` +
+      `  --provisioned-model-id ${id} \\\n` +
       `  --region ${region}`
     );
   }
@@ -92,14 +107,14 @@ function generateCliFallback(item: Finding): string {
   ) {
     return (
       `aws sagemaker delete-endpoint \\\n` +
-      `  --endpoint-name "${item.id}" \\\n` +
+      `  --endpoint-name ${id} \\\n` +
       `  --region ${region}`
     );
   }
   if (lower.includes("ec2")) {
-    return `aws ec2 stop-instances \\\n  --instance-ids ${item.id} \\\n  --region ${region}`;
+    return `aws ec2 stop-instances \\\n  --instance-ids ${id} \\\n  --region ${region}`;
   }
-  return `aws s3api put-public-access-block \\\n  --bucket ${item.id} \\\n  --public-access-block-configuration \\\n  "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"`;
+  return `aws s3api put-public-access-block \\\n  --bucket ${id} \\\n  --public-access-block-configuration \\\n  'BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true'`;
 }
 
 /** Generate a deterministic Terraform HCL diff fallback when the backend omits `terraform_diff`. */

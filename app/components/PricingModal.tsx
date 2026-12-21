@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { Check, Globe, IndianRupee, ShieldCheck, Sparkles, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api, devError, extractErrorMessage, extractSafeErrorMessageFromBody, networkErrorMessage, parseErrorDetail } from '../lib/config';
@@ -45,7 +45,18 @@ interface PayPalCheckoutResponse {
 
 interface RazorpayVerifyResponse {
   credits?: number;
+  ai_explanations_per_month?: number;
   tier?: string;
+}
+
+interface UpgradeResponse {
+  status?: string;
+  message?: string;
+  tier?: string;
+  credits?: number;
+  ai_explanations_per_month?: number;
+  requires_confirmation?: boolean;
+  approval_url?: string;
 }
 
 interface BillingInfo {
@@ -79,6 +90,46 @@ declare global {
 
 const RAZORPAY_SDK = 'https://checkout.razorpay.com/v1/checkout.js';
 
+const TIER_RANK: Record<TierId, number> = {
+  free: 0,
+  indie: 1,
+  startup: 2,
+  agency: 3,
+};
+
+const NOOP_SUBSCRIBE = () => () => {};
+
+function detectDefaultCurrency(): Currency {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (tz === 'Asia/Kolkata' || tz === 'Asia/Calcutta') return 'INR';
+    if (typeof navigator !== 'undefined' && /^en-IN\b|\bIN\b/i.test(navigator.language)) {
+      return 'INR';
+    }
+  } catch {
+    // Fall back to USD when Intl APIs are unavailable.
+  }
+  return 'USD';
+}
+
+function isSafePayPalApprovalUrl(rawUrl: string | undefined): URL | null {
+  if (!rawUrl) return null;
+  try {
+    const approval = new URL(rawUrl);
+    if (
+      approval.protocol !== 'https:' ||
+      !['www.paypal.com', 'www.sandbox.paypal.com'].includes(approval.host) ||
+      approval.username ||
+      approval.password
+    ) {
+      return null;
+    }
+    return approval;
+  } catch {
+    return null;
+  }
+}
+
 const TIERS: TierConfig[] = [
   {
     id: 'free',
@@ -90,10 +141,10 @@ const TIERS: TierConfig[] = [
     },
     features: [
       '1 AWS account',
-      'Manual scans across 12 AWS services',
       '15 AI explanations / mo',
-      'CLI & Terraform Fix-as-a-PR diffs',
-      'Unlimited local uvx tuff-mcp',
+      'No-AI scans & dry-run diffs',
+      '13+ checks across 12+ AWS services',
+      'Local uvx tuff-mcp (read-only default)',
     ],
     ctaLabel: 'Continue on Free',
   },
@@ -107,11 +158,12 @@ const TIERS: TierConfig[] = [
       INR: { monthly: '₹999', yearly: '₹9,999' },
     },
     features: [
-      'Up to 3 AWS accounts',
-      'Scheduled scans via cron',
-      'Slack & Discord waste alerts',
-      '10,000 AI explanations per month',
-      'Scan history and cost drift',
+      '3 AWS accounts',
+      '10,000 AI explanations / mo',
+      'Drift history & waste alerts',
+      'Scheduled scans',
+      'Slack, Discord & Email digests',
+      'Non-destructive live remediation',
     ],
     ctaLabel: 'Choose Indie',
   },
@@ -124,11 +176,12 @@ const TIERS: TierConfig[] = [
       INR: { monthly: '₹2,999', yearly: '₹29,999' },
     },
     features: [
-      'Up to 10 AWS accounts',
-      '50,000 AI explanations per month',
-      'GitHub Fix-as-a-PR automation',
-      'CloudTrail least-privilege IAM + Access Analyzer',
-      'Branded audit exports',
+      '10 AWS accounts',
+      '50,000 AI explanations / mo',
+      'Confirmed destructive remediation',
+      'GitHub PR proposals',
+      'CloudTrail least-privilege IAM',
+      'Standard audit reports',
     ],
     ctaLabel: 'Choose Startup',
   },
@@ -141,9 +194,10 @@ const TIERS: TierConfig[] = [
       INR: { monthly: '₹7,999', yearly: '₹79,999' },
     },
     features: [
-      'Up to 25 client AWS accounts',
-      '200,000 AI explanations per month',
-      'Branded HTML, Markdown and JSON reports',
+      '25 AWS accounts',
+      '200,000 AI explanations / mo',
+      'White-label branding & logo reports',
+      'All-accounts portfolio rollup',
       'Everything in Startup / Team',
     ],
     ctaLabel: 'Choose Agency',
@@ -168,8 +222,15 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
   const { user } = useAuth();
   const [loadingTier, setLoadingTier] = useState<PaidTierId | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [billingCycle, setBillingCycle] = useState<BillingCycle>('monthly');
-  const [currency, setCurrency] = useState<Currency>('USD');
+  const defaultCurrency = useSyncExternalStore(
+    NOOP_SUBSCRIBE,
+    detectDefaultCurrency,
+    (): Currency => 'USD',
+  );
+  const [currencyOverride, setCurrencyOverride] = useState<Currency | null>(null);
+  const currency = currencyOverride ?? defaultCurrency;
   const [unsupportedCurrency, setUnsupportedCurrency] = useState<Currency | null>(null);
   const [selectedTier, setSelectedTier] = useState<PaidTierId>('indie');
 
@@ -179,6 +240,7 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
   const ended = !billing?.status || ['completed', 'cancelled', 'expired'].includes(billing.status);
   const paidThrough = billing?.paid_until ? new Date(billing.paid_until) : null;
   const subscribed = (!ended && billing?.status !== 'created') || billing?.has_access;
+  const currentTier: TierId = subscribed && billing?.tier ? billing.tier : 'free';
 
   const fetchBilling = useCallback(async (signal?: AbortSignal): Promise<BillingInfo | null> => {
     if (!user) return null;
@@ -228,6 +290,7 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
     if (isLoading) return;
     setUnsupportedCurrency(null);
     setError(null);
+    setNotice(null);
     onClose();
   }, [isLoading, onClose]);
 
@@ -281,10 +344,8 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
 
     if (currency === 'USD') {
       const checkout = (await checkoutRes.json()) as PayPalCheckoutResponse;
-      const approval = checkout.approval_url ? new URL(checkout.approval_url) : null;
-      if (checkout.provider !== 'paypal' || !approval || approval.protocol !== 'https:' ||
-          !['www.paypal.com', 'www.sandbox.paypal.com'].includes(approval.host) ||
-          approval.username || approval.password) {
+      const approval = isSafePayPalApprovalUrl(checkout.approval_url);
+      if (checkout.provider !== 'paypal' || !approval) {
         setError('Invalid PayPal checkout link. Please contact support.');
         setLoadingTier(null);
         return;
@@ -339,7 +400,10 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
           }
 
           const verifyData = (await verifyRes.json()) as RazorpayVerifyResponse;
-          onSuccess(verifyData.credits ?? 0, verifyData.tier ?? tierId);
+          onSuccess(
+            verifyData.ai_explanations_per_month ?? verifyData.credits ?? 0,
+            verifyData.tier ?? tierId,
+          );
           onClose();
         } catch (e) {
           devError('Payment verification failed', e);
@@ -353,9 +417,81 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
     paymentObject.open();
   };
 
+  const handleUpgrade = async (tierId: PaidTierId, token: string) => {
+    const upgradeUrl = `${api.baseURL}/api/subscriptions/upgrade`;
+    const upgradeRes = await fetch(upgradeUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        tier: tierId,
+        plan: billingCycle,
+        currency: billing?.currency ?? currency,
+      }),
+    });
+
+    if (upgradeRes.status === 202) {
+      setNotice('Upgrade request submitted and awaiting confirmation from your payment provider. Please refresh shortly.');
+      void refreshBilling();
+      setLoadingTier(null);
+      return;
+    }
+
+    if (!upgradeRes.ok) {
+      const body = await upgradeRes.text();
+      setError(
+        extractSafeErrorMessageFromBody(
+          upgradeRes.status,
+          body,
+          'Upgrading this subscription requires confirmation with your payment provider. Cancel renewal or contact support to switch plans.',
+        ),
+      );
+      setLoadingTier(null);
+      return;
+    }
+
+    const data = (await upgradeRes.json()) as UpgradeResponse;
+    if (data.approval_url) {
+      const approval = isSafePayPalApprovalUrl(data.approval_url);
+      if (!approval) {
+        setError('Invalid PayPal confirmation link. Please contact support.');
+        setLoadingTier(null);
+        return;
+      }
+      window.location.assign(approval.href);
+      return;
+    }
+
+    if (
+      data.requires_confirmation ||
+      data.status === 'pending' ||
+      data.status === 'requires_confirmation'
+    ) {
+      setNotice(
+        data.message ||
+          'Your upgrade requires confirmation with your payment provider before activating. Please check your email or billing portal.',
+      );
+      void refreshBilling();
+      setLoadingTier(null);
+      return;
+    }
+
+    onSuccess(data.ai_explanations_per_month ?? data.credits ?? 0, data.tier ?? tierId);
+    void refreshBilling();
+    setLoadingTier(null);
+    onClose();
+  };
+
   const handleSelectTier = async (tierId: TierId) => {
     if (tierId === 'free') {
       handleClose();
+      return;
+    }
+
+    const isUpgrade = Boolean(subscribed && TIER_RANK[tierId] > TIER_RANK[currentTier]);
+    if (subscribed && !isUpgrade) {
       return;
     }
 
@@ -369,10 +505,15 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
     setLoadingTier(tierId);
     setUnsupportedCurrency(null);
     setError(null);
+    setNotice(null);
 
     try {
       const token = await user.getIdToken();
-      await handleCheckout(tierId, token);
+      if (isUpgrade) {
+        await handleUpgrade(tierId, token);
+      } else {
+        await handleCheckout(tierId, token);
+      }
     } catch (e) {
       devError('Payment initialisation failed', e);
       setError(networkErrorMessage());
@@ -441,7 +582,10 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
               <button
                 type="button"
                 disabled={isLoading}
-                onClick={() => { setUnsupportedCurrency(null); setCurrency('USD'); }}
+                onClick={() => {
+                  setUnsupportedCurrency(null);
+                  setCurrencyOverride('USD');
+                }}
                 aria-pressed={currency === 'USD'}
                 className={`tuff-pill-btn ${currency === 'USD' ? 'is-active' : ''}`}
               >
@@ -451,12 +595,15 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
               <button
                 type="button"
                 disabled={isLoading}
-                onClick={() => { setUnsupportedCurrency(null); setCurrency('INR'); }}
+                onClick={() => {
+                  setUnsupportedCurrency(null);
+                  setCurrencyOverride('INR');
+                }}
                 aria-pressed={currency === 'INR'}
                 className={`tuff-pill-btn ${currency === 'INR' ? 'is-active' : ''}`}
               >
                 <IndianRupee size={13} aria-hidden="true" />
-                <span>INR (India)</span>
+                <span>INR (Razorpay)</span>
               </button>
             </div>
           </div>
@@ -482,6 +629,11 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
             Razorpay currently cannot start {unsupportedCurrency} subscriptions for Tuff.
           </div>
         )}
+        {notice && (
+          <div className="tuff-pricing-notice" role="status">
+            {notice}
+          </div>
+        )}
         {error && (
           <div className="tuff-pricing-error" role="alert">
             {error}
@@ -491,9 +643,27 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
         <div className="tuff-pricing-grid">
           {TIERS.map((tier) => {
             const isPaid = tier.id !== 'free';
+            const isCurrentTier = Boolean(subscribed && tier.id === currentTier);
+            const isHigherPaidTier = Boolean(
+              isPaid && subscribed && TIER_RANK[tier.id] > TIER_RANK[currentTier],
+            );
+            const isLowerPaidTier = Boolean(
+              isPaid && subscribed && TIER_RANK[tier.id] < TIER_RANK[currentTier],
+            );
             const isSelected = isPaid && selectedTier === tier.id;
             const isBusy = loadingTier === tier.id;
             const price = tier.prices[currency][billingCycle];
+            const buttonLabel = isBusy
+              ? isHigherPaidTier
+                ? 'Upgrading…'
+                : 'Starting Checkout…'
+              : isCurrentTier
+                ? 'Current Plan'
+                : isHigherPaidTier
+                  ? `Upgrade to ${tier.name.split(' ')[0]}`
+                  : isLowerPaidTier
+                    ? 'Current Plan Higher'
+                    : tier.ctaLabel;
 
             return (
               <div
@@ -540,16 +710,20 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
 
                 <button
                   type="button"
-                  disabled={isLoading || (isPaid && Boolean(subscribed))}
+                  disabled={isLoading || (isPaid && Boolean(subscribed) && !isHigherPaidTier)}
                   onClick={(e) => {
                     e.stopPropagation();
                     void handleSelectTier(tier.id);
                   }}
                   className={`tuff-tier-cta ${
-                    tier.recommended ? 'is-primary' : isPaid ? 'is-secondary' : 'is-ghost'
+                    tier.recommended || isHigherPaidTier
+                      ? 'is-primary'
+                      : isPaid
+                        ? 'is-secondary'
+                        : 'is-ghost'
                   }`}
                 >
-                  {isBusy ? 'Starting Checkout…' : tier.ctaLabel}
+                  {buttonLabel}
                 </button>
               </div>
             );
@@ -559,14 +733,13 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
         <div className="tuff-pricing-footer">
           <ShieldCheck size={14} aria-hidden="true" />
           <span>
-            {currency === 'USD' ? 'PayPal' : 'Razorpay'} bills {billingCycle}. Manage renewal here anytime.
+            Auto-renews {billingCycle} via {currency === 'USD' ? 'PayPal' : 'Razorpay'} until
+            cancelled. Cancel or manage renewal anytime here.
           </span>
         </div>
       </div>
 
-      <style
-        dangerouslySetInnerHTML={{
-          __html: `
+      <style>{`
         @keyframes tuffFadeIn {
           from { opacity: 0; }
           to { opacity: 1; }
@@ -691,6 +864,18 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
           background: var(--success-bg);
           padding: 2px 6px;
           border-radius: 9999px;
+        }
+        .tuff-pricing-notice {
+          margin: 0 auto 16px;
+          max-width: 680px;
+          padding: 12px 16px;
+          border-radius: 12px;
+          background: var(--success-bg);
+          border: 1px solid var(--success-border);
+          color: var(--success);
+          font-size: 13px;
+          line-height: 1.5;
+          text-align: center;
         }
         .tuff-pricing-error {
           margin: 0 auto 16px;
@@ -881,9 +1066,7 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
             min-height: 0;
           }
         }
-      `,
-        }}
-      />
+      `}</style>
     </div>
   );
 }

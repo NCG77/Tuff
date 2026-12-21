@@ -3,7 +3,14 @@ import styles from "@/app/src/main_page/page.module.css";
 import { useAuth } from "@/app/context/AuthContext";
 import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
 import { formatTimestamp } from "@/app/lib/format";
-import type { AlertConfig, NotificationChannel, TriggeredAlert } from "@/app/lib/types";
+import {
+  ALERT_RESOURCE_TYPES,
+  type AlertConfig,
+  type NotificationChannel,
+  type ScanSchedule,
+  type TierEntitlements,
+  type TriggeredAlert,
+} from "@/app/lib/types";
 
 const METRIC_LABELS: Record<string, string> = {
   cpu: "CPU utilisation (%)",
@@ -11,14 +18,33 @@ const METRIC_LABELS: Record<string, string> = {
   cur: "Current cost ($)",
 };
 
+const SCHEDULE_REGION_OPTIONS = [
+  "us-east-1",
+  "us-east-2",
+  "us-west-2",
+  "eu-west-1",
+  "eu-central-1",
+  "ap-southeast-1",
+  "ap-south-1",
+];
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 interface AlertsPanelProps {
   alertConfigs: AlertConfig[];
   triggeredAlerts: TriggeredAlert[];
   onAddAlert: (alert: Omit<AlertConfig, "id">) => void;
   onRemoveAlert: (alertId: string) => void;
+  entitlements?: TierEntitlements | null;
+  onUpgradeClick?: () => void;
 }
 
 function maskWebhookUrl(url: string): string {
+  if (!url) return "Configured (hidden)";
+  if (url.includes("@")) {
+    const [local, domain] = url.split("@");
+    return `${local.slice(0, 2)}***@${domain}`;
+  }
   if (url.length <= 44) return url;
   return `${url.slice(0, 28)}…${url.slice(-10)}`;
 }
@@ -28,19 +54,40 @@ export default function AlertsPanel({
   triggeredAlerts,
   onAddAlert,
   onRemoveAlert,
+  entitlements,
+  onUpgradeClick,
 }: AlertsPanelProps) {
   const { user } = useAuth();
   const [showAlertForm, setShowAlertForm] = useState(false);
 
-  // Slack / Discord Drift & Weekly Digest state
+  // Entitlement gates (default open only while profile entitlements haven't loaded yet)
+  const alertsLocked = entitlements?.alerts === false;
+  const notificationsLocked = entitlements?.notifications === false;
+  const schedulesLocked = entitlements?.scheduled_scans === false;
+
+  // Slack / Discord / Email Drift & Weekly Digest state
   const [channels, setChannels] = useState<NotificationChannel[]>([]);
-  const [channelType, setChannelType] = useState<"slack" | "discord">("slack");
+  const [channelType, setChannelType] = useState<"slack" | "discord" | "email">("slack");
   const [webhookUrl, setWebhookUrl] = useState("");
-  const [loadingChannels, setLoadingChannels] = useState(false);
+  const [channelsLoadedFor, setChannelsLoadedFor] = useState<string | null>(null);
   const [savingChannel, setSavingChannel] = useState(false);
   const [sendingDigest, setSendingDigest] = useState(false);
   const [digestError, setDigestError] = useState<string | null>(null);
   const [digestNotice, setDigestNotice] = useState<string | null>(null);
+
+  // Self-serve scheduled scans state
+  const [schedules, setSchedules] = useState<ScanSchedule[]>([]);
+  const [schedulesLoadedFor, setSchedulesLoadedFor] = useState<string | null>(null);
+  const [savingSchedule, setSavingSchedule] = useState(false);
+  const [scheduleCadence, setScheduleCadence] = useState<"daily" | "weekly">("daily");
+  const [scheduleRegions, setScheduleRegions] = useState<string[]>(["us-east-1"]);
+  const [scheduleUseAi, setScheduleUseAi] = useState(false);
+  const [scheduleSendDigest, setScheduleSendDigest] = useState(true);
+  const [scheduleError, setScheduleError] = useState<string | null>(null);
+  const [scheduleNotice, setScheduleNotice] = useState<string | null>(null);
+
+  const loadingChannels = Boolean(user && !notificationsLocked && channelsLoadedFor !== user.uid);
+  const loadingSchedules = Boolean(user && !schedulesLocked && schedulesLoadedFor !== user.uid);
 
   const orderedAlerts = useMemo(
     () =>
@@ -59,8 +106,9 @@ export default function AlertsPanel({
   const [formError, setFormError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!user) return;
+    if (!user || notificationsLocked) return;
     let cancelled = false;
+    const uid = user.uid;
 
     const loadChannels = async () => {
       try {
@@ -80,11 +128,11 @@ export default function AlertsPanel({
           : Array.isArray(data)
             ? data
             : [];
-        setChannels(list);
+        setChannels(list as NotificationChannel[]);
       } catch {
         // Non-fatal on initial load; user can still add channels.
       } finally {
-        if (!cancelled) setLoadingChannels(false);
+        if (!cancelled) setChannelsLoadedFor(uid);
       }
     };
 
@@ -92,14 +140,53 @@ export default function AlertsPanel({
     return () => {
       cancelled = true;
     };
-  }, [user]);
+  }, [user, notificationsLocked]);
+
+  useEffect(() => {
+    if (!user || schedulesLocked) return;
+    let cancelled = false;
+    const uid = user.uid;
+
+    const loadSchedules = async () => {
+      try {
+        const token = await user.getIdToken();
+        if (cancelled) return;
+        const res = await fetch(api.endpoints.schedules, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        if (cancelled) return;
+        const list = Array.isArray(data?.schedules)
+          ? data.schedules
+          : Array.isArray(data)
+            ? data
+            : [];
+        setSchedules(list as ScanSchedule[]);
+      } catch {
+        // Non-fatal on initial load.
+      } finally {
+        if (!cancelled) setSchedulesLoadedFor(uid);
+      }
+    };
+
+    void loadSchedules();
+    return () => {
+      cancelled = true;
+    };
+  }, [user, schedulesLocked]);
 
   const handleAddChannel = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user) return;
 
     const trimmed = webhookUrl.trim();
-    if (!trimmed.startsWith("https://")) {
+    if (channelType === "email") {
+      if (!EMAIL_PATTERN.test(trimmed)) {
+        setDigestError("Enter a valid email address.");
+        return;
+      }
+    } else if (!trimmed.startsWith("https://")) {
       setDigestError("Webhook URL must start with https://");
       return;
     }
@@ -199,6 +286,81 @@ export default function AlertsPanel({
     }
   };
 
+  const toggleScheduleRegion = (region: string) => {
+    setScheduleRegions((prev) => {
+      if (prev.includes(region)) {
+        return prev.length === 1 ? prev : prev.filter((r) => r !== region);
+      }
+      return [...prev, region];
+    });
+  };
+
+  const handleCreateSchedule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || schedulesLocked) return;
+    if (scheduleRegions.length === 0) {
+      setScheduleError("Select at least one AWS region.");
+      return;
+    }
+
+    setSavingSchedule(true);
+    setScheduleError(null);
+    setScheduleNotice(null);
+
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch(api.endpoints.schedules, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          cadence: scheduleCadence,
+          regions: scheduleRegions,
+          use_ai: scheduleUseAi,
+          send_digest: scheduleSendDigest,
+          enabled: true,
+        }),
+      });
+      if (!res.ok) {
+        setScheduleError(await extractErrorMessage(res, "Could not create scan schedule."));
+        return;
+      }
+      const data = await res.json();
+      const created: ScanSchedule = data.schedule || data;
+      setSchedules((prev) => [created, ...prev]);
+      setScheduleNotice(`Scheduled ${scheduleCadence} scan saved.`);
+    } catch {
+      setScheduleError(networkErrorMessage());
+    } finally {
+      setSavingSchedule(false);
+    }
+  };
+
+  const handleDeleteSchedule = async (scheduleId: string | number) => {
+    if (!user) return;
+    const prev = schedules;
+    setSchedules((curr) => curr.filter((s) => s.id !== scheduleId));
+    setScheduleError(null);
+    setScheduleNotice(null);
+
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch(api.endpoints.scheduleById(scheduleId), {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        setSchedules(prev);
+        setScheduleError(await extractErrorMessage(res, "Could not delete scan schedule."));
+      }
+    } catch {
+      setSchedules(prev);
+      setScheduleError(networkErrorMessage());
+    }
+  };
+
   const handleCreateAlert = () => {
     if (!Number.isFinite(newAlert.threshold)) {
       setFormError("Enter a numeric threshold value.");
@@ -232,114 +394,321 @@ export default function AlertsPanel({
       <div className={`${styles.largeCard} ${styles.digestCard}`}>
         <div className={styles.cardHeader}>
           <div>
-            <h3>Slack / Discord Drift &amp; Weekly Digest</h3>
+            <h3>Slack, Discord &amp; Email Drift Digest</h3>
             <p className={styles.digestSubtitle}>
-              Deliver weekly FinOps savings summaries and security drift alerts directly
-              to Slack or Discord webhooks.
+              Deliver weekly FinOps savings summaries and security drift alerts to Slack,
+              Discord webhooks, or email addresses.
             </p>
           </div>
           <button
             type="button"
             onClick={handleSendDigestNow}
-            disabled={sendingDigest || channels.length === 0}
+            disabled={notificationsLocked || sendingDigest || channels.length === 0}
             className={styles.sendDigestBtn}
           >
             {sendingDigest ? "Sending…" : "Send Digest Now"}
           </button>
         </div>
 
-        {digestError && (
-          <p role="alert" className={styles.awsError}>
-            {digestError}
-          </p>
-        )}
-        {digestNotice && (
-          <p role="status" className={styles.awsSuccess}>
-            ✓ {digestNotice}
-          </p>
-        )}
-
-        <form onSubmit={handleAddChannel} className={styles.digestForm}>
-          <div className={styles.formGroup}>
-            <label htmlFor="digest-channel-type">Channel</label>
-            <select
-              id="digest-channel-type"
-              value={channelType}
-              onChange={(e) => setChannelType(e.target.value as "slack" | "discord")}
-              className={styles.formInput}
-            >
-              <option value="slack">Slack Webhook</option>
-              <option value="discord">Discord Webhook</option>
-            </select>
+        {notificationsLocked ? (
+          <div className={`${styles.insightBox} ${styles.insightBoxAccent}`}>
+            <div className={styles.insightLabel}>Paid Plan Feature</div>
+            <p className={styles.insightText}>
+              Slack, Discord, and Email drift digests are available starting on Indie plans.
+            </p>
+            {onUpgradeClick && (
+              <button
+                type="button"
+                onClick={onUpgradeClick}
+                className={styles.upgradeInlineBtn}
+              >
+                Upgrade plan
+              </button>
+            )}
           </div>
+        ) : (
+          <>
+            {digestError && (
+              <p role="alert" className={styles.awsError}>
+                {digestError}
+              </p>
+            )}
+            {digestNotice && (
+              <p role="status" className={styles.awsSuccess}>
+                ✓ {digestNotice}
+              </p>
+            )}
 
-          <div className={styles.formGroup}>
-            <label htmlFor="digest-webhook-url">Webhook URL</label>
-            <input
-              id="digest-webhook-url"
-              type="url"
-              placeholder="https://hooks.slack.com/services/..."
-              value={webhookUrl}
-              onChange={(e) => setWebhookUrl(e.target.value)}
-              required
-              className={styles.formInput}
-            />
-          </div>
-
-          <button
-            type="submit"
-            disabled={savingChannel}
-            className={styles.addAlertBtn}
-          >
-            {savingChannel ? "Adding…" : "+ Add Channel"}
-          </button>
-        </form>
-
-        <div className={styles.channelList}>
-          {loadingChannels ? (
-            <div className={styles.emptyState}>Loading notification channels…</div>
-          ) : channels.length === 0 ? (
-            <div className={styles.emptyState}>
-              No Slack or Discord webhooks configured yet.
-            </div>
-          ) : (
-            channels.map((ch) => (
-              <div key={ch.id} className={styles.channelRow}>
-                <div className={styles.channelInfo}>
-                  <span className={styles.channelBadge}>
-                    {String(ch.channel_type).toUpperCase()}
-                  </span>
-                  <span className={styles.channelUrl} title={ch.webhook_url}>
-                    {maskWebhookUrl(ch.webhook_url)}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => handleDeleteChannel(ch.id)}
-                  className={styles.removeAlertBtn}
-                  aria-label={`Remove ${ch.channel_type} channel`}
+            <form onSubmit={handleAddChannel} className={styles.digestForm}>
+              <div className={styles.formGroup}>
+                <label htmlFor="digest-channel-type">Channel</label>
+                <select
+                  id="digest-channel-type"
+                  value={channelType}
+                  onChange={(e) => {
+                    setChannelType(e.target.value as "slack" | "discord" | "email");
+                    setWebhookUrl("");
+                    setDigestError(null);
+                  }}
+                  className={styles.formInput}
                 >
-                  Remove
-                </button>
+                  <option value="slack">Slack Webhook</option>
+                  <option value="discord">Discord Webhook</option>
+                  <option value="email">Email Digest</option>
+                </select>
               </div>
-            ))
-          )}
+
+              <div className={styles.formGroup}>
+                <label htmlFor="digest-webhook-url">
+                  {channelType === "email" ? "Email Address" : "Webhook URL"}
+                </label>
+                <input
+                  id="digest-webhook-url"
+                  type={channelType === "email" ? "email" : "url"}
+                  placeholder={
+                    channelType === "email"
+                      ? "finops@company.com"
+                      : channelType === "discord"
+                        ? "https://discord.com/api/webhooks/..."
+                        : "https://hooks.slack.com/services/..."
+                  }
+                  value={webhookUrl}
+                  onChange={(e) => setWebhookUrl(e.target.value)}
+                  required
+                  className={styles.formInput}
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={savingChannel}
+                className={styles.addAlertBtn}
+              >
+                {savingChannel ? "Adding…" : "+ Add Channel"}
+              </button>
+            </form>
+
+            <div className={styles.channelList}>
+              {loadingChannels ? (
+                <div className={styles.emptyState}>Loading notification channels…</div>
+              ) : channels.length === 0 ? (
+                <div className={styles.emptyState}>
+                  No Slack, Discord, or email channels configured yet.
+                </div>
+              ) : (
+                channels.map((ch) => {
+                  const preview = ch.webhook_url_preview ?? maskWebhookUrl(ch.webhook_url ?? "");
+                  return (
+                    <div key={ch.id} className={styles.channelRow}>
+                      <div className={styles.channelInfo}>
+                        <span className={styles.channelBadge}>
+                          {String(ch.channel_type).toUpperCase()}
+                        </span>
+                        <span className={styles.channelUrl}>{preview}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteChannel(ch.id)}
+                        className={styles.removeAlertBtn}
+                        aria-label={`Remove ${ch.channel_type} channel`}
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </>
+        )}
+      </div>
+
+      <div className={`${styles.largeCard} ${styles.digestCard}`}>
+        <div className={styles.cardHeader}>
+          <div>
+            <h3>Self-Serve Scheduled Scans</h3>
+            <p className={styles.digestSubtitle}>
+              Run automated daily or weekly scans across selected AWS regions and optionally
+              dispatch drift digests.
+            </p>
+          </div>
+          {schedulesLocked && <span className={styles.badge}>Indie+</span>}
         </div>
+
+        {schedulesLocked ? (
+          <div className={`${styles.insightBox} ${styles.insightBoxAccent}`}>
+            <div className={styles.insightLabel}>Scheduled Automation Locked</div>
+            <p className={styles.insightText}>
+              Self-serve daily and weekly cloud scans require an Indie, Startup, or Agency plan.
+            </p>
+            {onUpgradeClick && (
+              <button
+                type="button"
+                onClick={onUpgradeClick}
+                className={styles.upgradeInlineBtn}
+              >
+                Upgrade plan
+              </button>
+            )}
+          </div>
+        ) : (
+          <>
+            {scheduleError && (
+              <p role="alert" className={styles.awsError}>
+                {scheduleError}
+              </p>
+            )}
+            {scheduleNotice && (
+              <p role="status" className={styles.awsSuccess}>
+                ✓ {scheduleNotice}
+              </p>
+            )}
+
+            <form onSubmit={handleCreateSchedule} className={styles.awsForm}>
+              <div className={styles.awsInlineFields}>
+                <div className={styles.formGroup}>
+                  <label htmlFor="schedule-cadence">Cadence</label>
+                  <select
+                    id="schedule-cadence"
+                    value={scheduleCadence}
+                    onChange={(e) => setScheduleCadence(e.target.value as "daily" | "weekly")}
+                    className={styles.formInput}
+                  >
+                    <option value="daily">Daily</option>
+                    <option value="weekly">Weekly</option>
+                  </select>
+                </div>
+
+                <div className={styles.formGroup}>
+                  <label className={styles.checkboxRow} style={{ marginTop: "1.6rem" }}>
+                    <input
+                      type="checkbox"
+                      checked={scheduleSendDigest}
+                      onChange={(e) => setScheduleSendDigest(e.target.checked)}
+                      className={styles.checkboxInput}
+                    />
+                    <span>Send digest after scan</span>
+                  </label>
+                </div>
+              </div>
+
+              <div className={styles.formGroup}>
+                <span className={styles.awsLabel}>Regions</span>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem" }}>
+                  {SCHEDULE_REGION_OPTIONS.map((r) => {
+                    const checked = scheduleRegions.includes(r);
+                    return (
+                      <label
+                        key={r}
+                        className={styles.checkboxRow}
+                        style={{ margin: 0, paddingRight: "0.5rem" }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleScheduleRegion(r)}
+                          className={styles.checkboxInput}
+                        />
+                        <span>{r}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <label className={styles.checkboxRow}>
+                <input
+                  type="checkbox"
+                  checked={scheduleUseAi}
+                  onChange={(e) => setScheduleUseAi(e.target.checked)}
+                  className={styles.checkboxInput}
+                />
+                <span>Include AI explanations (uses monthly AI quota)</span>
+              </label>
+
+              <button
+                type="submit"
+                disabled={savingSchedule}
+                className={styles.addAlertBtn}
+                style={{ alignSelf: "flex-start" }}
+              >
+                {savingSchedule ? "Saving…" : "+ Save Schedule"}
+              </button>
+            </form>
+
+            <div className={styles.channelList} style={{ marginTop: "1rem" }}>
+              {loadingSchedules ? (
+                <div className={styles.emptyState}>Loading scheduled scans…</div>
+              ) : schedules.length === 0 ? (
+                <div className={styles.emptyState}>No scheduled scans configured yet.</div>
+              ) : (
+                schedules.map((s) => (
+                  <div key={s.id} className={styles.channelRow}>
+                    <div className={styles.channelInfo} style={{ flexWrap: "wrap" }}>
+                      <span className={styles.channelBadge}>
+                        {String(s.cadence).toUpperCase()}
+                      </span>
+                      <span className={styles.channelUrl}>
+                        {(s.regions ?? []).join(", ") || "us-east-1"}
+                        {s.send_digest ? " · digest on" : " · digest off"}
+                        {s.last_status ? ` · last: ${s.last_status}` : ""}
+                        {s.last_run_at ? ` (${formatTimestamp(s.last_run_at)})` : ""}
+                      </span>
+                      {s.last_error && (
+                        <span className={styles.awsError} style={{ width: "100%", margin: "0.2rem 0 0" }}>
+                          Last error: {s.last_error}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteSchedule(s.id)}
+                      className={styles.removeAlertBtn}
+                      aria-label={`Delete ${s.cadence} schedule`}
+                    >
+                      Delete
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </>
+        )}
       </div>
 
       <div className={`${styles.largeCard} ${styles.alertConfigCard}`}>
         <div className={styles.cardHeader}>
           <h3>Configure Alerts</h3>
-          <button
-            type="button"
-            className={styles.addAlertBtn}
-            onClick={() => setShowAlertForm(!showAlertForm)}
-          >
-            {showAlertForm ? "✕ Close" : "+ Add Alert"}
-          </button>
+          {!alertsLocked && (
+            <button
+              type="button"
+              className={styles.addAlertBtn}
+              onClick={() => setShowAlertForm(!showAlertForm)}
+            >
+              {showAlertForm ? "✕ Close" : "+ Add Alert"}
+            </button>
+          )}
         </div>
 
-        {showAlertForm && (
+        {alertsLocked ? (
+          <div className={styles.insightBox} style={{ marginTop: "0.75rem" }}>
+            <strong>Indie+ Feature:</strong> Custom threshold alerts automatically evaluate your
+            findings and route breaches to Slack, Discord, or Email.
+            {onUpgradeClick && (
+              <div style={{ marginTop: "0.65rem" }}>
+                <button
+                  type="button"
+                  className={styles.createAlertBtn}
+                  onClick={onUpgradeClick}
+                >
+                  Upgrade plan
+                </button>
+              </div>
+            )}
+          </div>
+        ) : (
+          <>
+            {showAlertForm && (
           <div className={styles.alertForm}>
             <div className={styles.formGroup}>
               <label>Resource Type</label>
@@ -353,16 +722,11 @@ export default function AlertsPanel({
                 }
                 className={styles.formInput}
               >
-                <option value="EC2">EC2 Instances</option>
-                <option value="Volume">EBS Volumes</option>
-                <option value="S3">S3 Buckets</option>
-                <option value="RDS">RDS Databases</option>
-                <option value="VPC">VPCs</option>
-                <option value="NAT">NAT Gateways</option>
-                <option value="Elastic IP">Elastic IPs</option>
-                <option value="Snapshot">Aged Snapshots</option>
-                <option value="Load Balancer">Load Balancers</option>
-                <option value="Log">CloudWatch Logs</option>
+                {ALERT_RESOURCE_TYPES.map((rt) => (
+                  <option key={rt.value} value={rt.value}>
+                    {rt.label}
+                  </option>
+                ))}
               </select>
             </div>
 
@@ -428,6 +792,8 @@ export default function AlertsPanel({
               Create Alert
             </button>
           </div>
+        )}
+          </>
         )}
 
         <div className={styles.alertConfigList}>

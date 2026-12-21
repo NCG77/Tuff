@@ -202,7 +202,7 @@ nav.nav-bar.nav-scrolled .hamburger span {
   flex-direction: column;
   justify-content: space-between;
   padding: 128px 52px 56px;
-  background-image: url("/main_background.jpg");
+  background-image: url("/main_background.webp");
   background-size: cover;
   background-position: center;
   background-attachment: fixed;

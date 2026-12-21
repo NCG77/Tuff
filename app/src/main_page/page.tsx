@@ -1,17 +1,35 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import { useAuth } from "../../context/AuthContext";
-import AwsConnectForm from "@/app/components/AwsConnectForm";
 import StatsPanel from "@/app/components/StatsPanel";
 import ResourceScanner from "@/app/components/ResourceScanner";
-import LogsPanel from "@/app/components/LogsPanel";
-import AlertsPanel from "@/app/components/AlertsPanel";
 import FindingsPanel from "@/app/components/FindingsPanel";
-import PricingModal from "@/app/components/PricingModal";
-import HelpPanel from "@/app/components/HelpPanel";
 import ThemeToggle from "@/app/components/ThemeToggle";
+
+const LazyLoadingFallback = () => (
+  <div className={styles.emptyState} role="status" aria-live="polite">
+    Loading panel…
+  </div>
+);
+
+const AwsConnectForm = dynamic(() => import("@/app/components/AwsConnectForm"), {
+  loading: LazyLoadingFallback,
+});
+const LogsPanel = dynamic(() => import("@/app/components/LogsPanel"), {
+  loading: LazyLoadingFallback,
+});
+const AlertsPanel = dynamic(() => import("@/app/components/AlertsPanel"), {
+  loading: LazyLoadingFallback,
+});
+const HelpPanel = dynamic(() => import("@/app/components/HelpPanel"), {
+  loading: LazyLoadingFallback,
+});
+const PricingModal = dynamic(() => import("@/app/components/PricingModal"), {
+  ssr: false,
+});
 import {
   Home,
   BarChart3,
@@ -25,6 +43,12 @@ import {
   X,
 } from "lucide-react";
 import { api, devLog, devError, extractErrorMessage, extractSafeErrorMessageFromBody, networkErrorMessage, isTuffCreditsExhausted, parseErrorDetail } from "@/app/lib/config";
+import {
+  COLD_START_HINT_MS,
+  fetchWithTimeout,
+  getFriendlyFetchErrorMessage,
+  isColdStartLikely,
+} from "@/app/lib/fetch";
 import {
   getDevSessionKeys,
   getPreferredRegion,
@@ -41,7 +65,10 @@ import type {
   ActionRecord,
   AlertConfig,
   DashboardTab,
+  DryRunArtifact,
   Finding,
+  InfrastructureLogItem,
+  RemediationJob,
   ScanDriftSummary,
   TierEntitlements,
   TriggeredAlert,
@@ -66,14 +93,65 @@ type ProfileSlice = {
 type AlertsSlice = { configs: AlertConfig[]; triggered: TriggeredAlert[] };
 type LogsSlice = ActionRecord[];
 
-function mapActionLogs(logs: Array<Record<string, string>> | undefined): ActionRecord[] {
+function mapActionLogs(logs: Array<Record<string, unknown>> | undefined): ActionRecord[] {
   return (logs ?? []).map((log) => ({
-    id: log.id,
-    resourceId: log.resource_id,
-    action: log.action,
-    type: log.type,
-    timestamp: log.timestamp,
+    id: String(log.id ?? ""),
+    resourceId: String(log.resource_id ?? ""),
+    action: String(log.action ?? ""),
+    type: String(log.type ?? ""),
+    timestamp: String(log.timestamp ?? ""),
+    reason: log.reason ? String(log.reason) : null,
+    expires_at: log.expires_at ? String(log.expires_at) : null,
+    connection_id:
+      typeof log.connection_id === "number" || typeof log.connection_id === "string"
+        ? log.connection_id
+        : null,
+    role_arn: log.role_arn ? String(log.role_arn) : null,
   }));
+}
+
+function normalizePersistedFindings(raw: unknown): Finding[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
+    .map((item, idx) => {
+      const id = String(item.id ?? item.resource_id ?? `finding-${idx}`);
+      const type = String(item.type ?? item.issue ?? item.res_type ?? "AWS Finding");
+      const region = String(item.region ?? "us-east-1");
+      const rawCost = item.cur ?? item.cost ?? item.estimated_monthly_cost;
+      const rawSave = item.save ?? item.estimated_monthly_savings ?? item.estimated_savings;
+      const cur =
+        typeof rawCost === "number"
+          ? `${formatCurrency(rawCost)}/mo`
+          : typeof rawCost === "string" && rawCost.trim()
+            ? rawCost
+            : "$0.00/mo";
+      const save =
+        typeof rawSave === "number"
+          ? `${formatCurrency(rawSave)}/mo`
+          : typeof rawSave === "string" && rawSave.trim()
+            ? rawSave
+            : "$0.00/mo";
+      const rawCpu = item.cpu;
+      const cpu =
+        typeof rawCpu === "string" && rawCpu.trim()
+          ? rawCpu
+          : typeof rawCpu === "number"
+            ? `${rawCpu}%`
+            : "N/A";
+      const uid = String(item.uid ?? `${id}:${type}:${region}:${idx}`);
+      return {
+        ...item,
+        uid,
+        id,
+        type,
+        inst: String(item.inst ?? item.res_type ?? item.resource_type ?? type),
+        region,
+        cur,
+        save,
+        cpu,
+      } as Finding;
+    });
 }
 
 function mapTriggeredAlerts(
@@ -118,7 +196,7 @@ function defaultActionFor(finding: Finding): string {
   if (lower.includes("log")) return "set_log_retention";
   if (lower.includes("elastic ip") || lower.includes("elastic_ip")) return "release_eip";
   if (lower.includes("nat")) return "delete_nat_gateway";
-  if (lower.includes("snapshot")) return "delete_snapshot";
+  if (lower.includes("snapshot")) return "manual_review";
   if (type.includes("Volume")) return "delete_volume";
   if (type.includes("S3")) return "secure_s3";
   if (type.includes("Scaling")) return "scale_instance";
@@ -133,6 +211,9 @@ function defaultActionFor(finding: Finding): string {
 function matchesResourceCategory(findingType: string, category: string): boolean {
   const lowerType = findingType.toLowerCase();
   const lowerCat = category.toLowerCase();
+  if (lowerCat === "ebs" || lowerCat === "volume") {
+    return lowerType.includes("volume") || lowerType.includes("ebs") || lowerType.includes("gp2");
+  }
   if (lowerCat === "eip") {
     return (
       lowerType.includes("elastic ip") ||
@@ -140,24 +221,33 @@ function matchesResourceCategory(findingType: string, category: string): boolean
       lowerType.includes("eip")
     );
   }
-  if (lowerCat === "log_group") {
+  if (lowerCat === "snapshots" || lowerCat === "snapshot") {
+    return lowerType.includes("snapshot");
+  }
+  if (lowerCat === "logs" || lowerCat === "log_group") {
     return (
       lowerType.includes("log_group") ||
       lowerType.includes("log retention") ||
-      lowerType.includes("cloudwatch")
+      lowerType.includes("cloudwatch") ||
+      lowerType.includes("log group")
     );
   }
-  if (lowerCat === "load_balancer") {
-    return lowerType.includes("load_balancer") || lowerType.includes("load balancer");
+  if (lowerCat === "elb" || lowerCat === "load_balancer") {
+    return (
+      lowerType.includes("load_balancer") ||
+      lowerType.includes("load balancer") ||
+      lowerType.includes("alb") ||
+      lowerType.includes("nlb")
+    );
   }
-  if (lowerCat === "security_group") {
+  if (lowerCat === "sg" || lowerCat === "security_group") {
     return (
       lowerType.includes("security_group") ||
       lowerType.includes("security group") ||
       lowerType.includes("sg ingress")
     );
   }
-  if (lowerCat === "ai_endpoint") {
+  if (lowerCat === "ai" || lowerCat === "ai_endpoint") {
     return (
       lowerType.includes("ai_endpoint") ||
       lowerType.includes("ai endpoint") ||
@@ -197,12 +287,20 @@ export default function MainPage() {
   const [alertConfigs, setAlertConfigs] = useState<AlertConfig[]>([]);
   const [triggeredAlerts, setTriggeredAlerts] = useState<TriggeredAlert[]>([]);
   const [pendingAlerts, setPendingAlerts] = useState<TriggeredAlert[]>([]);
+  const [dryRunArtifacts, setDryRunArtifacts] = useState<Record<string, DryRunArtifact>>({});
+  const [activeJobs, setActiveJobs] = useState<Record<string, RemediationJob>>({});
+  const [isColdStarting, setIsColdStarting] = useState(false);
 
   // Bumped to force a profile refresh after checkout (bypasses session cache).
   const [profileVersion, setProfileVersion] = useState(0);
   const [alertsLoadedFor, setAlertsLoadedFor] = useState<string | null>(null);
   const [logsLoadedFor, setLogsLoadedFor] = useState<string | null>(null);
+  const [latestScanLoadedFor, setLatestScanLoadedFor] = useState<string | null>(null);
+  const [scanSeq, setScanSeq] = useState(0);
   const notifiedAlertIds = useRef(new Set<string>());
+  const alertWorkerRef = useRef<Worker | null>(null);
+  const jobTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  const lastServerEvalKeyRef = useRef<string>("");
 
   useEffect(() => {
     if (!loading && !user) router.replace("/src/login_page");
@@ -280,16 +378,26 @@ export default function MainPage() {
       const token = await user.getIdToken();
       if (cancelled) return;
 
-      try {
-        const res = await fetch(`${api.endpoints.meBootstrap}?include=profile`, {
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-        }).catch(() => null);
-        if (cancelled) return;
+      const startedAt = Date.now();
+      const wakeTimer = setTimeout(() => {
+        if (!cancelled) setIsColdStarting(true);
+      }, COLD_START_HINT_MS);
 
-        if (res?.ok) {
+      try {
+        const res = await fetchWithTimeout(
+          `${api.endpoints.meBootstrap}?include=profile`,
+          {
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${token}`,
+            },
+          },
+          45_000,
+        );
+        if (cancelled) return;
+        setIsColdStarting(false);
+
+        if (res.ok) {
           const data = await res.json();
           if (cancelled) return;
           const tierValue = data.profile?.tier ?? "free";
@@ -317,7 +425,7 @@ export default function MainPage() {
           if (typeof data.timing_ms === "number") {
             devLog(`bootstrap profile ${data.timing_ms}ms`);
           }
-        } else if (res) {
+        } else {
           setError(
             await extractErrorMessage(
               res,
@@ -326,7 +434,14 @@ export default function MainPage() {
           );
         }
       } catch (err) {
-        if (!cancelled) devError("Failed to load profile:", err);
+        if (!cancelled) {
+          const elapsed = Date.now() - startedAt;
+          setIsColdStarting(isColdStartLikely(err, elapsed));
+          setError(getFriendlyFetchErrorMessage(err, elapsed));
+          devError("Failed to load profile:", err);
+        }
+      } finally {
+        clearTimeout(wakeTimer);
       }
     };
 
@@ -483,45 +598,140 @@ export default function MainPage() {
     dismissedRef.current = dismissed;
   }, [dismissed]);
 
-  // Evaluate alerts when the findings or the thresholds change -- deliberately
-  // not when a row is dismissed, which used to re-post to the backend and add
-  // duplicate history rows on every click.
+  // Load the most recent completed/partial scan on mount so refreshing preserves findings.
   useEffect(() => {
-    if (alertConfigs.length === 0 || findings.length === 0) return;
+    if (!user) return;
+    if (latestScanLoadedFor === user.uid) return;
+    let cancelled = false;
+    const uid = user.uid;
 
-    const worker = new Worker(new URL("../../workers/alertWorker.ts", import.meta.url));
-
-    worker.onmessage = (event) => {
-      const newAlerts: TriggeredAlert[] = event.data ?? [];
-      setPendingAlerts(newAlerts);
-
-      newAlerts.forEach((alert) => {
-        const key = String(alert.id);
-        if (notifiedAlertIds.current.has(key)) return;
-        notifiedAlertIds.current.add(key);
-
-        if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
-          new Notification("Tuff alert triggered", {
-            body: `${alert.resourceId} (${alert.resourceType}) crossed your ${alert.metric} threshold.`,
-            icon: "/favicon.ico",
-          });
+    const loadLatestScan = async () => {
+      try {
+        const token = await user.getIdToken();
+        if (cancelled) return;
+        const listRes = await fetchWithTimeout(`${api.endpoints.infrastructureLogs}?limit=5`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!listRes.ok || cancelled) {
+          if (!cancelled) setLatestScanLoadedFor(uid);
+          return;
         }
-      });
+        const listData = await listRes.json();
+        const logs: InfrastructureLogItem[] = Array.isArray(listData?.logs) ? listData.logs : [];
+        const latest = logs.find((l) => l.status === "completed" || l.status === "partial");
+        if (!latest?.scan_id || cancelled) {
+          if (!cancelled) setLatestScanLoadedFor(uid);
+          return;
+        }
+
+        const detailRes = await fetchWithTimeout(
+          `${api.endpoints.infrastructureLogs}/${encodeURIComponent(latest.scan_id)}`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+          },
+        );
+        if (!detailRes.ok || cancelled) {
+          if (!cancelled) setLatestScanLoadedFor(uid);
+          return;
+        }
+        const detailData = await detailRes.json();
+        if (cancelled) return;
+        const restored = normalizePersistedFindings(detailData?.scan?.findings);
+        if (restored.length > 0) {
+          setFindings((prev) => (prev.length > 0 ? prev : restored));
+        }
+        setLatestScanLoadedFor(uid);
+      } catch (err) {
+        if (!cancelled) {
+          devLog("Failed to restore latest scan:", err);
+          setLatestScanLoadedFor(uid);
+        }
+      }
     };
 
-    worker.postMessage({
+    void loadLatestScan();
+    return () => {
+      cancelled = true;
+    };
+  }, [user, latestScanLoadedFor]);
+
+  // Cleanup any active job polling timers on unmount.
+  useEffect(() => {
+    const timers = jobTimersRef.current;
+    return () => {
+      timers.forEach((id) => clearTimeout(id));
+      timers.clear();
+    };
+  }, []);
+
+  // Persistent alertWorker lifecycle (single worker ref + error handler + unmount cleanup).
+  useEffect(() => {
+    return () => {
+      alertWorkerRef.current?.terminate();
+      alertWorkerRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (alertConfigs.length === 0 || findings.length === 0) {
+      return;
+    }
+
+    if (!alertWorkerRef.current) {
+      try {
+        const worker = new Worker(new URL("../../workers/alertWorker.ts", import.meta.url));
+        worker.onmessage = (event) => {
+          const newAlerts: TriggeredAlert[] = event.data ?? [];
+          setPendingAlerts(newAlerts);
+
+          newAlerts.forEach((alert) => {
+            const key = String(alert.id);
+            if (notifiedAlertIds.current.has(key)) return;
+            notifiedAlertIds.current.add(key);
+
+            if (
+              typeof window !== "undefined" &&
+              "Notification" in window &&
+              Notification.permission === "granted"
+            ) {
+              new Notification("Tuff alert triggered", {
+                body: `${alert.resourceId} (${alert.resourceType}) crossed your ${alert.metric} threshold.`,
+                icon: "/favicon.ico",
+              });
+            }
+          });
+        };
+        worker.onerror = (err) => {
+          devLog("alertWorker error:", err.message);
+        };
+        alertWorkerRef.current = worker;
+      } catch (err) {
+        devLog("Failed to start alertWorker:", err);
+        return;
+      }
+    }
+
+    alertWorkerRef.current.postMessage({
       alertConfigs,
       findings,
       dismissedList: Array.from(dismissedRef.current),
     });
+  }, [findings, alertConfigs]);
+
+  // Server-side alert evaluation runs once per new scan + config fingerprint to avoid duplicates.
+  useEffect(() => {
+    if (!user || alertConfigs.length === 0 || findings.length === 0) return;
+    if (entitlements?.alerts === false) return;
+
+    const evalKey = `${scanSeq}:${findings.length}:${alertConfigs.map((c) => c.id).sort().join(",")}`;
+    if (lastServerEvalKeyRef.current === evalKey) return;
+    lastServerEvalKeyRef.current = evalKey;
 
     const evaluateOnServer = async () => {
       const headers = await authHeaders();
       if (!headers) return;
       try {
-        // Only the findings are sent: the backend reads the thresholds from the
-        // database so a client cannot evaluate against someone else's alerts.
-        const res = await fetch(api.endpoints.alertsEvaluate, {
+        const res = await fetchWithTimeout(api.endpoints.alertsEvaluate, {
           method: "POST",
           headers,
           body: JSON.stringify({ findings }),
@@ -536,10 +746,8 @@ export default function MainPage() {
         devLog("Backend alert evaluation unavailable:", err);
       }
     };
-    evaluateOnServer();
-
-    return () => worker.terminate();
-  }, [findings, alertConfigs, authHeaders]);
+    void evaluateOnServer();
+  }, [user, scanSeq, findings, alertConfigs, entitlements?.alerts, authHeaders]);
 
   useEffect(() => {
     if (!notice) return;
@@ -549,7 +757,9 @@ export default function MainPage() {
 
   const [driftVersion, setDriftVersion] = useState(0);
   useEffect(() => {
-    if (!user) return;
+    if (!user || entitlements?.drift_history !== true) {
+      return;
+    }
     let cancelled = false;
 
     const loadInitialDrift = async () => {
@@ -578,7 +788,7 @@ export default function MainPage() {
     return () => {
       cancelled = true;
     };
-  }, [user, driftVersion]);
+  }, [user, driftVersion, entitlements?.drift_history]);
 
   const handleConnectionChange = useCallback(
     (nextCount?: number) => {
@@ -606,6 +816,7 @@ export default function MainPage() {
   const handleScanSuccess = useCallback(
     (liveData: Finding[], meta?: { region: string; roleArn?: string; useAi?: boolean }) => {
       setFindings(liveData);
+      setScanSeq((prev) => prev + 1);
       if (meta?.region) setPreferredRegion(meta.region);
       if (typeof meta?.useAi === "boolean") setUseAi(meta.useAi);
       setApproved(new Set());
@@ -624,14 +835,99 @@ export default function MainPage() {
     [],
   );
 
+  const pollRemediationJob = useCallback(
+    (uid: string, jobId: string, targetFinding: Finding) => {
+      const scheduleNext = (attempt: number) => {
+        if (attempt >= 30) {
+          setActiveJobs((prev) => {
+            const next = { ...prev };
+            delete next[uid];
+            return next;
+          });
+          setApproved((prev) => {
+            const next = new Set(prev);
+            next.delete(uid);
+            return next;
+          });
+          setError(`Job ${jobId} is still running in the background. Check Remediation Audit in Logs.`);
+          return;
+        }
+
+        const timer = setTimeout(async () => {
+          jobTimersRef.current.delete(timer);
+          const headers = await authHeaders();
+          if (!headers) return;
+
+          try {
+            const res = await fetchWithTimeout(api.endpoints.executeJob(jobId), {
+              headers,
+            });
+            if (!res.ok) {
+              setError(await extractErrorMessage(res, "Could not check remediation job status."));
+              return;
+            }
+            const job = (await res.json()) as RemediationJob;
+            const status = String(job.status || "").toLowerCase();
+
+            if (status === "completed" || status === "succeeded" || status === "done") {
+              setActiveJobs((prev) => {
+                const next = { ...prev };
+                delete next[uid];
+                return next;
+              });
+              setNotice(job.message || `Resize job completed for ${targetFinding.id}.`);
+              setDismissed((prev) => new Set(prev).add(uid));
+              setSelectedFinding((prev) => (prev?.uid === uid ? null : prev));
+              return;
+            }
+
+            if (status === "failed" || status === "error") {
+              setActiveJobs((prev) => {
+                const next = { ...prev };
+                delete next[uid];
+                return next;
+              });
+              setApproved((prev) => {
+                const next = new Set(prev);
+                next.delete(uid);
+                return next;
+              });
+              setError(job.message || `Remediation job failed for ${targetFinding.id}.`);
+              return;
+            }
+
+            setActiveJobs((prev) => ({ ...prev, [uid]: { ...job, job_id: jobId } }));
+            scheduleNext(attempt + 1);
+          } catch (err) {
+            devLog("Job polling error:", err);
+            scheduleNext(attempt + 1);
+          }
+        }, 3000);
+
+        jobTimersRef.current.add(timer);
+      };
+
+      scheduleNext(0);
+    },
+    [authHeaders],
+  );
+
   const handleApprove = async (
     uid: string,
     actionTypeOverride?: string,
     targetTypeOverride?: string,
     dryRun?: boolean,
+    confirmationToken?: string,
+    confirmResourceId?: string,
   ) => {
     const targetFinding = findings.find((f) => f.uid === uid);
     if (!targetFinding) return;
+
+    const actionType = actionTypeOverride || defaultActionFor(targetFinding);
+    if (actionType === "manual_review") {
+      setError("Snapshots require manual review before deletion to protect AMI/backup dependencies.");
+      return;
+    }
 
     if (
       !actionTypeOverride &&
@@ -665,7 +961,6 @@ export default function MainPage() {
         };
     const defaultRegion = conn?.region || devKeys?.region || getPreferredRegion();
 
-    const actionType = actionTypeOverride || defaultActionFor(targetFinding);
     setError(null);
     setApproved((prev) => new Set(prev).add(uid));
 
@@ -677,7 +972,7 @@ export default function MainPage() {
       });
 
     try {
-      const response = await fetch(api.endpoints.execute, {
+      const response = await fetchWithTimeout(api.endpoints.execute, {
         method: "POST",
         headers,
         body: JSON.stringify({
@@ -693,6 +988,8 @@ export default function MainPage() {
               ? targetTypeOverride || targetFinding.metrics?.suggested_type || "t3.micro"
               : undefined,
           dry_run: Boolean(dryRun),
+          confirmation_token: dryRun ? undefined : confirmationToken,
+          confirm_resource_id: dryRun ? undefined : confirmResourceId,
         }),
       });
 
@@ -705,11 +1002,42 @@ export default function MainPage() {
       const result = await response.json();
       if (dryRun) {
         revertApproval();
+        const cliCmd = result.cli_command ?? result.artifacts?.cli_command;
+        const tfDiff = result.terraform_diff ?? result.artifacts?.terraform_diff;
+        setDryRunArtifacts((prev) => ({
+          ...prev,
+          [uid]: {
+            uid,
+            resourceId: targetFinding.id,
+            actionType,
+            message: result.message || "Dry-run preview succeeded (no AWS changes applied).",
+            cli_command: typeof cliCmd === "string" ? cliCmd : undefined,
+            terraform_diff: typeof tfDiff === "string" ? tfDiff : undefined,
+            timestamp: new Date().toISOString(),
+          },
+        }));
         setNotice(
           result.message
             ? `Dry-run preview: ${result.message}`
             : "Dry-run preview succeeded (no AWS changes applied).",
         );
+        return;
+      }
+
+      if (response.status === 202 && result.job_id) {
+        const jobId = String(result.job_id);
+        setActiveJobs((prev) => ({
+          ...prev,
+          [uid]: {
+            job_id: jobId,
+            status: String(result.status || "stopping"),
+            message: result.message,
+            resource_id: targetFinding.id,
+            action_type: actionType,
+          },
+        }));
+        setNotice(result.message || `Resize job ${jobId} started — polling progress…`);
+        pollRemediationJob(uid, jobId, targetFinding);
         return;
       }
 
@@ -751,7 +1079,11 @@ export default function MainPage() {
     }
   };
 
-  const handleScanResourceType = async (resourceType: string, regionOverride?: string) => {
+  const handleScanResourceType = async (
+    resourceType: string,
+    regionOverride?: string,
+    useAiOverride?: boolean,
+  ) => {
     const headers = await authHeaders();
     if (!headers || !user) {
       setError("Your session expired. Please sign in again.");
@@ -778,17 +1110,28 @@ export default function MainPage() {
 
     const targetRegion =
       regionOverride || conn?.region || devKeys?.region || getPreferredRegion();
+    const effectiveUseAi = typeof useAiOverride === "boolean" ? useAiOverride : useAi;
+    const services = resourceType === "all" ? undefined : [resourceType];
+
+    const startedAt = Date.now();
+    const wakeTimer = setTimeout(() => setIsColdStarting(true), COLD_START_HINT_MS);
 
     try {
-      const response = await fetch(api.endpoints.analyze, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          ...awsAuthPayload,
-          region: targetRegion,
-          use_ai: useAi,
-        }),
-      });
+      const response = await fetchWithTimeout(
+        api.endpoints.analyze,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            ...awsAuthPayload,
+            region: targetRegion,
+            use_ai: effectiveUseAi,
+            ...(services ? { services } : {}),
+          }),
+        },
+        120_000,
+      );
+      setIsColdStarting(false);
 
       if (!response.ok) {
         const bodyText = await response.text();
@@ -827,23 +1170,24 @@ export default function MainPage() {
 
       const all: Finding[] = data.data;
       if (resourceType === "all") {
-        handleScanSuccess(all, { region: targetRegion, useAi });
+        handleScanSuccess(all, { region: targetRegion, useAi: effectiveUseAi });
         return;
       }
 
       const filtered = all.filter((f) => matchesResourceCategory(f.type, resourceType));
-      handleScanSuccess(filtered, { region: targetRegion, useAi });
+      handleScanSuccess(filtered, { region: targetRegion, useAi: effectiveUseAi });
       if (filtered.length === 0 && all.length > 0) {
-        // Previously the full result set was substituted here, which silently
-        // showed unrelated resources under a specific resource filter.
         setNotice(
           `No ${resourceType} findings. Tuff found ${all.length} finding(s) in other resource types — switch to "All Resources" to see them.`,
         );
       }
     } catch (err) {
+      const elapsed = Date.now() - startedAt;
+      setIsColdStarting(isColdStartLikely(err, elapsed));
       devError("Scan request failed", err);
-      setError(networkErrorMessage());
+      setError(getFriendlyFetchErrorMessage(err, elapsed, networkErrorMessage()));
     } finally {
+      clearTimeout(wakeTimer);
       setScanningResource(null);
     }
   };
@@ -1132,6 +1476,20 @@ export default function MainPage() {
           </div>
         </div>
 
+        {isColdStarting && (
+          <div className={styles.noticeBanner} role="status" aria-live="polite">
+            <span>Waking up server… this can take a few seconds on first load.</span>
+            <button
+              type="button"
+              onClick={() => setIsColdStarting(false)}
+              aria-label="Dismiss wake-up banner"
+              className={styles.noticeClose}
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
         {error && (
           <div className={styles.errorBanner} role="alert">
             <div className={styles.errorContent}>
@@ -1176,14 +1534,15 @@ export default function MainPage() {
         {tier === "free" && totalSavings > 0 && (
           <div className={styles.upgradeNudgeBanner} role="region" aria-label="Plan upgrade suggestion">
             <p className={styles.upgradeNudgeText}>
-              Tuff detected {formatCurrency(totalSavings)}/mo in cloud waste — upgrade to Indie ($19/mo) for continuous Slack/Discord drift alerts and 3 AWS accounts.
+              Tuff detected {formatCurrency(totalSavings)}/mo in cloud waste — upgrade your plan for
+              scheduled scans, continuous drift alerts, and additional AWS accounts.
             </p>
             <button
               type="button"
               onClick={() => setIsPricingModalOpen(true)}
               className={styles.upgradeNudgeBtn}
             >
-              Upgrade
+              View Plans
             </button>
           </div>
         )}
@@ -1191,6 +1550,8 @@ export default function MainPage() {
         {activeTab === "cost" && !costTabScanned && (
           <ResourceScanner
             scanningResource={scanningResource}
+            useAi={useAi}
+            onToggleUseAi={setUseAi}
             onScanResourceType={handleScanResourceType}
           />
         )}
@@ -1220,6 +1581,9 @@ export default function MainPage() {
               maxAccounts={entitlements?.max_aws_accounts}
               awsAccountsCount={awsAccountsCount}
               onConnectionChange={handleConnectionChange}
+              entitlements={entitlements}
+              useAi={useAi}
+              onToggleUseAi={setUseAi}
             />
           </div>
         )}
@@ -1235,6 +1599,8 @@ export default function MainPage() {
               triggeredAlerts={visibleAlerts}
               onAddAlert={handleAddAlert}
               onRemoveAlert={handleRemoveAlert}
+              entitlements={entitlements}
+              onUpgradeClick={() => setIsPricingModalOpen(true)}
             />
           ) : (
             (activeTab !== "cost" || costTabScanned) && (
@@ -1250,7 +1616,28 @@ export default function MainPage() {
                 setActiveTab={setActiveTab}
                 onScanAgain={() => setCostTabScanned(false)}
                 onUpgradeClick={() => setIsPricingModalOpen(true)}
-                driftSummary={driftSummary}
+                driftSummary={entitlements?.drift_history === true ? driftSummary : null}
+                entitlements={entitlements}
+                defaultAccountAlias={loadAwsConnection(user.uid)?.accountAlias}
+                dryRunArtifacts={dryRunArtifacts}
+                activeJobs={activeJobs}
+                defaultActionForFinding={defaultActionFor}
+                onDriftItemSnoozed={({ resourceId, resourceType, action, reason, expiresAt }) => {
+                  setActionHistory((prev) => [
+                    {
+                      id: `local-${Date.now()}`,
+                      resourceId,
+                      action,
+                      type: resourceType,
+                      timestamp: new Date().toISOString(),
+                      reason: reason ?? null,
+                      expires_at: action === "Snoozed" ? expiresAt : null,
+                    },
+                    ...prev,
+                  ]);
+                  setLogsLoadedFor(null);
+                  setNotice(`${action} ${resourceId}.`);
+                }}
               />
             )
           )}

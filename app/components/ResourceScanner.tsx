@@ -4,40 +4,69 @@ import { getPreferredRegion, setPreferredRegion } from "@/app/lib/credentials";
 
 interface ResourceScannerProps {
   scanningResource: string | null;
-  onScanResourceType: (resourceType: string, regionOverride?: string) => void;
+  useAi?: boolean;
+  onToggleUseAi?: (nextUseAi: boolean) => void;
+  onScanResourceType: (
+    resourceType: string,
+    regionOverride?: string,
+    useAiOverride?: boolean,
+  ) => void;
 }
 
+/** Canonical scanner keys match `backend/aws_engine.py` `SCANNER_GROUPS`. */
 const RESOURCE_TYPES = [
   { id: "ec2", title: "EC2 Instances", desc: "Find idle or underutilized instances" },
-  { id: "volume", title: "EBS Volumes", desc: "Detect unattached or unused volumes" },
-  { id: "s3", title: "S3 Buckets", desc: "Identify misconfigured or public buckets" },
+  { id: "ebs", title: "EBS Volumes", desc: "Detect unattached volumes & gp2→gp3 upgrades" },
+  { id: "s3", title: "S3 Buckets", desc: "Identify public, unencrypted, or unversioned buckets" },
   { id: "vpc", title: "VPCs", desc: "Find unused VPCs and resources" },
   { id: "rds", title: "RDS Databases", desc: "Detect idle database instances" },
   { id: "nat", title: "NAT Gateways", desc: "Spot idle or zero-traffic NAT Gateways" },
   { id: "eip", title: "Elastic IPs", desc: "Release unattached Elastic IP addresses" },
-  { id: "snapshot", title: "Aged Snapshots", desc: "Flag EBS snapshots older than 90 days" },
-  { id: "load_balancer", title: "Load Balancers", desc: "Detect idle ALB/NLB endpoints" },
-  { id: "log_group", title: "CloudWatch Logs", desc: "Find log groups with unbounded retention" },
-  { id: "security_group", title: "Security Groups", desc: "Detect public 0.0.0.0/0 ingress rules" },
-  { id: "ai_endpoint", title: "AI Endpoints", desc: "Spot idle SageMaker & Bedrock endpoints" },
+  { id: "snapshots", title: "Aged Snapshots", desc: "Flag EBS snapshots older than 90 days" },
+  { id: "elb", title: "Load Balancers", desc: "Detect idle ALB/NLB endpoints" },
+  { id: "logs", title: "CloudWatch Logs", desc: "Find log groups with unbounded retention" },
+  { id: "sg", title: "Security Groups", desc: "Detect public SSH/RDP/DB ingress rules" },
+  { id: "ai", title: "AI Endpoints", desc: "Spot idle SageMaker & Bedrock endpoints" },
   { id: "all", title: "All Resources", desc: "Comprehensive infrastructure scan" },
 ];
 
 export default function ResourceScanner({
   scanningResource,
+  useAi = true,
+  onToggleUseAi,
   onScanResourceType,
 }: ResourceScannerProps) {
-  // Read once on mount via a lazy initialiser. This component only ever
-  // renders after authentication resolves on the client, so reading browser
-  // storage here cannot cause a hydration mismatch.
   const [selectedRegion, setSelectedRegion] = useState(getPreferredRegion);
+  const [localUseAi, setLocalUseAi] = useState(useAi);
+  const effectiveUseAi = onToggleUseAi ? useAi : localUseAi;
+
+  const handleToggleDeterministic = (deterministic: boolean) => {
+    const nextUseAi = !deterministic;
+    if (onToggleUseAi) {
+      onToggleUseAi(nextUseAi);
+    } else {
+      setLocalUseAi(nextUseAi);
+    }
+  };
 
   return (
     <div className={styles.resourceCardsPanel}>
       <div className={styles.scannerHeaderRow}>
-        <h3 className={styles.scannerTitle}>
-          Select Resource Type to Analyze
-        </h3>
+        <div>
+          <h3 className={styles.scannerTitle}>Select Resource Type to Analyze</h3>
+          <label className={styles.checkboxRow} style={{ marginTop: "0.35rem" }}>
+            <input
+              type="checkbox"
+              checked={!effectiveUseAi}
+              disabled={scanningResource !== null}
+              onChange={(e) => handleToggleDeterministic(e.target.checked)}
+              className={styles.checkboxInput}
+            />
+            <span>
+              No-AI / Deterministic Mode (rule-based CLI &amp; Terraform output — uses 0 AI quota)
+            </span>
+          </label>
+        </div>
         <select
           aria-label="Region to scan"
           value={selectedRegion}
@@ -66,7 +95,7 @@ export default function ResourceScanner({
             className={`${styles.resourceCard} ${
               scanningResource === resource.id ? styles.scanning : ""
             }`}
-            onClick={() => onScanResourceType(resource.id, selectedRegion)}
+            onClick={() => onScanResourceType(resource.id, selectedRegion, effectiveUseAi)}
             disabled={scanningResource !== null}
           >
             <div className={styles.cardTitle}>{resource.title}</div>

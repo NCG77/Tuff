@@ -22,7 +22,14 @@ import {
   validateDevKeysInput,
   validateRoleArn,
 } from "@/app/lib/credentials";
-import type { AwsConnectionItem, AwsOnboardingData, Finding } from "@/app/lib/types";
+import { formatCurrency } from "@/app/lib/format";
+import type {
+  AwsConnectionItem,
+  AwsOnboardingData,
+  Finding,
+  PortfolioSummary,
+  TierEntitlements,
+} from "@/app/lib/types";
 
 interface AwsConnectFormProps {
   onScanComplete: (
@@ -34,6 +41,9 @@ interface AwsConnectFormProps {
   maxAccounts?: number;
   awsAccountsCount?: number;
   onConnectionChange?: (connectedCount?: number) => void;
+  entitlements?: TierEntitlements | null;
+  useAi?: boolean;
+  onToggleUseAi?: (next: boolean) => void;
 }
 
 const REGIONS = [
@@ -58,6 +68,9 @@ export default function AwsConnectForm({
   maxAccounts,
   awsAccountsCount,
   onConnectionChange,
+  entitlements,
+  useAi,
+  onToggleUseAi,
 }: AwsConnectFormProps) {
   const { user } = useAuth();
 
@@ -78,7 +91,12 @@ export default function AwsConnectForm({
   const [roleArn, setRoleArn] = useState(initial.roleArn);
   const [accountAlias, setAccountAlias] = useState(initial.accountAlias);
   const [region, setRegion] = useState(initial.region);
-  const [zeroAiMode, setZeroAiMode] = useState(false);
+  const [localZeroAiMode, setLocalZeroAiMode] = useState(false);
+  const zeroAiMode = typeof useAi === "boolean" ? !useAi : localZeroAiMode;
+  const setZeroAiMode = (nextZeroAi: boolean) => {
+    setLocalZeroAiMode(nextZeroAi);
+    onToggleUseAi?.(!nextZeroAi);
+  };
 
   const [devAccessKey, setDevAccessKey] = useState(initial.devAccessKey);
   const [devSecretKey, setDevSecretKey] = useState(initial.devSecretKey);
@@ -95,6 +113,14 @@ export default function AwsConnectForm({
     Boolean(initial.roleArn || initial.devAccessKey),
   );
   const [busyConnectionId, setBusyConnectionId] = useState<string | number | null>(null);
+  const [iacTab, setIacTab] = useState<"cfn" | "terraform">("cfn");
+  const [generatedWebhookToken, setGeneratedWebhookToken] = useState<{
+    connectionLabel: string;
+    token: string;
+  } | null>(null);
+  const [showDisconnectChoices, setShowDisconnectChoices] = useState(false);
+  const [portfolio, setPortfolio] = useState<PortfolioSummary | null>(null);
+  const [portfolioLoadedKey, setPortfolioLoadedKey] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
   const savedConnections = useMemo(
@@ -180,6 +206,38 @@ export default function AwsConnectForm({
   // Abandon an in-flight scan if the form unmounts, so its result cannot be
   // applied to a dashboard the user has already navigated away from.
   useEffect(() => () => abortRef.current?.abort(), []);
+
+  const portfolioFetchKey =
+    user && entitlements?.portfolio_rollup ? `${user.uid}:${savedConnections.length}` : null;
+  const loadingPortfolio = Boolean(portfolioFetchKey && portfolioLoadedKey !== portfolioFetchKey);
+
+  useEffect(() => {
+    if (!user || !entitlements?.portfolio_rollup || !portfolioFetchKey) return;
+    let cancelled = false;
+    const key = portfolioFetchKey;
+    const loadPortfolio = async () => {
+      try {
+        const token = await user.getIdToken();
+        if (cancelled) return;
+        const res = await fetch(api.endpoints.portfolioSummary, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as PortfolioSummary;
+        if (!cancelled && data) {
+          setPortfolio(data);
+        }
+      } catch (err) {
+        if (!cancelled) devLog("Failed to load portfolio summary", err);
+      } finally {
+        if (!cancelled) setPortfolioLoadedKey(key);
+      }
+    };
+    void loadPortfolio();
+    return () => {
+      cancelled = true;
+    };
+  }, [user, entitlements?.portfolio_rollup, portfolioFetchKey]);
 
   const handleCopy = async (label: string, text: string) => {
     if (!text) return;
@@ -399,15 +457,69 @@ export default function AwsConnectForm({
     }
   };
 
-  const handleDisconnect = () => {
+  const handleClearLocalDisconnect = () => {
     clearCredentials();
     setRoleArn("");
     setAccountAlias("");
     setDevAccessKey("");
     setDevSecretKey("");
     setHasStoredConnection(false);
-    setSuccess("Your saved AWS connection has been cleared from this browser tab.");
+    setShowDisconnectChoices(false);
+    setGeneratedWebhookToken(null);
+    setSuccess("Cleared local browser view. Your saved backend connection(s) remain intact.");
     setError("");
+  };
+
+  const handleDeleteActiveBackendConnection = async () => {
+    const activeConn =
+      savedConnections.find((c) => c.role_arn === roleArn.trim()) ||
+      savedConnections.find((c) => c.is_default);
+    setShowDisconnectChoices(false);
+    if (!activeConn || activeConn.id == null) {
+      handleClearLocalDisconnect();
+      return;
+    }
+    await handleRemoveConnection(activeConn);
+  };
+
+  const handleRotateWebhookToken = async (conn: AwsConnectionItem) => {
+    if (!user || conn.id == null) return;
+    setBusyConnectionId(conn.id);
+    setError("");
+    setSuccess("");
+    setGeneratedWebhookToken(null);
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch(api.endpoints.awsWebhookToken(conn.id), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      if (!res.ok) {
+        setError(await extractErrorMessage(res, "Could not generate webhook token."));
+        return;
+      }
+      const data = await res.json();
+      const oneTimeToken = data.webhook_token || data.token || "";
+      if (typeof oneTimeToken === "string" && oneTimeToken) {
+        setGeneratedWebhookToken({
+          connectionLabel: conn.account_alias || conn.role_arn,
+          token: oneTimeToken,
+        });
+        setSuccess(
+          "New EventBridge/SNS webhook token generated. Copy it now — it will not be shown again.",
+        );
+      } else {
+        setError("Server did not return a webhook token.");
+      }
+    } catch (err) {
+      devLog("Failed to rotate webhook token", err);
+      setError(networkErrorMessage());
+    } finally {
+      setBusyConnectionId(null);
+    }
   };
 
   const handleSwitchConnection = async (conn: AwsConnectionItem) => {
@@ -565,6 +677,82 @@ export default function AwsConnectForm({
         </p>
       )}
 
+      {entitlements?.portfolio_rollup && (
+        <div className={styles.connectionsCard} style={{ marginBottom: "1rem" }}>
+          <div className={styles.connectionsHeader}>
+            <p className={styles.connectionsTitle}>Agency Portfolio Summary (All Accounts)</p>
+            {portfolio && (
+              <span className={styles.connectionsQuota}>
+                {portfolio.accounts_count} account{portfolio.accounts_count === 1 ? "" : "s"}
+              </span>
+            )}
+          </div>
+          {loadingPortfolio ? (
+            <p className={styles.onboardingStepDesc}>Loading cross-account rollup…</p>
+          ) : !portfolio ? (
+            <p className={styles.onboardingStepDesc}>
+              Portfolio summary will appear once at least one client account has scan history.
+            </p>
+          ) : (
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: "0.75rem" }}>
+              <div className={styles.insightBox} style={{ margin: 0 }}>
+                <div className={styles.insightLabel}>Connected</div>
+                <div className={styles.findingId}>{portfolio.accounts_count}</div>
+              </div>
+              <div className={styles.insightBox} style={{ margin: 0 }}>
+                <div className={styles.insightLabel}>Total Findings</div>
+                <div className={styles.findingId}>{portfolio.total_findings}</div>
+              </div>
+              <div className={styles.insightBox} style={{ margin: 0 }}>
+                <div className={styles.insightLabel}>Monthly Waste</div>
+                <div className={styles.findingId}>
+                  {formatCurrency(portfolio.total_monthly_waste ?? 0)}
+                </div>
+              </div>
+              <div className={styles.insightBox} style={{ margin: 0 }}>
+                <div className={styles.insightLabel}>Security Drift</div>
+                <div className={styles.findingId}>{portfolio.total_security_drift ?? 0}</div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {generatedWebhookToken && (
+        <div className={`${styles.insightBox} ${styles.insightBoxAccent}`} style={{ marginBottom: "1rem" }}>
+          <div className={styles.insightLabel}>
+            One-Time EventBridge / SNS Token — {generatedWebhookToken.connectionLabel}
+          </div>
+          <p className={styles.insightText}>
+            Copy this token now and pass it in the <code>X-Tuff-Webhook-Token</code> header. For
+            security, Tuff stores only a hash and will not show this value again.
+          </p>
+          <div className={styles.externalIdRow}>
+            <input
+              type="text"
+              readOnly
+              value={generatedWebhookToken.token}
+              onFocus={(e) => e.currentTarget.select()}
+              className={`${styles.awsInput} ${styles.externalIdInput}`}
+            />
+            <button
+              type="button"
+              onClick={() => handleCopy("webhook_token", generatedWebhookToken.token)}
+              className={styles.copyChipBtn}
+            >
+              {copiedField === "webhook_token" ? "Copied ✓" : "Copy Token"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setGeneratedWebhookToken(null)}
+              className={styles.secondaryActionBtn}
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
       {(savedConnections.length > 0 || typeof maxAccounts === "number") && (
         <div className={styles.connectionsCard}>
           <div className={styles.connectionsHeader}>
@@ -626,6 +814,15 @@ export default function AwsConnectForm({
                         aria-label={`Switch to ${label}`}
                       >
                         {isBusy ? "Working…" : "Switch / Use"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={scanning || busyConnectionId !== null || conn.id == null}
+                        onClick={() => handleRotateWebhookToken(conn)}
+                        className={styles.copyChipBtn}
+                        aria-label={`Generate or rotate webhook token for ${label}`}
+                      >
+                        Webhook Token
                       </button>
                       <button
                         type="button"
@@ -696,7 +893,8 @@ export default function AwsConnectForm({
 
         {onboarding && !onboarding.tuff_aws_account_id && (
           <p className={styles.onboardingStepDesc} role="status">
-            AWS setup is incomplete. Set TUFF_AWS_ACCOUNT_ID on the Tuff backend before creating a role.
+            Cross-account AWS onboarding isn&apos;t finished being set up on this server yet.
+            Please contact support, or use the Local Dev Fallback below during local development.
           </p>
         )}
         {onboarding?.cloudformation_template && !onboarding.quick_create_url && (
@@ -704,46 +902,106 @@ export default function AwsConnectForm({
             Copy the YAML below and upload it in AWS CloudFormation to create the stack.
           </p>
         )}
-        <div className={styles.onboardingLinksRow}>
-          {onboarding?.quick_create_url ? (
-            <a
-              href={onboarding.quick_create_url}
-              target="_blank"
-              rel="noopener noreferrer"
-              className={styles.cfLinkBtn}
-            >
-              Launch CloudFormation Stack ↗
-            </a>
-          ) : (
-            <button
-              type="button"
-              onClick={() => { setError(""); setLoadingOnboarding(true); void fetchOnboarding(); }}
-              disabled={loadingOnboarding}
-              className={styles.copyChipBtn}
-            >
-              {loadingOnboarding ? "Loading…" : "Reload Onboarding Stack"}
-            </button>
-          )}
-
+        <div className={styles.codeTabsRow} role="tablist" aria-label="Onboarding IaC template" style={{ marginTop: "0.75rem" }}>
           <button
             type="button"
-            disabled={!onboarding?.cloudformation_template}
-            onClick={() =>
-              handleCopy("cf_yaml", onboarding?.cloudformation_template || "")
-            }
-            className={styles.awsPolicyBtn}
+            role="tab"
+            aria-selected={iacTab === "cfn"}
+            className={`${styles.codeTabBtn} ${iacTab === "cfn" ? styles.codeTabBtnActive : ""}`}
+            onClick={() => setIacTab("cfn")}
           >
-            {copiedField === "cf_yaml"
-              ? "CloudFormation YAML Copied ✓"
-              : "Copy CloudFormation YAML"}
+            CloudFormation YAML
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={iacTab === "terraform"}
+            className={`${styles.codeTabBtn} ${iacTab === "terraform" ? styles.codeTabBtnActive : ""}`}
+            onClick={() => setIacTab("terraform")}
+          >
+            Terraform HCL Module
           </button>
         </div>
+
+        {iacTab === "cfn" ? (
+          <div className={styles.onboardingLinksRow}>
+            {onboarding?.quick_create_url ? (
+              <a
+                href={onboarding.quick_create_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={styles.cfLinkBtn}
+              >
+                Launch CloudFormation Stack ↗
+              </a>
+            ) : (
+              <button
+                type="button"
+                onClick={() => { setError(""); setLoadingOnboarding(true); void fetchOnboarding(); }}
+                disabled={loadingOnboarding}
+                className={styles.copyChipBtn}
+              >
+                {loadingOnboarding ? "Loading…" : "Reload Onboarding Stack"}
+              </button>
+            )}
+
+            <button
+              type="button"
+              disabled={!onboarding?.cloudformation_template}
+              onClick={() =>
+                handleCopy("cf_yaml", onboarding?.cloudformation_template || "")
+              }
+              className={styles.awsPolicyBtn}
+            >
+              {copiedField === "cf_yaml"
+                ? "CloudFormation YAML Copied ✓"
+                : "Copy CloudFormation YAML"}
+            </button>
+          </div>
+        ) : onboarding?.terraform_module ? (
+          <div style={{ marginTop: "0.75rem" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.5rem" }}>
+              <span className={styles.onboardingStepDesc}>
+                Apply this Terraform module to provision <code>TuffReadOnlyAuditRole</code> with
+                your ExternalId.
+              </span>
+              <button
+                type="button"
+                onClick={() => handleCopy("tf_module", onboarding?.terraform_module || "")}
+                className={styles.copyChipBtn}
+              >
+                {copiedField === "tf_module" ? "Terraform Copied ✓" : "Copy Terraform HCL"}
+              </button>
+            </div>
+            <pre className={styles.codePre} style={{ maxHeight: "260px", overflowY: "auto" }}>
+              {onboarding.terraform_module}
+            </pre>
+          </div>
+        ) : (
+          <div style={{ marginTop: "0.75rem" }}>
+            <p className={styles.onboardingStepDesc}>
+              The copy-ready Terraform HCL module becomes available as soon as cross-account AWS
+              onboarding finishes setup on this server.
+            </p>
+            <button
+              type="button"
+              disabled
+              className={styles.copyChipBtn}
+            >
+              Copy Terraform HCL
+            </button>
+          </div>
+        )}
       </div>
 
       <form onSubmit={runRoleScan} className={styles.awsForm}>
         <label htmlFor="aws-role-arn" className={styles.awsLabel}>
           2. IAM Role ARN
         </label>
+        <p className={styles.onboardingStepDesc} style={{ margin: "-0.25rem 0 0.25rem" }}>
+          After your stack finishes in AWS, open <strong>CloudFormation → Outputs</strong> (or your
+          Terraform output) and paste the <code>RoleArn</code> value below.
+        </p>
         <input
           id="aws-role-arn"
           type="text"
@@ -802,7 +1060,7 @@ export default function AwsConnectForm({
             className={styles.checkboxInput}
           />
           <span>
-            Zero-AI Deterministic Mode (No external LLM calls — uses rule-based CLI &amp;
+            No-AI / Deterministic Mode (No external LLM calls — uses rule-based CLI &amp;
             Terraform explanations only)
           </span>
         </label>
@@ -816,13 +1074,40 @@ export default function AwsConnectForm({
         </button>
 
         {hasStoredConnection && (
-          <button
-            type="button"
-            onClick={handleDisconnect}
-            className={styles.awsDisconnectBtn}
-          >
-            Disconnect &amp; clear session connection
-          </button>
+          <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}>
+            <button
+              type="button"
+              onClick={() => setShowDisconnectChoices((prev) => !prev)}
+              className={styles.awsDisconnectBtn}
+            >
+              {showDisconnectChoices ? "Cancel disconnect" : "Disconnect AWS account…"}
+            </button>
+            {showDisconnectChoices && (
+              <div className={styles.insightBox} style={{ margin: 0 }}>
+                <p className={styles.insightText} style={{ marginBottom: "0.5rem" }}>
+                  Choose whether to clear only this browser tab&apos;s view or permanently delete
+                  the saved IAM role connection from Tuff.
+                </p>
+                <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    onClick={handleClearLocalDisconnect}
+                    className={styles.secondaryActionBtn}
+                  >
+                    Clear local view only
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDeleteActiveBackendConnection}
+                    disabled={busyConnectionId !== null}
+                    className={styles.connectionRemoveBtn}
+                  >
+                    Delete saved connection
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         )}
       </form>
 

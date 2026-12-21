@@ -42,19 +42,27 @@ export default function HelpPanel({ onUpgradeClick }: { onUpgradeClick: () => vo
             </p>
             <ol>
               <li>
-                <strong>Open Connect AWS Account:</strong> Copy your tenant-specific{' '}
-                <code>ExternalId</code> and launch the <strong>1-Click CloudFormation Quick-Create</strong>{' '}
-                link directly in the AWS Console (or apply the generated Terraform role module).
+                <strong>Open Connect AWS Account:</strong> Copy your unique{' '}
+                <code>ExternalId</code> (a secret tag that prevents another customer from tricking
+                Tuff into reading your account) and launch the{' '}
+                <strong>1-Click CloudFormation Quick-Create</strong> link in the AWS Console—or
+                switch to the <strong>Terraform HCL Module</strong> tab to apply the copy-ready
+                setup for <code>TuffReadOnlyAuditRole</code>.{' '}
+                <em>(If cross-account onboarding is not yet enabled on a self-hosted server, you can
+                still test locally using the Local Dev Fallback.)</em>
               </li>
               <li>
-                <strong>Review Read-Only Default Permissions:</strong> The default stack attaches
-                read-only permissions across 12 AWS services &amp; resources (EC2, EBS, S3, VPC,
-                RDS, NAT Gateways, Elastic IPs, Snapshots, ELB, CloudWatch Logs, security groups, and AI endpoints).
+                <strong>Review Read-Only Default Permissions:</strong> The default stack and
+                Terraform module attach read-only permissions for 13+ checks across 12+ AWS services
+                (EC2, EBS incl. gp2→gp3, S3 hardening, VPC, RDS, NAT Gateways, Elastic IPs,
+                Snapshots, ELB, CloudWatch Logs, Security Groups incl. DB/cache ports, and
+                SageMaker/Bedrock AI endpoints).
               </li>
               <li>
-                <strong>Paste the Role ARN:</strong> Once the CloudFormation stack finishes, copy
-                the output <code>RoleArn</code> into Tuff, pick your regions, and run your first
-                audit.
+                <strong>Paste into &ldquo;2. IAM Role ARN&rdquo;:</strong> Once your stack finishes,
+                open <strong>AWS CloudFormation → Outputs</strong> (or your Terraform output), copy
+                the <code>RoleArn</code> value into the <strong>2. IAM Role ARN</strong> field in
+                Tuff, pick your regions, and run your first audit.
               </li>
               <li>
                 <strong>Harden with CloudTrail Least-Privilege IAM:</strong> After scanning, Tuff can
@@ -95,9 +103,9 @@ export default function HelpPanel({ onUpgradeClick }: { onUpgradeClick: () => vo
             </p>
             <ol>
               <li>
-                <strong>Launch locally:</strong> Configure your MCP client with{' '}
-                <code>uvx tuff-mcp</code>. It uses your local AWS SSO/profile credentials without
-                sending keys to any external server.
+                <strong>Launch locally:</strong> Install <code>uv</code> (Python package runner) and
+                configure your MCP client with <code>uvx tuff-mcp</code>. It uses your local AWS
+                SSO/profile credentials without sending keys to any external server.
               </li>
               <li>
                 <strong>Read-Only by Default:</strong> By default, <code>uvx tuff-mcp</code> exposes
@@ -126,6 +134,13 @@ export default function HelpPanel({ onUpgradeClick }: { onUpgradeClick: () => vo
             </p>
             <ol>
               <li>
+                <strong>Generate a per-connection webhook token:</strong> After saving your first AWS
+                role in <strong>Connect AWS Account</strong>, click{' '}
+                <strong>Generate / Rotate Webhook Token</strong> next to that saved connection
+                (the button appears once a connection exists). Copy the token immediately—it is
+                shown only once.
+              </li>
+              <li>
                 <strong>Create an EventBridge rule:</strong> Match{' '}
                 <em>AWS API Call via CloudTrail</em> for lifecycle events such as{' '}
                 <code>TerminateInstances</code>, <code>DeleteVolume</code>,{' '}
@@ -133,14 +148,10 @@ export default function HelpPanel({ onUpgradeClick }: { onUpgradeClick: () => vo
                 <code>DeleteNatGateway</code>, and <code>ReleaseAddress</code>.
               </li>
               <li>
-                <strong>Point it at Tuff:</strong> Target{' '}
-                <code>/api/webhooks/aws?user_id=&lt;your Tuff user id&gt;</code> via an API
-                Destination or SNS HTTPS subscription.
-              </li>
-              <li>
-                <strong>Include the shared secret header:</strong> Attach{' '}
-                <code>X-Tuff-Webhook-Secret</code> matching your deployment&apos;s{' '}
-                <code>AWS_WEBHOOK_SECRET</code> so unauthorized requests are rejected.
+                <strong>Point it at Tuff:</strong> Target <code>/api/webhooks/aws</code> via an API
+                Destination or SNS HTTPS subscription and send your token in the{' '}
+                <code>X-Tuff-Webhook-Token</code> header. No query-string user IDs or shared global
+                secrets are used.
               </li>
             </ol>
           </div>
@@ -158,9 +169,9 @@ export default function HelpPanel({ onUpgradeClick }: { onUpgradeClick: () => vo
             <div className={styles.helpCard}>
               <h4 className={styles.helpCardTitle}>Cloud Overview &amp; ZDR AI</h4>
               <p className={styles.helpCardText}>
-                Review findings across 12 AWS services &amp; resources. AI explanations use
-                Zero Data Retention (ZDR) routing with pseudonymized IDs—or toggle No-AI mode for
-                purely deterministic output.
+                Review findings for 13+ checks across 12+ AWS services. AI explanations use
+                Zero Data Retention (ZDR) routing with pseudonymized IDs—or toggle{' '}
+                <strong>No-AI / Deterministic Mode</strong> for purely rule-based output.
               </p>
             </div>
 
@@ -197,22 +208,24 @@ export default function HelpPanel({ onUpgradeClick }: { onUpgradeClick: () => vo
             <ul>
               <li>
                 <strong>Free / Local MCP ($0 / ₹0):</strong> 1 AWS account, manual scans, 15 AI
-                explanations/mo, CLI &amp; Terraform diffs, and unlimited local{' '}
-                <code>uvx tuff-mcp</code>.
+                explanations/mo, <strong>No-AI / Deterministic Mode</strong>, CLI &amp; Terraform
+                diffs, and unlimited local <code>uvx tuff-mcp</code>.
               </li>
               <li>
                 <strong>Indie / Builder ($19/mo · $190/yr | ₹999/mo · ₹9,999/yr):</strong> Up to 3
-                AWS accounts, scheduled scans via cron, Slack/Discord alerts, 10,000 AI explanations per month.
+                AWS accounts, self-serve daily/weekly scheduled scans, drift history, Slack/Discord/Email
+                alerts, and 10,000 AI explanations/mo.
               </li>
               <li>
                 <strong>Startup / Team ($49/mo · $490/yr | ₹2,999/mo · ₹29,999/yr):</strong> Up to
-                10 AWS accounts, 50,000 AI explanations per month, GitHub Fix-as-a-PR, CloudTrail least-privilege IAM +
-                Access Analyzer, and branded audit exports.
+                10 AWS accounts, 50,000 AI explanations/mo, confirmed destructive remediations,
+                GitHub Fix-as-a-PR (safe <code>.tuff/remediations/*.md</code> proposals), CloudTrail
+                least-privilege IAM + Access Analyzer, and audit report exports.
               </li>
               <li>
                 <strong>Agency / Consultant ($129/mo · $1,290/yr | ₹7,999/mo · ₹79,999/yr):</strong>{' '}
-                Up to 25 client AWS accounts, 200,000 AI explanations per month, and branded
-                HTML, Markdown and JSON reports.
+                Up to 25 client AWS accounts, 200,000 AI explanations/mo, cross-account portfolio
+                rollup, and white-label HTML, Markdown, JSON &amp; printable PDF reports.
               </li>
             </ul>
           </div>

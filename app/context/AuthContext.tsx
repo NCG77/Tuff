@@ -19,6 +19,7 @@ import {
 import { auth } from "../lib/firebase";
 import { getAuthErrorMessage, logErrorForDebug } from "../lib/errorHandler";
 import { clearCredentials, purgeLegacyCredentials } from "../lib/credentials";
+import { clearDashboardCache } from "../lib/sessionCache";
 
 interface AuthContextType {
   user: User | null;
@@ -57,8 +58,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setUser(nextUser);
       setLoading(false);
       if (!nextUser) {
-        // Never leave AWS keys behind for whoever signs in next.
+        // Never leave AWS keys or cached dashboard data behind for whoever signs in next.
         clearCredentials();
+        clearDashboardCache();
       }
     });
 
@@ -106,6 +108,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const logout = async () => {
     clearCredentials();
+    clearDashboardCache();
     if (!auth) return;
     try {
       await signOut(auth);

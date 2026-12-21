@@ -38,17 +38,17 @@ const TRUST_PILLARS: TrustCard[] = [
       {
         label: 'Cross-Account IAM Role (sts:AssumeRole)',
         detail:
-          'Tuff connects to your AWS environment exclusively through short-lived STS session tokens assumed via a dedicated cross-account IAM role—never long-lived IAM user access keys.',
+          'Both the cloud API and multi-tenant HTTP MCP server connect to AWS exclusively through short-lived STS session tokens assumed via a dedicated cross-account IAM role. Dev-only plaintext fallbacks are strictly disabled outside ENVIRONMENT=development.',
       },
       {
-        label: 'Per-Tenant ExternalId (Confused Deputy Protection)',
+        label: 'Mandatory Per-Tenant ExternalId',
         detail:
-          'Every tenant workspace receives a cryptographically random, server-generated ExternalId embedded into the IAM trust policy and enforced on every sts:AssumeRole call.',
+          'Every tenant workspace receives a cryptographically random, server-generated ExternalId embedded into the IAM trust policy and enforced on every sts:AssumeRole call across API and multi-tenant HTTP MCP workflows to prevent confused-deputy access.',
       },
       {
-        label: 'Zero Static Keys in Servers or Browser Bundles',
+        label: 'Zero Static Keys in Browser Bundles & AEAD Storage',
         detail:
-          'No AWS access keys or secret keys are stored in our database, environment logs, or browser storage. Legacy client-side key encryption (NEXT_PUBLIC_ENCRYPTION_KEY) has been completely eliminated.',
+          'Legacy client-side key encryption (NEXT_PUBLIC_ENCRYPTION_KEY) has been completely eliminated. Server-side integration secrets (such as webhook URLs) are encrypted at rest using HKDF-SHA256 key derivation and AES-256-GCM (v3.) envelope format.',
       },
     ],
   },
@@ -59,42 +59,42 @@ const TRUST_PILLARS: TrustCard[] = [
     icon: 'terminal',
     points: [
       {
-        label: 'Read-Only Cloud Scanners',
+        label: '13+ Read-Only Cloud Checks (12+ Services)',
         detail:
-          'Audits across EC2, EBS, S3, VPC, RDS, NAT Gateways, Elastic IPs, Snapshots, ELB, and CloudWatch Logs execute strictly read-only Describe, List, and GetMetricStatistics calls.',
+          'Audits cover EC2, EBS (including gp2→gp3), S3, VPC, RDS, NAT Gateways, Elastic IPs, Snapshots, ELB, CloudWatch Logs, Security Groups (including DB/cache ports), SageMaker, and Bedrock using strictly read-only Describe, List, and GetMetricStatistics calls.',
       },
       {
-        label: 'Lean 7-Tool Local MCP (uvx tuff-mcp)',
+        label: 'Single-Use Confirmation Tokens (5-min TTL)',
         detail:
-          'The local MCP server runs in read-only mode by default. Mutating actions are disabled unless you explicitly pass the --allow-write opt-in flag.',
+          'State-changing and destructive actions require an explicit single-use confirmation token (CSPRNG, SHA-256 hashed, 5-minute TTL) bound to the user, connection, resource, region, and action type. Local uvx tuff-mcp stays read-only unless --allow-write is passed.',
       },
       {
-        label: 'Human Confirmation & Fix-as-a-PR Diffs',
+        label: 'Destructive Safeguards & Rollback Warnings (Startup+)',
         detail:
-          'Destructive or state-changing actions always require explicit human confirmation and default to generating reviewable Terraform HCL and AWS CLI Fix-as-a-PR diffs.',
+          'Destructive actions (Startup+ tiers) require typing the exact resource ID and display rollback/snapshot availability warnings—explicitly noting resources without snapshot rollback (such as VPC, NAT Gateway, and Elastic IP).',
       },
     ],
   },
   {
     id: 'zdr-privacy',
     eyebrow: '03 · AI & Prompt Privacy',
-    title: 'Zero Data Retention (ZDR) LLM Privacy',
+    title: 'Fail-Closed Zero Data Retention (ZDR) AI',
     icon: 'cpu',
     points: [
       {
-        label: 'Enforced ZDR Model Routing',
+        label: 'Fail-Closed ZDR Model Routing',
         detail:
-          'AI explanations route exclusively to Zero Data Retention endpoints via OpenRouter (zdr: true, data_collection: "deny") and Groq Console ZDR—prompts and outputs are never logged or used for model training.',
+          'AI explanations route strictly to OpenRouter ZDR (zdr: true, data_collection: "deny") or explicitly verified Groq ZDR (TUFF_GROQ_ZDR_VERIFIED=true). If neither ZDR provider is enabled, Tuff fails closed to deterministic No-AI mode.',
       },
       {
-        label: 'Pre-Inference Regex Pseudonymization',
+        label: 'Pre-Inference Redaction & Pseudonymization',
         detail:
-          'Before any telemetry leaves our boundary for inference, deterministic regex redaction masks AWS account IDs, ARNs, IPv4/IPv6 addresses, and resource identifiers.',
+          'Before telemetry leaves our boundary, deterministic redaction masks AWS account IDs, ARNs, IPv4 & IPv6 addresses, resource IDs, DNS/SG/log group/endpoint names, and inline secret values (AWS keys, API/payment tokens, webhook URLs, DB URIs, auth headers).',
       },
       {
-        label: 'Deterministic "No-AI" Mode',
+        label: 'Prompt Isolation & Deterministic No-AI Mode',
         detail:
-          'Need strict air-gapped compliance? Disable LLM explanations entirely and run Tuff in deterministic rule-only mode with full pricing calculations and Terraform/CLI output.',
+          'Cloud telemetry is delimiter-isolated as untrusted data before inference. Need zero external LLM calls? Deterministic No-AI mode delivers full waste pricing, Terraform HCL diffs, and POSIX-escaped AWS CLI commands.',
       },
     ],
   },
@@ -110,7 +110,8 @@ const SUB_PROCESSORS: SubProcessor[] = [
   {
     name: 'Neon Serverless PostgreSQL',
     role: 'Primary application & audit-trail storage',
-    isolation: 'Per-tenant Row-Level Security (RLS) enforced at the database session layer',
+    isolation:
+      'PostgreSQL RLS enforced per transaction via non-owner tuff_app role (NOBYPASSRLS, SET LOCAL app.current_user_id)',
   },
   {
     name: 'Vercel',
@@ -123,24 +124,60 @@ const SUB_PROCESSORS: SubProcessor[] = [
     isolation: 'Ephemeral STS credentials held strictly in request memory for scan duration',
   },
   {
+    name: 'Cloudflare (DNS / WAF / Turnstile)',
+    role: 'DNS, web application firewall & bot protection',
+    isolation: 'Edge TLS termination and abuse filtering without storing AWS telemetry payloads',
+  },
+  {
     name: 'Firebase Authentication',
     role: 'User identity & JWT session issuance',
-    isolation: 'Verified server-side per request; maps authenticated UID to tenant RLS context',
+    isolation: 'Verified server-side per request with revocation checks; maps UID to tenant RLS context',
   },
   {
     name: 'OpenRouter / Groq (ZDR)',
     role: 'Zero Data Retention LLM inference',
-    isolation: 'zdr: true, data_collection: "deny", plus pre-inference regex pseudonymization',
+    isolation:
+      'Fail-closed routing (zdr: true, data_collection: "deny" or TUFF_GROQ_ZDR_VERIFIED=true) with pseudonymized payloads',
   },
   {
-    name: 'Razorpay',
-    role: 'Indian (INR) subscriptions',
-    isolation: 'PCI-DSS compliant hosted checkouts; Tuff never touches card or UPI credentials',
+    name: 'Razorpay (INR)',
+    role: 'Indian (INR) subscription billing',
+    isolation: 'PCI-DSS compliant hosted checkout; Tuff never handles card or UPI credentials',
   },
   {
-    name: 'PayPal',
-    role: 'International (USD) subscriptions',
-    isolation: 'PayPal hosts checkout and handles payment credentials',
+    name: 'PayPal (USD)',
+    role: 'International (USD) subscription billing',
+    isolation: 'PayPal hosts checkout and handles payment credentials; strict approval-URL allowlisting',
+  },
+  {
+    name: 'GitHub (api.github.com)',
+    role: 'Fix-as-a-PR proposal automation (Startup+)',
+    isolation: 'Scoped repository API calls initiated explicitly by authenticated tenant actions',
+  },
+  {
+    name: 'Slack / Discord (webhooks)',
+    role: 'Waste alerts & scheduled scan digests',
+    isolation: 'SSRF-safe pinned-IP HTTPS egress to strict webhook allowlists; URLs encrypted at rest (AES-GCM)',
+  },
+  {
+    name: 'Resend',
+    role: 'Email digests & operational notifications',
+    isolation: 'Outbound digest delivery via HTTPS API with redirects disabled and masked logs',
+  },
+  {
+    name: 'Upstash',
+    role: 'Distributed rate limiting',
+    isolation: 'Stores ephemeral hashed rate-limit counters only; no AWS telemetry or secrets',
+  },
+  {
+    name: 'Sentry',
+    role: 'Error monitoring & diagnostics',
+    isolation: 'Scrubbed runtime error telemetry with secrets, tokens, and credentials redacted',
+  },
+  {
+    name: 'AWS (STS control plane)',
+    role: 'Short-lived cross-account session issuance',
+    isolation: 'sts:AssumeRole with mandatory per-tenant ExternalId and customer-managed IAM trust policy',
   },
 ];
 
@@ -428,9 +465,16 @@ export default function SecurityPage() {
               }}
             >
               <Server size={17} style={{ color: 'var(--accent-strong)' }} aria-hidden="true" />
-              <span className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-                Verified Infrastructure &amp; Billing Sub-Processors
-              </span>
+            <span className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+              Verified Infrastructure, Messaging &amp; Billing Sub-Processors (RLS enforced via{' '}
+              <code
+                className="px-1.5 py-0.5 rounded text-xs"
+                style={{ background: 'var(--bg-surface)', color: 'var(--accent-strong)' }}
+              >
+                tuff_app
+              </code>
+              )
+            </span>
             </div>
 
             <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
