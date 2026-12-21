@@ -13,24 +13,24 @@
     "test": "npm run validate && npm run test:unit"
   },
   "dependencies": {
-    "@firebase/app": "^0.14.12",
-    "@tanstack/react-virtual": "^3.14.32",
+    "@firebase/app": "^0.16.8",
+    "@tanstack/react-virtual": "^3.15.4",
     "firebase": "^12.13.0",
-    "lucide-react": "^1.17.0",
-    "next": "16.2.6",
-    "react": "19.2.4",
-    "react-dom": "19.2.4"
+    "lucide-react": "^1.94.0",
+    "next": "16.5.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
   },
   "devDependencies": {
-    "@neon/config": "^1.14.17",
+    "@neon/config": "^1.18.0",
     "@neon/env": "^2.1.20",
-    "@next/bundle-analyzer": "^16.2.9",
+    "@next/bundle-analyzer": "^16.5.3",
     "@tailwindcss/postcss": "^4",
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9",
-    "eslint-config-next": "16.2.6",
+    "eslint-config-next": "16.5.3",
     "tailwindcss": "^4",
     "typescript": "^5",
     "vitest": "^3.2.7"
