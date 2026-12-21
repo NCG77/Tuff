@@ -1,4 +1,19 @@
-from sqlalchemy import event, inspect, create_engine, Column, String, Float, DateTime, JSON, Integer, Boolean, Index, text
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    Column,
+    DateTime,
+    Float,
+    Index,
+    Integer,
+    JSON,
+    String,
+    Text,
+    create_engine,
+    event,
+    inspect,
+    text,
+)
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
 from datetime import datetime, timezone
@@ -35,7 +50,9 @@ def normalize_database_url(raw_url: str | None) -> str:
     """Normalize a DATABASE_URL for SQLAlchemy and Neon Serverless PostgreSQL.
 
     - Falls back to local SQLite when unset.
-    - Converts legacy ``postgres://`` scheme to ``postgresql://``.
+    - Converts legacy ``postgres://`` and bare ``postgresql://`` schemes to
+      ``postgresql+psycopg://`` so psycopg v3 options (e.g.
+      ``prepare_threshold=None`` on Neon ``-pooler`` hosts) actually trigger.
     - Ensures ``sslmode=require`` is present for non-local PostgreSQL hosts
       (required by Neon and most managed PostgreSQL providers).
     """
@@ -46,7 +63,10 @@ def normalize_database_url(raw_url: str | None) -> str:
     url = raw_url.strip()
     if url.startswith("postgres://"):
         # Normalize legacy postgres:// URI provided by platforms like Render
-        url = url.replace("postgres://", "postgresql://", 1)
+        url = url.replace("postgres://", "postgresql+psycopg://", 1)
+    elif url.startswith("postgresql://"):
+        # Route bare postgresql:// through psycopg v3 so pooler knobs take effect
+        url = url.replace("postgresql://", "postgresql+psycopg://", 1)
 
     if url.startswith("sqlite"):
         return url
@@ -92,10 +112,21 @@ def build_engine_options(database_url: str) -> tuple[dict, dict]:
         # Allow enough connect_timeout for Neon serverless compute cold-wake
         # (~0.5-2s typical) and recycle connections under Neon's 5m idle suspend.
         connect_args["connect_timeout"] = 15
-        if database_url.startswith("postgresql+psycopg:") and "-pooler" in database_url:
-            # psycopg v3 auto-prepares statements, which conflicts with PgBouncer
-            # transaction pooling on Neon's `-pooler` hostnames.
-            connect_args["prepare_threshold"] = None
+        is_pooler = "-pooler" in database_url
+        if is_pooler:
+            if database_url.startswith("postgresql+psycopg:"):
+                # psycopg v3 auto-prepares statements, which conflicts with PgBouncer
+                # transaction pooling on Neon's `-pooler` hostnames.
+                connect_args["prepare_threshold"] = None
+            # Neon's `-pooler` (PgBouncer) rejects libpq startup `options`
+            # parameters (e.g. statement_timeout). Those timeouts are applied
+            # transaction-locally inside `_apply_rls_on_after_begin` instead.
+        else:
+            connect_args["options"] = (
+                "-c statement_timeout=30000 "
+                "-c idle_in_transaction_session_timeout=60000 "
+                "-c lock_timeout=5000"
+            )
 
         engine_kwargs.update(
             {
@@ -111,6 +142,10 @@ def build_engine_options(database_url: str) -> tuple[dict, dict]:
 
 DATABASE_URL = normalize_database_url(os.getenv("DATABASE_URL"))
 _connect_args, _engine_kwargs = build_engine_options(DATABASE_URL)
+
+_IS_POOLER_POSTGRES = (
+    DATABASE_URL.startswith("postgresql") and "-pooler" in DATABASE_URL
+)
 
 engine = create_engine(DATABASE_URL, connect_args=_connect_args, **_engine_kwargs)
 
@@ -237,7 +272,9 @@ class AlertConfig(Base):
     __tablename__ = "alert_configs"
     
     id = Column(String, primary_key=True)
-    user_id = Column(String, nullable=False, index=True)  
+    user_id = Column(String, nullable=False, index=True)
+    connection_id = Column(Integer, nullable=True, index=True)
+    role_arn = Column(String, nullable=True)
     resource_type = Column(String, nullable=False)
     metric = Column(String, nullable=False)
     threshold = Column(Float, nullable=False)
@@ -251,6 +288,8 @@ class TriggeredAlert(Base):
     
     id = Column(Integer, primary_key=True, autoincrement=True)
     user_id = Column(String, nullable=False, index=True)
+    connection_id = Column(Integer, nullable=True, index=True)
+    role_arn = Column(String, nullable=True)
     config_id = Column(String, nullable=False)
     resource_id = Column(String, nullable=False)
     resource_type = Column(String, nullable=False)
@@ -281,6 +320,17 @@ class InfrastructureLog(Base):
     status = Column(String, default="completed")
     error_message = Column(String, nullable=True)
 
+    __table_args__ = (
+        Index(
+            "ix_infrastructure_logs_workspace_latest",
+            "user_id",
+            "role_arn",
+            "status",
+            "timestamp",
+            "id",
+        ),
+    )
+
 
 
 class ExecutionLog(Base):
@@ -288,6 +338,8 @@ class ExecutionLog(Base):
     
     id = Column(Integer, primary_key=True, autoincrement=True)
     user_id = Column(String, nullable=False, index=True)
+    connection_id = Column(Integer, nullable=True, index=True)
+    role_arn = Column(String, nullable=True)
     resource_id = Column(String, nullable=False)
     action_type = Column(String, nullable=False)
     result = Column(JSON, nullable=False)
@@ -300,9 +352,13 @@ class ActionLog(Base):
     
     id = Column(String, primary_key=True)
     user_id = Column(String, nullable=False, index=True)
+    connection_id = Column(Integer, nullable=True, index=True)
+    role_arn = Column(String, nullable=True)
     resource_id = Column(String, nullable=False)
     action = Column(String, nullable=False)
     resource_type = Column(String, nullable=False)
+    reason = Column(Text, nullable=True)
+    expires_at = Column(DateTime, nullable=True)
     timestamp = Column(DateTime, default=utcnow)
 
 
@@ -318,8 +374,21 @@ class AwsConnection(Base):
     region = Column(String, default="us-east-1", nullable=False)
     account_alias = Column(String, nullable=True)
     is_default = Column(Boolean, default=True, nullable=False)
+    webhook_token_hash = Column(String, unique=True, index=True, nullable=True)
+    webhook_topic_arn = Column(String, nullable=True)
+    webhook_created_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class AwsWebhookEvent(Base):
+    """Idempotency log for tenant-scoped AWS SNS/EventBridge webhooks."""
+
+    __tablename__ = "aws_webhook_events"
+
+    message_id = Column(String, primary_key=True)
+    user_id = Column(String, index=True, nullable=False)
+    processed_at = Column(DateTime, default=utcnow)
 
 
 class PaymentWebhookEvent(Base):
@@ -340,13 +409,105 @@ class NotificationChannel(Base):
     """User-configured outbound alert webhook or email notification channel."""
 
     __tablename__ = "notification_channels"
+    __table_args__ = (
+        CheckConstraint(
+            "channel_type IN ('email', 'slack', 'discord')",
+            name="ck_notification_channels_type",
+        ),
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     user_id = Column(String, index=True, nullable=False)
+    connection_id = Column(Integer, index=True, nullable=True)
+    role_arn = Column(String, nullable=True)
     channel_type = Column(String, nullable=False)  # "slack" | "discord" | "email"
-    webhook_url = Column(String, nullable=False)
+    webhook_url = Column(String, nullable=True)
+    webhook_url_encrypted = Column(Text, nullable=True)
+    webhook_url_preview = Column(String, nullable=True)
     enabled = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime, default=utcnow)
+
+
+class ActionConfirmation(Base):
+    """Single-use confirmation token bound to a specific remediation action."""
+
+    __tablename__ = "action_confirmations"
+
+    token_hash = Column(String, primary_key=True)
+    user_id = Column(String, index=True, nullable=False)
+    connection_id = Column(Integer, nullable=True)
+    scan_id = Column(String, nullable=True)
+    resource_id = Column(String, nullable=False)
+    region = Column(String, nullable=False)
+    action_type = Column(String, nullable=False)
+    target_type = Column(String, nullable=True)
+    is_destructive = Column(Boolean, nullable=False, default=False)
+    rollback_note = Column(Text, nullable=True)
+    expires_at = Column(DateTime, nullable=False)
+    consumed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+
+
+class RemediationJob(Base):
+    """Persistent execution record for asynchronous or live AWS remediations."""
+
+    __tablename__ = "remediation_jobs"
+
+    id = Column(String, primary_key=True)
+    user_id = Column(String, index=True, nullable=False)
+    connection_id = Column(Integer, nullable=True)
+    resource_id = Column(String, nullable=False)
+    region = Column(String, nullable=False)
+    action_type = Column(String, nullable=False)
+    target_type = Column(String, nullable=True)
+    status = Column(String, nullable=False)
+    message = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class ScanSchedule(Base):
+    """Recurring scheduled AWS scan configuration per tenant connection."""
+
+    __tablename__ = "scan_schedules"
+
+    id = Column(String, primary_key=True)
+    user_id = Column(String, index=True, nullable=False)
+    connection_id = Column(Integer, index=True, nullable=True)
+    cadence = Column(String, nullable=False)
+    regions = Column(JSON, nullable=False)
+    use_ai = Column(Boolean, nullable=False, default=False)
+    send_digest = Column(Boolean, nullable=False, default=True)
+    enabled = Column(Boolean, nullable=False, default=True)
+    last_run_at = Column(DateTime, nullable=True)
+    next_run_at = Column(DateTime, index=True, nullable=True)
+    last_status = Column(String, nullable=True)
+    last_error = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class AwsPriceCache(Base):
+    """Global non-tenant cache for AWS Price List API unit prices."""
+
+    __tablename__ = "aws_price_cache"
+
+    service = Column(String, primary_key=True)
+    region = Column(String, primary_key=True)
+    sku_key = Column(String, primary_key=True)
+    hourly_usd = Column(Float, nullable=True)
+    monthly_usd = Column(Float, nullable=True)
+    fetched_at = Column(DateTime, nullable=False, default=utcnow)
+
+
+def _get_session_dialect_name(db: Session) -> str | None:
+    bind = getattr(db, "bind", None)
+    if bind is None:
+        try:
+            bind = db.get_bind()
+        except Exception:
+            bind = None
+    return bind.dialect.name if bind is not None else None
 
 
 def set_rls_user_context(db: Session, user_id: str) -> None:
@@ -354,16 +515,77 @@ def set_rls_user_context(db: Session, user_id: str) -> None:
 
     Safe no-op on SQLite and other non-PostgreSQL backends.
     """
-    bind = getattr(db, "bind", None)
-    if bind is None:
-        try:
-            bind = db.get_bind()
-        except Exception:
-            bind = None
-    if bind is not None and bind.dialect.name == "postgresql":
+    if _get_session_dialect_name(db) == "postgresql":
         db.execute(
             text("SELECT set_config('app.current_user_id', :uid, true)"),
             {"uid": user_id},
+        )
+
+
+def clear_rls_user_context(db: Session) -> None:
+    """Clear the bound RLS tenant user from session state and active transaction.
+
+    Safe no-op on SQLite and other non-PostgreSQL backends.
+    """
+    if hasattr(db, "info"):
+        db.info.pop("rls_user_id", None)
+    if _get_session_dialect_name(db) == "postgresql":
+        in_tx = True
+        in_transaction = getattr(db, "in_transaction", None)
+        if callable(in_transaction):
+            in_tx = bool(in_transaction())
+        if in_tx:
+            db.execute(text("SELECT set_config('app.current_user_id', '', true)"))
+
+
+def bind_rls_user(db: Session, user_id: str) -> None:
+    """Persistently bind ``user_id`` to ``db`` for all future transactions.
+
+    Stores the tenant id in ``db.info["rls_user_id"]`` so the ``after_begin``
+    listener automatically re-applies ``set_config('app.current_user_id', ...)``
+    after every ``commit()`` or ``rollback()``, and applies it immediately if
+    the session is already inside a transaction.
+    """
+    if not user_id or not user_id.strip():
+        raise ValueError("user_id must be a non-empty string")
+    db.info["rls_user_id"] = user_id
+    in_transaction = getattr(db, "in_transaction", None)
+    if not callable(in_transaction) or in_transaction():
+        set_rls_user_context(db, user_id)
+
+
+@event.listens_for(Session, "after_begin")
+def _apply_rls_on_after_begin(session: Session, transaction, connection) -> None:
+    """Re-apply tenant RLS and pooler-safe timeouts on each top-level PG tx."""
+    if getattr(transaction, "nested", False):
+        return
+    if connection.dialect.name != "postgresql":
+        return
+
+    uid = session.info.get("rls_user_id")
+    if _IS_POOLER_POSTGRES:
+        if uid:
+            connection.execute(
+                text(
+                    "SELECT set_config('app.current_user_id', :uid, true), "
+                    "set_config('statement_timeout', '30000', true), "
+                    "set_config('idle_in_transaction_session_timeout', '60000', true), "
+                    "set_config('lock_timeout', '5000', true)"
+                ),
+                {"uid": uid},
+            )
+        else:
+            connection.execute(
+                text(
+                    "SELECT set_config('statement_timeout', '30000', true), "
+                    "set_config('idle_in_transaction_session_timeout', '60000', true), "
+                    "set_config('lock_timeout', '5000', true)"
+                )
+            )
+    elif uid:
+        connection.execute(
+            text("SELECT set_config('app.current_user_id', :uid, true)"),
+            {"uid": uid},
         )
 
 
@@ -375,8 +597,26 @@ def _upgrade_scan_schema(connection):
     inspector = inspect(connection)
     for table, additions in (
         ("infrastructure_logs", {"user_id": "VARCHAR", "role_arn": "VARCHAR"}),
-        ("alert_configs", {"user_id": "VARCHAR"}),
-        ("triggered_alerts", {"user_id": "VARCHAR"}),
+        ("alert_configs", {"user_id": "VARCHAR", "connection_id": "INTEGER", "role_arn": "VARCHAR"}),
+        ("triggered_alerts", {"user_id": "VARCHAR", "connection_id": "INTEGER", "role_arn": "VARCHAR"}),
+        ("execution_logs", {"connection_id": "INTEGER", "role_arn": "VARCHAR"}),
+        ("action_logs", {
+            "connection_id": "INTEGER",
+            "role_arn": "VARCHAR",
+            "reason": "TEXT",
+            "expires_at": "TIMESTAMP",
+        }),
+        ("aws_connections", {
+            "webhook_token_hash": "VARCHAR",
+            "webhook_topic_arn": "VARCHAR",
+            "webhook_created_at": "TIMESTAMP",
+        }),
+        ("notification_channels", {
+            "connection_id": "INTEGER",
+            "role_arn": "VARCHAR",
+            "webhook_url_encrypted": "TEXT",
+            "webhook_url_preview": "VARCHAR",
+        }),
         ("user_subscriptions", {
             "ai_month": "VARCHAR", "ai_used": "INTEGER",
             "billing_plan_id": "VARCHAR", "billing_tier": "VARCHAR",
@@ -405,10 +645,19 @@ def init_db(max_retries: int = 3, retry_delay: float = 1.5):
     """
     global _db_initialized
     env = os.getenv("ENVIRONMENT", "development").strip().lower()
-    if env == "production" and DATABASE_URL.startswith("sqlite"):
+    is_prod = env not in {"development", "test"}
+    if is_prod and DATABASE_URL.startswith("sqlite"):
         raise RuntimeError(
             "DATABASE_URL must point to PostgreSQL (e.g. Neon) when ENVIRONMENT=production."
         )
+    if is_prod and not DATABASE_URL.startswith("sqlite"):
+        logger.warning(
+            "Skipping Base.metadata.create_all and ALTER TABLE in ENVIRONMENT=%s; "
+            "run 'alembic upgrade head' to manage PostgreSQL schema.",
+            env,
+        )
+        _db_initialized = True
+        return
 
     attempts = max(1, max_retries)
     for attempt in range(1, attempts + 1):

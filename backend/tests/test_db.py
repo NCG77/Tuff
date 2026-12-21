@@ -5,7 +5,7 @@ import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import sessionmaker
 
@@ -13,6 +13,7 @@ _BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _BACKEND_DIR not in sys.path:
     sys.path.insert(0, _BACKEND_DIR)
 
+import apply_rls  # noqa: E402
 import db as db_module  # noqa: E402
 
 
@@ -27,18 +28,29 @@ class TestNormalizeDatabaseUrl:
     def test_postgres_scheme_normalized_and_sslmode_added_for_neon(self):
         raw = "postgres://user:pass@ep-cool-rain-123.us-east-2.aws.neon.tech/neondb"
         normalized = db_module.normalize_database_url(raw)
-        assert normalized.startswith("postgresql://")
+        assert normalized.startswith("postgresql+psycopg://")
         assert "sslmode=require" in normalized
+
+    def test_bare_postgresql_scheme_rewritten_to_psycopg(self):
+        raw = "postgresql://user:pass@ep-cool-rain-123-pooler.us-east-2.aws.neon.tech/neondb"
+        normalized = db_module.normalize_database_url(raw)
+        assert normalized.startswith("postgresql+psycopg://")
+        assert "sslmode=require" in normalized
+
+    def test_explicit_driver_scheme_preserved(self):
+        raw = "postgresql+psycopg2://user:pass@localhost:5432/tuff"
+        assert db_module.normalize_database_url(raw) == raw
 
     def test_existing_sslmode_is_preserved(self):
         raw = "postgresql://user:pass@ep-cool-rain-123.us-east-2.aws.neon.tech/neondb?sslmode=verify-full"
         normalized = db_module.normalize_database_url(raw)
+        assert normalized.startswith("postgresql+psycopg://")
         assert "sslmode=verify-full" in normalized
         assert "sslmode=require" not in normalized
 
     def test_localhost_postgres_does_not_force_sslmode(self):
         raw = "postgresql://user:pass@localhost:5432/tuff"
-        assert db_module.normalize_database_url(raw) == raw
+        assert db_module.normalize_database_url(raw) == "postgresql+psycopg://user:pass@localhost:5432/tuff"
 
 
 class TestBuildEngineOptions:
@@ -49,18 +61,24 @@ class TestBuildEngineOptions:
         assert "pool_size" not in engine_kwargs
 
     def test_neon_postgres_options(self):
-        url = "postgresql://user:pass@ep-cool-rain-123-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require"
-        connect_args, engine_kwargs = db_module.build_engine_options(url)
+        direct_url = "postgresql+psycopg://user:pass@ep-cool-rain-123.us-east-2.aws.neon.tech/neondb?sslmode=require"
+        connect_args, engine_kwargs = db_module.build_engine_options(direct_url)
         assert connect_args["connect_timeout"] == 15
+        assert "statement_timeout=30000" in connect_args["options"]
+        assert "idle_in_transaction_session_timeout=60000" in connect_args["options"]
+        assert "lock_timeout=5000" in connect_args["options"]
         assert "prepare_threshold" not in connect_args
         assert engine_kwargs["pool_pre_ping"] is True
         assert engine_kwargs["pool_recycle"] == 180
         assert engine_kwargs["pool_size"] == 5
 
-    def test_neon_psycopg3_pooler_disables_prepared_statements(self):
-        url = "postgresql+psycopg://user:pass@ep-cool-rain-123-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require"
+    def test_neon_psycopg3_pooler_disables_prepared_statements_and_startup_options(self):
+        raw = "postgresql://user:pass@ep-cool-rain-123-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require"
+        url = db_module.normalize_database_url(raw)
         connect_args, _ = db_module.build_engine_options(url)
         assert connect_args["prepare_threshold"] is None
+        # Neon PgBouncer `-pooler` rejects startup `options` parameters
+        assert "options" not in connect_args
 
 
 class TestInitDbRetries:
@@ -72,8 +90,16 @@ class TestInitDbRetries:
             if calls["count"] < 3:
                 raise OperationalError("SELECT 1", {}, Exception("compute waking up"))
 
+        mock_conn = MagicMock()
+        mock_conn.dialect.name = "postgresql"
+        mock_begin_ctx = MagicMock()
+        mock_begin_ctx.__enter__.return_value = mock_conn
+        mock_begin_ctx.__exit__.return_value = False
+
         with (
             patch.object(db_module.Base.metadata, "create_all", side_effect=flaky_create_all),
+            patch.object(db_module.engine, "begin", return_value=mock_begin_ctx),
+            patch.object(db_module, "_upgrade_scan_schema"),
             patch.object(db_module.time, "sleep") as mock_sleep,
         ):
             db_module.init_db(max_retries=3, retry_delay=1.0)
@@ -97,6 +123,15 @@ class TestInitDbRetries:
             pytest.raises(RuntimeError, match="ENVIRONMENT=production"),
         ):
             db_module.init_db()
+
+    def test_init_db_skips_ddl_on_postgres_in_production(self, monkeypatch):
+        monkeypatch.setenv("ENVIRONMENT", "production")
+        with (
+            patch.object(db_module, "DATABASE_URL", "postgresql+psycopg://u:p@db.example/tuff"),
+            patch.object(db_module.Base.metadata, "create_all") as mock_create_all,
+        ):
+            db_module.init_db()
+        mock_create_all.assert_not_called()
 
     def test_redact_db_credentials_masks_password(self):
         msg = "connection failed for postgresql://alice:s3cr3tPass@ep-1.neon.tech/db"
@@ -203,6 +238,254 @@ class TestNewModelsAndRlsContext:
         sql_arg, params_arg = mock_db.execute.call_args[0]
         assert "set_config('app.current_user_id'" in str(sql_arg)
         assert params_arg == {"uid": "user-pg-42"}
+
+    def test_bind_and_clear_rls_user_on_postgresql_mock(self):
+        mock_db = MagicMock()
+        mock_db.info = {}
+        mock_db.bind = MagicMock()
+        mock_db.bind.dialect.name = "postgresql"
+        mock_db.in_transaction.return_value = True
+
+        db_module.bind_rls_user(mock_db, "user-pg-99")
+        assert mock_db.info["rls_user_id"] == "user-pg-99"
+        sql_arg, params_arg = mock_db.execute.call_args[0]
+        assert "set_config('app.current_user_id'" in str(sql_arg)
+        assert params_arg == {"uid": "user-pg-99"}
+
+        mock_db.reset_mock()
+        mock_db.in_transaction.return_value = True
+        db_module.clear_rls_user_context(mock_db)
+        assert "rls_user_id" not in mock_db.info
+        clear_sql = str(mock_db.execute.call_args[0][0])
+        assert "set_config('app.current_user_id', '', true)" in clear_sql
+
+    def test_bind_rls_user_rejects_blank(self, memory_session):
+        with pytest.raises(ValueError, match="non-empty"):
+            db_module.bind_rls_user(memory_session, "   ")
+
+    def test_bind_rls_user_defers_when_not_in_transaction_and_after_begin_fires(self):
+        mock_db = MagicMock()
+        mock_db.info = {}
+        mock_db.bind = MagicMock()
+        mock_db.bind.dialect.name = "postgresql"
+        mock_db.in_transaction.return_value = False
+
+        db_module.bind_rls_user(mock_db, "user-defer-1")
+        assert mock_db.info["rls_user_id"] == "user-defer-1"
+        mock_db.execute.assert_not_called()
+
+        mock_conn = MagicMock()
+        mock_conn.dialect.name = "postgresql"
+        top_tx = MagicMock(nested=False)
+        nested_tx = MagicMock(nested=True)
+
+        with patch.object(db_module, "_IS_POOLER_POSTGRES", False):
+            db_module._apply_rls_on_after_begin(mock_db, nested_tx, mock_conn)
+            mock_conn.execute.assert_not_called()
+
+            db_module._apply_rls_on_after_begin(mock_db, top_tx, mock_conn)
+            mock_conn.execute.assert_called_once()
+            sql_arg, params_arg = mock_conn.execute.call_args[0]
+            assert "set_config('app.current_user_id'" in str(sql_arg)
+            assert params_arg == {"uid": "user-defer-1"}
+
+        mock_conn.reset_mock()
+        with patch.object(db_module, "_IS_POOLER_POSTGRES", True):
+            db_module._apply_rls_on_after_begin(mock_db, top_tx, mock_conn)
+            mock_conn.execute.assert_called_once()
+            sql_arg, params_arg = mock_conn.execute.call_args[0]
+            assert "set_config('app.current_user_id'" in str(sql_arg)
+            assert "statement_timeout" in str(sql_arg)
+            assert "idle_in_transaction_session_timeout" in str(sql_arg)
+            assert "lock_timeout" in str(sql_arg)
+            assert params_arg == {"uid": "user-defer-1"}
+
+    def test_launch_models_and_paypal_models_round_trip(self, memory_session):
+        now = db_module.utcnow()
+        memory_session.add(
+            db_module.UserSubscription(
+                user_id="user-pp",
+                paypal_subscription_id="I-PAYPAL123",
+                paypal_approval_url="https://www.paypal.com/approve/123",
+            )
+        )
+        memory_session.add(
+            db_module.PayPalSale(
+                sale_id="SALE-1",
+                subscription_id="I-PAYPAL123",
+                paid_until=now,
+            )
+        )
+        memory_session.add(
+            db_module.BillingPlan(catalog_key="indie:USD:monthly", plan_id="P-PLAN1")
+        )
+        memory_session.add(
+            db_module.AwsConnection(
+                user_id="user-pp",
+                external_id="ext-pp-1",
+                webhook_token_hash="hash-123",
+                webhook_topic_arn="arn:aws:sns:us-east-1:123456789012:tuff",
+                webhook_created_at=now,
+            )
+        )
+        memory_session.add(
+            db_module.AwsWebhookEvent(message_id="msg-1", user_id="user-pp", processed_at=now)
+        )
+        memory_session.add(
+            db_module.NotificationChannel(
+                user_id="user-pp",
+                channel_type="email",
+                webhook_url=None,
+                webhook_url_encrypted="v3.nonce.ct",
+                webhook_url_preview="a***@example.com",
+                connection_id=1,
+                role_arn="arn:aws:iam::123456789012:role/Tuff",
+            )
+        )
+        memory_session.add(
+            db_module.ActionConfirmation(
+                token_hash="tok-hash-1",
+                user_id="user-pp",
+                connection_id=1,
+                scan_id="scan-1",
+                resource_id="i-0123456789abcdef0",
+                region="us-east-1",
+                action_type="delete_volume",
+                target_type="ebs",
+                is_destructive=True,
+                rollback_note="Snapshot available before deletion.",
+                expires_at=now,
+            )
+        )
+        memory_session.add(
+            db_module.RemediationJob(
+                id="job-1",
+                user_id="user-pp",
+                connection_id=1,
+                resource_id="i-0123456789abcdef0",
+                region="us-east-1",
+                action_type="stop_instance",
+                target_type="ec2",
+                status="queued",
+                message="Scheduled",
+            )
+        )
+        memory_session.add(
+            db_module.ScanSchedule(
+                id="sched-1",
+                user_id="user-pp",
+                connection_id=1,
+                cadence="daily",
+                regions=["us-east-1", "eu-west-1"],
+                use_ai=False,
+                send_digest=True,
+                enabled=True,
+                next_run_at=now,
+            )
+        )
+        memory_session.add(
+            db_module.AwsPriceCache(
+                service="ec2",
+                region="us-east-1",
+                sku_key="t3.micro",
+                hourly_usd=0.0104,
+                monthly_usd=7.59,
+                fetched_at=now,
+            )
+        )
+        memory_session.add(
+            db_module.AlertConfig(
+                id="ac-1",
+                user_id="user-pp",
+                connection_id=1,
+                role_arn="arn:aws:iam::123456789012:role/Tuff",
+                resource_type="ec2",
+                metric="cpu",
+                threshold=10.0,
+                threshold_type="below",
+            )
+        )
+        memory_session.add(
+            db_module.TriggeredAlert(
+                user_id="user-pp",
+                connection_id=1,
+                role_arn="arn:aws:iam::123456789012:role/Tuff",
+                config_id="ac-1",
+                resource_id="i-123",
+                resource_type="ec2",
+                metric="cpu",
+                value=2.0,
+                threshold=10.0,
+                condition="below",
+            )
+        )
+        memory_session.add(
+            db_module.ExecutionLog(
+                user_id="user-pp",
+                connection_id=1,
+                role_arn="arn:aws:iam::123456789012:role/Tuff",
+                resource_id="i-123",
+                action_type="stop_instance",
+                result={"ok": True},
+            )
+        )
+        memory_session.add(
+            db_module.ActionLog(
+                id="act-1",
+                user_id="user-pp",
+                connection_id=1,
+                role_arn="arn:aws:iam::123456789012:role/Tuff",
+                resource_id="i-123",
+                action="snooze",
+                resource_type="ec2",
+                reason="Maintenance window",
+                expires_at=now,
+            )
+        )
+        memory_session.commit()
+
+        assert memory_session.get(db_module.PayPalSale, "SALE-1") is not None
+        assert memory_session.get(db_module.BillingPlan, "indie:USD:monthly") is not None
+        assert memory_session.get(db_module.AwsWebhookEvent, "msg-1").user_id == "user-pp"
+        assert memory_session.get(db_module.ActionConfirmation, "tok-hash-1").is_destructive is True
+        assert memory_session.get(db_module.RemediationJob, "job-1").status == "queued"
+        assert memory_session.get(db_module.ScanSchedule, "sched-1").regions == ["us-east-1", "eu-west-1"]
+        assert memory_session.get(db_module.AwsPriceCache, ("ec2", "us-east-1", "t3.micro")).hourly_usd == 0.0104
+
+        inspector = inspect(memory_session.get_bind())
+        infra_indexes = {idx["name"] for idx in inspector.get_indexes("infrastructure_logs")}
+        assert "ix_infrastructure_logs_workspace_latest" in infra_indexes
+
+    def test_notification_channel_type_check_constraint(self, memory_session):
+        memory_session.add(
+            db_module.NotificationChannel(
+                user_id="user-1",
+                channel_type="pagerduty",
+                webhook_url="https://example.com/hook",
+            )
+        )
+        with pytest.raises(IntegrityError):
+            memory_session.commit()
+        memory_session.rollback()
+
+    def test_apply_rls_tenant_tables_synced(self):
+        expected = {
+            "user_subscriptions",
+            "payment_orders",
+            "alert_configs",
+            "triggered_alerts",
+            "infrastructure_logs",
+            "execution_logs",
+            "action_logs",
+            "aws_connections",
+            "notification_channels",
+            "action_confirmations",
+            "remediation_jobs",
+            "scan_schedules",
+            "aws_webhook_events",
+        }
+        assert set(apply_rls.TENANT_TABLES) == expected
+        assert "aws_price_cache" not in apply_rls.TENANT_TABLES
 
 
 def test_existing_scans_remain_unassigned_after_repeat_upgrade():

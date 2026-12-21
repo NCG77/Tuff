@@ -8,6 +8,7 @@ in future code cannot silently return another customer's data.
 Run it explicitly, it is not part of application start-up::
 
     python apply_rls.py --apply
+    python apply_rls.py --verify
     python apply_rls.py --revert    # roll back if it causes trouble
 
 Two things about the previous version of this script are worth knowing, because
@@ -61,9 +62,10 @@ logger = logging.getLogger("apply_rls")
 # argument to current_setting makes it return NULL instead of raising when the
 # variable has never been set.
 TENANT_SETTING = "app.current_user_id"
-_TENANT_EXPR = f"current_setting('{TENANT_SETTING}', true)"
+_TENANT_EXPR = f"NULLIF(current_setting('{TENANT_SETTING}', true), '')"
 
 # Every table below stores the Firebase uid in a text ``user_id`` column.
+# Note: ``aws_price_cache`` is intentionally excluded (global non-tenant cache).
 TENANT_TABLES = (
     "user_subscriptions",
     "payment_orders",
@@ -74,6 +76,10 @@ TENANT_TABLES = (
     "action_logs",
     "aws_connections",
     "notification_channels",
+    "action_confirmations",
+    "remediation_jobs",
+    "scan_schedules",
+    "aws_webhook_events",
 )
 
 
@@ -177,6 +183,108 @@ def apply_rls_policies(revert: bool = False) -> int:
     return 0
 
 
+def verify_rls_status() -> int:
+    """Verify RLS is enabled on all tenant tables and current role cannot bypass it."""
+    if engine.dialect.name != "postgresql":
+        logger.error(
+            "Row-level security verification requires PostgreSQL, but this database is '%s'.",
+            engine.dialect.name,
+        )
+        return 1
+
+    failures = 0
+    logger.info("Verifying row-level security on %d tenant tables\n", len(TENANT_TABLES))
+
+    with engine.connect() as conn:
+        role_row = conn.execute(
+            text(
+                """
+                SELECT r.rolname, r.rolsuper, r.rolbypassrls
+                FROM pg_roles r
+                WHERE r.rolname = current_user
+                """
+            )
+        ).mappings().one()
+        role_name = role_row["rolname"]
+
+        if role_row["rolsuper"]:
+            logger.error("  FAILED  role '%s' is SUPERUSER (bypasses RLS)", role_name)
+            failures += 1
+        else:
+            logger.info("  ok      role '%s' is not SUPERUSER", role_name)
+
+        if role_row["rolbypassrls"]:
+            logger.error("  FAILED  role '%s' has BYPASSRLS (rolbypassrls = true)", role_name)
+            failures += 1
+        else:
+            logger.info("  ok      role '%s' has rolbypassrls = false", role_name)
+
+        for table in TENANT_TABLES:
+            row = conn.execute(
+                text(
+                    """
+                    SELECT c.relrowsecurity, pg_get_userbyid(c.relowner) AS owner_name
+                    FROM pg_class c
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'public' AND c.relname = :table_name
+                    """
+                ),
+                {"table_name": table},
+            ).mappings().first()
+
+            if row is None:
+                logger.error("  FAILED  table public.%s does not exist", table)
+                failures += 1
+                continue
+
+            if not row["relrowsecurity"]:
+                logger.error("  FAILED  public.%s has relrowsecurity = false", table)
+                failures += 1
+            else:
+                logger.info("  ok      public.%s has relrowsecurity = true", table)
+
+            policy_name = f"tuff_tenant_isolation_{table}"
+            policy_exists = conn.execute(
+                text(
+                    """
+                    SELECT 1
+                    FROM pg_policies
+                    WHERE schemaname = 'public'
+                      AND tablename = :table_name
+                      AND policyname = :policy_name
+                    """
+                ),
+                {"table_name": table, "policy_name": policy_name},
+            ).first()
+            if not policy_exists:
+                logger.error("  FAILED  public.%s is missing policy '%s'", table, policy_name)
+                failures += 1
+            else:
+                logger.info("  ok      public.%s has policy '%s'", table, policy_name)
+
+            if row["owner_name"] == role_name:
+                logger.error(
+                    "  FAILED  role '%s' owns public.%s (table owners bypass RLS unless FORCE RLS)",
+                    role_name,
+                    table,
+                )
+                failures += 1
+            else:
+                logger.info(
+                    "  ok      role '%s' does not own public.%s (owner: %s)",
+                    role_name,
+                    table,
+                    row["owner_name"],
+                )
+
+    logger.info("")
+    if failures:
+        logger.error("RLS verification failed with %d issue(s).", failures)
+        return 1
+    logger.info("RLS verification passed: all tenant tables and role checks are enforced.")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group(required=True)
@@ -186,12 +294,18 @@ def main() -> int:
         help="Enable RLS and install the tenant-isolation policies.",
     )
     group.add_argument(
+        "--verify",
+        action="store_true",
+        help="Verify relrowsecurity, policies, and non-owner / NOBYPASSRLS role state.",
+    )
+    group.add_argument(
         "--revert",
         action="store_true",
         help="Drop the policies and disable RLS again.",
     )
     args = parser.parse_args()
-    # Required above, so --apply is implied whenever --revert is absent.
+    if args.verify:
+        return verify_rls_status()
     return apply_rls_policies(revert=args.revert)
 
 
