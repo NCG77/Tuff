@@ -16,13 +16,19 @@ if _BACKEND_DIR not in sys.path:
 
 from aws_engine import (
     AWSEngine,
+    SCANNER_GROUPS,
+    SENSITIVE_PUBLIC_PORTS,
+    build_terraform_onboarding_module,
     generate_remediation_artifacts,
+    normalize_service_filter,
+    _hcl_escape,
     _monthly_ec2_cost,
     _monthly_rds_cost,
     _monthly_ebs_cost,
     suggest_smaller_type,
     LOOKBACK_DAYS,
 )
+import aws_pricing
 
 
 class TestAWSEngineInitialization:
@@ -120,7 +126,17 @@ class TestAWSEngineInitialization:
 
     @patch("aws_engine.boto3.Session")
     @patch("aws_engine.boto3.client")
-    def test_init_with_role_arn_without_external_id(self, mock_boto_client, mock_session_cls):
+    def test_init_with_role_arn_without_external_id_rejected_by_default(self, mock_boto_client, mock_session_cls):
+        with pytest.raises(ValueError, match="external_id is required"):
+            AWSEngine(
+                region="eu-west-1",
+                role_arn="arn:aws:iam::123456789012:role/NoExtRole",
+            )
+        mock_boto_client.assert_not_called()
+
+    @patch("aws_engine.boto3.Session")
+    @patch("aws_engine.boto3.client")
+    def test_init_with_role_arn_without_external_id_explicit_override(self, mock_boto_client, mock_session_cls):
         mock_sts = MagicMock()
         mock_sts.assume_role.return_value = {
             "Credentials": {
@@ -134,6 +150,7 @@ class TestAWSEngineInitialization:
         AWSEngine(
             region="eu-west-1",
             role_arn="arn:aws:iam::123456789012:role/NoExtRole",
+            allow_empty_external_id=True,
         )
         assume_kwargs = mock_sts.assume_role.call_args.kwargs
         assert "ExternalId" not in assume_kwargs
@@ -457,22 +474,35 @@ class TestScanFunctions:
         ])
         mock_engine.scan_stopped_ec2 = MagicMock(return_value=[])
         mock_engine.scan_zombie_ebs = MagicMock(return_value=[])
+        mock_engine.scan_gp2_volumes = MagicMock(return_value=[])
         mock_engine.scan_public_s3 = MagicMock(return_value=[
             {"resource_id": "bucket-1", "resource_type": "S3_Bucket", "issue": "Public Access Block Disabled"}
         ])
+        mock_engine.scan_s3_hardening = MagicMock(return_value=[])
         mock_engine.scan_rds = MagicMock(return_value=[])
         mock_engine.scan_vpc = MagicMock(return_value=[])
         mock_engine.scan_scaling_candidates = MagicMock(return_value=[])
+        mock_engine.scan_nat_gateways = MagicMock(return_value=[])
+        mock_engine.scan_elastic_ips = MagicMock(return_value=[])
+        mock_engine.scan_aged_snapshots = MagicMock(return_value=[])
+        mock_engine.scan_idle_load_balancers = MagicMock(return_value=[])
+        mock_engine.scan_cloudwatch_logs = MagicMock(return_value=[])
+        mock_engine.scan_open_security_groups = MagicMock(return_value=[])
+        mock_engine.scan_idle_ai_endpoints = MagicMock(return_value=[])
 
         findings = mock_engine.execute_full_scan(include_global=True)
         assert len(findings) == 2
         mock_engine.scan_public_s3.assert_called_once()
+        mock_engine.scan_s3_hardening.assert_called_once()
+        mock_engine.scan_gp2_volumes.assert_called_once()
 
         # Without global
         mock_engine.scan_public_s3.reset_mock()
+        mock_engine.scan_s3_hardening.reset_mock()
         findings_no_global = mock_engine.execute_full_scan(include_global=False)
         assert len(findings_no_global) == 1
         mock_engine.scan_public_s3.assert_not_called()
+        mock_engine.scan_s3_hardening.assert_not_called()
 
     def test_deduplicate_helper(self):
         items = [
@@ -1187,7 +1217,7 @@ class TestSecurityGroupAndAIEndpointScanners:
                 }
             ]
         }
-        with pytest.raises(RuntimeError, match="No exposed public SSH/RDP/all-traffic ingress rules"):
+        with pytest.raises(RuntimeError, match="No exposed public SSH/RDP/DB/cache/admin/all-traffic ingress rules"):
             mock_engine.revoke_security_group_ingress("sg-safe")
         mock_ec2.revoke_security_group_ingress.assert_not_called()
 
@@ -1239,8 +1269,11 @@ class TestSecurityGroupAndAIEndpointScanners:
         mock_sm.describe_endpoint.side_effect = sm_describe
 
         def cw_stats(**kwargs):
-            ep_name = kwargs["Dimensions"][0]["Value"]
-            if ep_name == "active-ep":
+            ns = kwargs.get("Namespace")
+            dim_val = kwargs["Dimensions"][0]["Value"]
+            if ns == "AWS/Bedrock":
+                return {"Datapoints": [{"Sum": 0.0}]}
+            if dim_val == "active-ep":
                 return {"Datapoints": [{"Sum": 42.0}]}
             return {"Datapoints": [{"Sum": 0.0}]}
 
@@ -1287,6 +1320,7 @@ class TestSecurityGroupAndAIEndpointScanners:
         assert gpu_ep["issue"] == "Idle AI Endpoint"
         assert gpu_ep["estimated_monthly_cost"] == 730.0
         assert gpu_ep["actionable"] is False
+        assert gpu_ep["manual_review"] is True
 
         cpu_ep = by_id["idle-cpu-ep"]
         assert cpu_ep["resource_type"] == "sagemaker_endpoint"
@@ -1296,9 +1330,12 @@ class TestSecurityGroupAndAIEndpointScanners:
         bedrock_f = by_id["claude-prov-1"]
         assert bedrock_f["resource_type"] == "bedrock_provisioned_model"
         assert bedrock_f["issue"] == "Idle AI Endpoint"
-        assert bedrock_f["estimated_monthly_cost"] == 500.0
+        assert bedrock_f["estimated_monthly_cost"] == 0.0
+        assert bedrock_f["cost_estimate_source"] == "unknown"
         assert bedrock_f["metrics"]["model_units"] == 2
+        assert bedrock_f["metrics"]["cost_estimate_source"] == "unknown"
         assert bedrock_f["actionable"] is False
+        assert bedrock_f["manual_review"] is True
 
     def test_scan_idle_ai_endpoints_bedrock_client_error_graceful_fallback(self, mock_engine):
         mock_sm = MagicMock()
@@ -1333,6 +1370,11 @@ class TestSecurityGroupAndAIEndpointScanners:
         findings = mock_engine.scan_idle_ai_endpoints()
         assert len(findings) == 1
         assert findings[0]["resource_id"] == "idle-ep"
+        assert findings[0]["issue"] == "Unmonitored AI Endpoint"
+        assert findings[0]["severity"] == "low"
+        assert findings[0]["actionable"] is False
+        assert findings[0]["manual_review"] is True
+        assert findings[0]["metrics"]["invocations"] is None
         assert findings[0]["estimated_monthly_cost"] == 730.0
 
     def test_generate_remediation_artifacts_for_sg_sagemaker_and_bedrock(self):
@@ -1403,5 +1445,493 @@ class TestSecurityGroupAndAIEndpointScanners:
         assert "arn:aws:bedrock:us-east-1:123456789012:provisioned-model/xyz" in bedrock["cli_command"]
         assert 'resource "aws_bedrock_provisioned_model_throughput"' in bedrock["terraform_diff"]
         assert bedrock["reversible"] is False
+
+
+class TestAWSPricingModule:
+    """Test free AWS pricing client, regional multipliers, live Pricing API parsing, and caching."""
+
+    def setup_method(self):
+        aws_pricing.clear_memory_cache()
+
+    def test_offline_fallback_and_regional_multipliers(self):
+        east = aws_pricing.get_ec2_hourly_usd("t3.micro", region="us-east-1")
+        tokyo = aws_pricing.get_ec2_hourly_usd("t3.micro", region="ap-northeast-1")
+        assert east == 0.0104
+        assert tokyo > east
+
+        rds_single = aws_pricing.get_rds_hourly_usd("db.t3.micro", region="us-east-1", multi_az=False)
+        rds_multi = aws_pricing.get_rds_hourly_usd("db.t3.micro", region="us-east-1", multi_az=True)
+        assert rds_multi == round(rds_single * 2.0, 6)
+
+        assert aws_pricing.get_ebs_monthly_per_gb("gp2", region="us-east-1") == 0.10
+        assert aws_pricing.get_ebs_monthly_per_gb("gp3", region="us-east-1") == 0.08
+        assert aws_pricing.get_ebs_monthly_per_gb("gp2", region="eu-west-1") > 0.10
+
+    def test_live_pricing_api_parsed_and_cached_without_cost_explorer(self):
+        mock_client = MagicMock()
+        mock_client.get_products.return_value = {
+            "PriceList": [
+                json.dumps({
+                    "terms": {
+                        "OnDemand": {
+                            "SKU1.TERM1": {
+                                "priceDimensions": {
+                                    "DIM0": {"pricePerUnit": {"USD": "0.0000000000"}},
+                                    "DIM1": {"pricePerUnit": {"USD": "0.0250000000"}},
+                                }
+                            }
+                        }
+                    }
+                })
+            ]
+        }
+
+        first = aws_pricing.get_ec2_hourly_usd(
+            "t3.small", region="us-east-1", pricing_client=mock_client
+        )
+        second = aws_pricing.get_ec2_hourly_usd(
+            "t3.small", region="us-east-1", pricing_client=mock_client
+        )
+        assert first == 0.025
+        assert second == 0.025
+        # Second call hits in-memory cache
+        assert mock_client.get_products.call_count == 1
+
+    def test_live_pricing_api_fallback_on_error(self):
+        mock_client = MagicMock()
+        mock_client.get_products.side_effect = ClientError(
+            {"Error": {"Code": "AccessDeniedException", "Message": "Denied"}},
+            "GetProducts",
+        )
+        price = aws_pricing.get_ec2_hourly_usd(
+            "t3.micro", region="us-east-1", pricing_client=mock_client
+        )
+        assert price == 0.0104
+
+    def test_db_cache_hit_and_stale_expiry(self):
+        fresh_row = MagicMock()
+        fresh_row.hourly_usd = 0.042
+        fresh_row.monthly_usd = 30.66
+        fresh_row.fetched_at = datetime.now(timezone.utc).replace(tzinfo=None)
+
+        db_fresh = MagicMock()
+        db_fresh.query.return_value.filter.return_value.first.return_value = fresh_row
+
+        with patch("aws_pricing._load_price_cache_model", return_value=MagicMock()):
+            val = aws_pricing.get_ec2_hourly_usd("m5.large", region="us-west-2", db=db_fresh)
+            assert val == 0.042
+
+        aws_pricing.clear_memory_cache()
+        stale_row = MagicMock()
+        stale_row.hourly_usd = 0.999
+        stale_row.monthly_usd = 729.27
+        stale_row.fetched_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=10)
+
+        db_stale = MagicMock()
+        db_stale.query.return_value.filter.return_value.first.return_value = stale_row
+
+        with patch("aws_pricing._load_price_cache_model", return_value=MagicMock()):
+            val_stale = aws_pricing.get_ec2_hourly_usd("m5.large", region="us-west-2", db=db_stale)
+            assert val_stale == 0.096  # fell back to static us-west-2 estimate
+
+
+class TestHardenedScannersAndEscaping:
+    """Tests for missing CW metrics, Bedrock false positives, ASG safety, gp2->gp3, SG ports, S3 hardening, service filters, escaping, and TF onboarding."""
+
+    @pytest.fixture
+    def mock_engine(self):
+        aws_pricing.clear_memory_cache()
+        with patch("aws_engine.boto3.Session"):
+            return AWSEngine(region="us-east-1")
+
+    def test_missing_cloudwatch_datapoints_never_actionable(self, mock_engine):
+        now = datetime.now(timezone.utc)
+        mock_ec2 = MagicMock()
+        mock_elbv2 = MagicMock()
+        mock_cw = MagicMock()
+        mock_cw.get_metric_statistics.return_value = {"Datapoints": []}
+
+        # EC2 running > 24h with no CPU datapoints
+        ec2_pag = MagicMock()
+        ec2_pag.paginate.return_value = [{
+            "Reservations": [{"Instances": [{
+                "InstanceId": "i-unmonitored",
+                "InstanceType": "t3.medium",
+                "LaunchTime": now - timedelta(days=3),
+            }]}]
+        }]
+        mock_ec2.get_paginator.return_value = ec2_pag
+        mock_ec2.describe_nat_gateways.return_value = {
+            "NatGateways": [{
+                "NatGatewayId": "nat-unmonitored",
+                "State": "available",
+                "CreateTime": now - timedelta(days=5),
+            }]
+        }
+        mock_elbv2.describe_load_balancers.return_value = {
+            "LoadBalancers": [{
+                "LoadBalancerName": "alb-unmonitored",
+                "LoadBalancerArn": "arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/alb-unmonitored/abc",
+                "Type": "application",
+                "State": {"Code": "active"},
+                "CreatedTime": now - timedelta(days=5),
+            }]
+        }
+
+        def client_side_effect(svc):
+            if svc == "ec2":
+                return mock_ec2
+            if svc == "elbv2":
+                return mock_elbv2
+            if svc == "cloudwatch":
+                return mock_cw
+            return MagicMock()
+
+        mock_engine.client = MagicMock(side_effect=client_side_effect)
+
+        ec2_findings = mock_engine.scan_zombie_ec2()
+        assert len(ec2_findings) == 1
+        assert ec2_findings[0]["severity"] == "low"
+        assert ec2_findings[0]["actionable"] is False
+        assert ec2_findings[0]["manual_review"] is True
+        assert ec2_findings[0]["metrics"]["missing_metrics"] is True
+
+        nat_findings = mock_engine.scan_nat_gateways()
+        assert len(nat_findings) == 1
+        assert nat_findings[0]["issue"] == "Unmonitored NAT Gateway"
+        assert nat_findings[0]["severity"] == "low"
+        assert nat_findings[0]["actionable"] is False
+        assert nat_findings[0]["manual_review"] is True
+        assert nat_findings[0]["metrics"]["bytes_out_to_destination"] is None
+
+        lb_findings = mock_engine.scan_idle_load_balancers()
+        assert len(lb_findings) == 1
+        assert lb_findings[0]["issue"] == "Unmonitored Load Balancer"
+        assert lb_findings[0]["severity"] == "low"
+        assert lb_findings[0]["actionable"] is False
+        assert lb_findings[0]["manual_review"] is True
+        assert lb_findings[0]["metrics"]["traffic_sum"] is None
+
+    def test_scan_zombie_ec2_missing_network_in_is_manual_review(self, mock_engine):
+        now = datetime.now(timezone.utc)
+        mock_ec2 = MagicMock()
+        mock_cw = MagicMock()
+        ec2_pag = MagicMock()
+        ec2_pag.paginate.return_value = [{
+            "Reservations": [{"Instances": [{
+                "InstanceId": "i-no-net",
+                "InstanceType": "t3.medium",
+                "LaunchTime": now - timedelta(days=5),
+            }]}]
+        }]
+        mock_ec2.get_paginator.return_value = ec2_pag
+
+        def cw_stats(**kwargs):
+            if kwargs["MetricName"] == "CPUUtilization":
+                return {"Datapoints": [{"Average": 1.0}]}
+            return {"Datapoints": []}
+
+        mock_cw.get_metric_statistics.side_effect = cw_stats
+        mock_engine.client = MagicMock(
+            side_effect=lambda svc: mock_ec2 if svc == "ec2" else (mock_cw if svc == "cloudwatch" else MagicMock())
+        )
+        findings = mock_engine.scan_zombie_ec2()
+        assert len(findings) == 1
+        assert findings[0]["issue"] == "Unmonitored Instance"
+        assert findings[0]["severity"] == "low"
+        assert findings[0]["actionable"] is False
+        assert findings[0]["manual_review"] is True
+
+    def test_bedrock_skipped_when_no_datapoints_or_active(self, mock_engine):
+        mock_sm = MagicMock()
+        mock_sm.list_endpoints.return_value = {"Endpoints": []}
+        mock_bedrock = MagicMock()
+        mock_bedrock.list_provisioned_model_throughputs.return_value = {
+            "provisionedModelSummaries": [
+                {
+                    "provisionedModelName": "prov-no-data",
+                    "provisionedModelArn": "arn:aws:bedrock:us-east-1:123456789012:provisioned-model/nodata",
+                    "modelUnits": 1,
+                    "status": "InService",
+                },
+                {
+                    "provisionedModelName": "prov-active",
+                    "provisionedModelArn": "arn:aws:bedrock:us-east-1:123456789012:provisioned-model/active",
+                    "modelUnits": 1,
+                    "status": "InService",
+                },
+                {
+                    "provisionedModelName": "prov-idle",
+                    "provisionedModelArn": "arn:aws:bedrock:us-east-1:123456789012:provisioned-model/idle",
+                    "modelUnits": 3,
+                    "status": "InService",
+                },
+            ]
+        }
+        mock_cw = MagicMock()
+
+        def cw_stats(**kwargs):
+            model_id = kwargs["Dimensions"][0]["Value"]
+            if model_id.endswith("/nodata"):
+                return {"Datapoints": []}
+            if model_id.endswith("/active"):
+                return {"Datapoints": [{"Sum": 15.0}]}
+            return {"Datapoints": [{"Sum": 0.0}]}
+
+        mock_cw.get_metric_statistics.side_effect = cw_stats
+
+        def client_side_effect(svc):
+            return {"sagemaker": mock_sm, "bedrock": mock_bedrock, "cloudwatch": mock_cw}[svc]
+
+        mock_engine.client = MagicMock(side_effect=client_side_effect)
+
+        findings = mock_engine.scan_idle_ai_endpoints()
+        assert len(findings) == 1
+        assert findings[0]["resource_id"] == "prov-idle"
+        assert findings[0]["estimated_monthly_cost"] == 0.0
+        assert findings[0]["estimated_monthly_savings"] == 0.0
+        assert findings[0]["cost_estimate_source"] == "unknown"
+        assert findings[0]["manual_review"] is True
+        assert findings[0]["actionable"] is False
+
+    def test_asg_aware_ec2_and_scaling_candidates(self, mock_engine):
+        now = datetime.now(timezone.utc)
+        mock_ec2 = MagicMock()
+        mock_cw = MagicMock()
+        mock_asg = MagicMock()
+
+        ec2_pag = MagicMock()
+        ec2_pag.paginate.return_value = [{
+            "Reservations": [{"Instances": [{
+                "InstanceId": "i-asg-1",
+                "InstanceType": "t3.xlarge",
+                "LaunchTime": now - timedelta(days=10),
+            }]}]
+        }]
+        mock_ec2.get_paginator.return_value = ec2_pag
+
+        asg_pag = MagicMock()
+        asg_pag.paginate.return_value = [{
+            "AutoScalingInstances": [{
+                "InstanceId": "i-asg-1",
+                "AutoScalingGroupName": "prod-web-asg",
+            }]
+        }]
+        mock_asg.get_paginator.return_value = asg_pag
+
+        mock_cw.get_metric_statistics.return_value = {"Datapoints": [{"Average": 2.0}]}
+
+        def client_side_effect(svc):
+            return {"ec2": mock_ec2, "cloudwatch": mock_cw, "autoscaling": mock_asg}[svc]
+
+        mock_engine.client = MagicMock(side_effect=client_side_effect)
+
+        idle = mock_engine.scan_zombie_ec2()
+        assert len(idle) == 1
+        assert idle[0]["actionable"] is False
+        assert idle[0]["manual_review"] is True
+        assert idle[0]["metrics"]["auto_scaling_group"] == "prod-web-asg"
+        assert "Auto Scaling Group" in idle[0]["recommendation"]
+
+        scale = mock_engine.scan_scaling_candidates()
+        assert len(scale) == 1
+        assert scale[0]["actionable"] is False
+        assert scale[0]["manual_review"] is True
+        assert scale[0]["metrics"]["auto_scaling_group"] == "prod-web-asg"
+        assert "Auto Scaling Group" in scale[0]["recommendation"]
+
+    def test_scan_gp2_volumes_and_dedupe_with_unattached(self, mock_engine):
+        mock_ec2 = MagicMock()
+        pag = MagicMock()
+        pag.paginate.return_value = [{
+            "Volumes": [
+                {
+                    "VolumeId": "vol-gp2-inuse",
+                    "Size": 1000,
+                    "VolumeType": "gp2",
+                    "State": "in-use",
+                    "Attachments": [{"InstanceId": "i-1"}],
+                }
+            ]
+        }]
+        mock_ec2.get_paginator.return_value = pag
+        mock_engine.client = MagicMock(return_value=mock_ec2)
+
+        findings = mock_engine.scan_gp2_volumes()
+        assert len(findings) == 1
+        f = findings[0]
+        assert f["resource_id"] == "vol-gp2-inuse"
+        assert f["issue"] == "EBS gp2 to gp3 Migration"
+        assert f["estimated_monthly_cost"] == 100.0
+        assert f["estimated_monthly_savings"] == 20.0
+        assert f["actionable"] is False
+        assert f["manual_review"] is True
+
+        deduped = AWSEngine._deduplicate([
+            {"resource_id": "vol-x", "resource_type": "ebs_volume", "issue": "EBS gp2 to gp3 Migration"},
+            {"resource_id": "vol-x", "resource_type": "EBS_Volume", "issue": "Unattached Volume"},
+        ])
+        assert len(deduped) == 1
+        assert deduped[0]["issue"] == "Unattached Volume"
+
+    def test_scan_open_security_groups_db_cache_admin_ports(self, mock_engine):
+        db_ports = [3306, 5432, 1433, 27017, 6379, 9200, 2375]
+        for port in db_ports:
+            assert port in SENSITIVE_PUBLIC_PORTS
+
+        sgs = []
+        for idx, port in enumerate(db_ports):
+            ip_range_key = "Ipv6Ranges" if idx % 2 else "IpRanges"
+            cidr_entry = {"CidrIpv6": "::/0"} if idx % 2 else {"CidrIp": "0.0.0.0/0"}
+            sgs.append({
+                "GroupId": f"sg-port-{port}",
+                "GroupName": f"open-{port}",
+                "VpcId": "vpc-1",
+                "IpPermissions": [{
+                    "IpProtocol": "tcp",
+                    "FromPort": port,
+                    "ToPort": port,
+                    ip_range_key: [cidr_entry],
+                }],
+            })
+
+        mock_ec2 = MagicMock()
+        mock_ec2.describe_security_groups.return_value = {"SecurityGroups": sgs}
+        mock_engine.client = MagicMock(return_value=mock_ec2)
+
+        findings = mock_engine.scan_open_security_groups()
+        assert len(findings) == len(db_ports)
+        assert all(f["severity"] == "critical" for f in findings)
+
+    def test_scan_s3_hardening_and_access_denied_tolerance(self, mock_engine):
+        mock_s3 = MagicMock()
+        mock_s3.list_buckets.return_value = {
+            "Buckets": [{"Name": "risky-bucket"}, {"Name": "denied-bucket"}]
+        }
+        mock_s3.get_bucket_location.return_value = {"LocationConstraint": "ap-south-1"}
+
+        def get_policy(Bucket):
+            if Bucket == "denied-bucket":
+                raise ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "GetBucketPolicy")
+            return {
+                "Policy": json.dumps({
+                    "Version": "2012-10-17",
+                    "Statement": [{"Effect": "Allow", "Principal": "*", "Action": "s3:GetObject", "Resource": "*"}],
+                })
+            }
+
+        def get_encryption(Bucket):
+            if Bucket == "denied-bucket":
+                raise ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "GetBucketEncryption")
+            raise ClientError(
+                {"Error": {"Code": "ServerSideEncryptionConfigurationNotFoundError", "Message": "Missing"}},
+                "GetBucketEncryption",
+            )
+
+        def get_versioning(Bucket):
+            if Bucket == "denied-bucket":
+                raise ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "GetBucketVersioning")
+            return {}
+
+        def get_lifecycle(Bucket):
+            if Bucket == "denied-bucket":
+                raise ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "GetBucketLifecycleConfiguration")
+            return {"Rules": [{"ID": "other", "Status": "Enabled"}]}
+
+        mock_s3.get_bucket_policy.side_effect = get_policy
+        mock_s3.get_bucket_encryption.side_effect = get_encryption
+        mock_s3.get_bucket_versioning.side_effect = get_versioning
+        mock_s3.get_bucket_lifecycle_configuration.side_effect = get_lifecycle
+        mock_engine.client = MagicMock(return_value=mock_s3)
+
+        findings = mock_engine.scan_s3_hardening()
+        issues = {f["issue"] for f in findings}
+        assert all(f["resource_id"] == "risky-bucket" for f in findings)
+        assert issues == {
+            "Public Bucket Policy",
+            "Missing Default Bucket Encryption",
+            "Bucket Versioning Disabled",
+            "Missing Incomplete Multipart Upload Lifecycle Rule",
+        }
+        # _deduplicate preserves all distinct hardening findings on the same bucket
+        assert len(AWSEngine._deduplicate(findings)) == 4
+
+    def test_execute_full_scan_services_filter(self, mock_engine):
+        assert "ec2" in SCANNER_GROUPS and "s3" in SCANNER_GROUPS
+        assert normalize_service_filter(["security_groups", "bedrock"]) == {"sg", "ai"}
+        assert normalize_service_filter([]) == set()
+        assert normalize_service_filter(None) is None
+
+        mock_engine.scan_open_security_groups = MagicMock(return_value=[
+            {"resource_id": "sg-1", "resource_type": "security_group", "issue": "Open Security Group Ingress"}
+        ])
+        mock_engine.scan_zombie_ec2 = MagicMock(return_value=[])
+        mock_engine.scan_gp2_volumes = MagicMock(return_value=[])
+        mock_engine.scan_public_s3 = MagicMock(return_value=[])
+        mock_engine.scan_s3_hardening = MagicMock(return_value=[])
+
+        res = mock_engine.execute_full_scan(include_global=True, services=["sg"])
+        assert len(res) == 1
+        mock_engine.scan_open_security_groups.assert_called_once()
+        mock_engine.scan_zombie_ec2.assert_not_called()
+        mock_engine.scan_public_s3.assert_not_called()
+        mock_engine.scan_s3_hardening.assert_not_called()
+
+        # Empty services list yields empty result without raising RuntimeError
+        assert mock_engine.execute_full_scan(include_global=True, services=[]) == []
+
+    def test_remediation_artifact_shell_and_hcl_escaping(self):
+        malicious_id = "vol-1'; rm -rf / # $(id) \"${var.evil}\" %{if true}\n\x07"
+        art = generate_remediation_artifacts({
+            "resource_id": malicious_id,
+            "resource_type": "ebs_volume",
+            "issue": "Unattached Volume",
+            "region": "us-east-1; whoami",
+        })
+        # Shell command must quote both resource_id and region safely
+        assert "'us-east-1; whoami'" in art["cli_command"]
+        assert "vol-1'\"'\"'; rm -rf / #" in art["cli_command"]
+        # HCL string must escape quotes, interpolation, directive, newline, and control char
+        assert '\\"' in art["terraform_diff"]
+        assert "$${var.evil}" in art["terraform_diff"]
+        assert "%%{if true}" in art["terraform_diff"]
+        assert "\\n" in art["terraform_diff"]
+        assert "\\u0007" in art["terraform_diff"]
+
+        # Direct _hcl_escape check
+        assert _hcl_escape('a\\b"c${d}%{e}\nf') == 'a\\\\b\\"c$${d}%%{e}\\nf'
+
+        # gp2 -> gp3 migration artifact
+        gp2_art = generate_remediation_artifacts({
+            "resource_id": "vol-gp2",
+            "resource_type": "ebs_volume",
+            "issue": "EBS gp2 to gp3 Migration",
+            "region": "us-west-2",
+        })
+        assert "modify-volume" in gp2_art["cli_command"]
+        assert "--volume-type gp3" in gp2_art["cli_command"]
+        assert '+  type = "gp3"' in gp2_art["terraform_diff"]
+        assert gp2_art["reversible"] is True
+
+    def test_build_terraform_onboarding_module(self):
+        tf = build_terraform_onboarding_module('ext-${evil}-"123"', "123456789012")
+        assert 'name               = "TuffReadOnlyAuditRole"' in tf
+        assert "arn:aws:iam::123456789012:root" in tf
+        assert "sagemaker:ListEndpoints" in tf
+        assert "sagemaker:DescribeEndpoint" in tf
+        assert "bedrock:ListProvisionedModelThroughputs" in tf
+        assert "pricing:GetProducts" in tf
+        assert "s3:GetBucketPolicy" in tf
+        assert "s3:GetEncryptionConfiguration" in tf
+        assert "s3:GetBucketVersioning" in tf
+        assert "s3:GetLifecycleConfiguration" in tf
+        assert '$${evil}' in tf
+        assert '\\"123\\"' in tf
+
+        with pytest.raises(ValueError, match="external_id"):
+            build_terraform_onboarding_module("", "123456789012")
+        with pytest.raises(ValueError, match="12-digit"):
+            build_terraform_onboarding_module("ext-ok", "not-an-account")
+
 
 
