@@ -1,6 +1,24 @@
 import type { NextConfig } from "next";
 
-const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+const rawApiUrl = (process.env.NEXT_PUBLIC_API_URL || "").trim();
+if (process.env.VERCEL_ENV === "production") {
+  if (!rawApiUrl || !rawApiUrl.startsWith("https://")) {
+    throw new Error(
+      "NEXT_PUBLIC_API_URL must be set to an https:// URL in Vercel production builds.",
+    );
+  }
+}
+
+let apiOrigin = "http://localhost:8000";
+if (rawApiUrl) {
+  try {
+    apiOrigin = new URL(rawApiUrl).origin;
+  } catch {
+    throw new Error(
+      `NEXT_PUBLIC_API_URL is not a valid URL: "${rawApiUrl}".`,
+    );
+  }
+}
 
 // Build-time guardrail: never allow Razorpay secrets to be exposed in client bundles.
 const forbiddenClientEnvVars = [
@@ -43,9 +61,9 @@ const contentSecurityPolicy = [
   "font-src 'self' data: https://fonts.gstatic.com",
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   // 'unsafe-eval' is required by the Next.js / React dev runtime.
-  `script-src 'self' 'unsafe-inline'${isNextDev ? " 'unsafe-eval'" : ""} https://checkout.razorpay.com https://apis.google.com https://www.gstatic.com https://*.firebaseapp.com`,
-  "frame-src 'self' https://checkout.razorpay.com https://api.razorpay.com https://*.firebaseapp.com https://accounts.google.com",
-  `connect-src 'self' ${apiUrl} https://*.googleapis.com https://*.firebaseio.com https://securetoken.googleapis.com https://identitytoolkit.googleapis.com https://lumberjack.razorpay.com https://api.razorpay.com wss://*.firebaseio.com https://accounts.google.com`,
+  `script-src 'self' 'unsafe-inline'${isNextDev ? " 'unsafe-eval'" : ""} https://checkout.razorpay.com https://apis.google.com https://www.gstatic.com https://*.firebaseapp.com https://challenges.cloudflare.com`,
+  "frame-src 'self' https://checkout.razorpay.com https://api.razorpay.com https://*.firebaseapp.com https://accounts.google.com https://challenges.cloudflare.com",
+  `connect-src 'self' ${apiOrigin} https://*.googleapis.com https://*.firebaseio.com https://securetoken.googleapis.com https://identitytoolkit.googleapis.com https://lumberjack.razorpay.com https://api.razorpay.com wss://*.firebaseio.com https://accounts.google.com https://challenges.cloudflare.com https://*.ingest.sentry.io`,
   "worker-src 'self' blob:",
   "manifest-src 'self'",
 ].join("; ");
@@ -87,9 +105,8 @@ const nextConfig: NextConfig = {
 
   headers: async () => [
     {
-      // Every document response is private and must not be stored. The previous
-      // blanket `public, max-age=31536000, immutable` let browsers and any
-      // shared proxy or CDN cache authenticated dashboard HTML for a year.
+      // Apply security headers everywhere and default to non-cacheable private
+      // responses so authenticated dashboard routes cannot be stored by CDNs.
       source: "/:path*",
       headers: [
         ...securityHeaders,
@@ -97,9 +114,22 @@ const nextConfig: NextConfig = {
       ],
     },
     {
+      // Public marketing and trust-pack routes are static and safe to cache.
+      source: "/",
+      headers: [
+        { key: "Cache-Control", value: "public, max-age=0, s-maxage=3600, stale-while-revalidate=86400" },
+      ],
+    },
+    {
+      source: "/security",
+      headers: [
+        { key: "Cache-Control", value: "public, max-age=0, s-maxage=3600, stale-while-revalidate=86400" },
+      ],
+    },
+    {
       // Next.js already sets immutable caching on its own hashed build output,
       // so only the static assets in /public need a rule here.
-      source: "/:path*.(svg|png|jpg|jpeg|webp|ico|woff|woff2)",
+      source: "/:path*\\.(svg|png|jpg|jpeg|webp|ico|woff|woff2)",
       headers: [{ key: "Cache-Control", value: "public, max-age=86400, stale-while-revalidate=604800" }],
     },
   ],

@@ -1,0 +1,32 @@
+name: Scheduled Scans
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scheduled-scans
+  cancel-in-progress: false
+
+jobs:
+  trigger-scheduled-scans:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Trigger internal scheduled-scans endpoint
+        env:
+          TUFF_API_URL: ${{ secrets.TUFF_API_URL }}
+          TUFF_ADMIN_SECRET: ${{ secrets.TUFF_ADMIN_SECRET }}
+        run: |
+          if [ -z "$TUFF_API_URL" ] || [ -z "$TUFF_ADMIN_SECRET" ]; then
+            echo "TUFF_API_URL or TUFF_ADMIN_SECRET is not configured; skipping scheduled scan trigger."
+            exit 0
+          fi
+          curl --fail-with-body --silent --show-error --max-time 300 \
+            -X POST "${TUFF_API_URL%/}/api/internal/scheduled-scans/run" \
+            -H "X-Tuff-Admin-Secret: ${TUFF_ADMIN_SECRET}" \
+            -H "Content-Type: application/json"

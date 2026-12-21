@@ -1,0 +1,35 @@
+# VCS and IDE metadata
+.git/
+.github/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Node / Next.js artifacts
+node_modules/
+.next/
+out/
+tsconfig.tsbuildinfo
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+.venv/
+backend/.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Secrets, local env files, and local DBs
+.env
+.env.*
+backend/.env
+backend/.env.*
+*.db
+*.sqlite
+*.sqlite3
+
+# Tests and docs
+docs/
+backend/tests/

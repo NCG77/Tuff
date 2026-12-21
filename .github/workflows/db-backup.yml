@@ -1,0 +1,68 @@
+name: Database Backup
+
+on:
+  schedule:
+    # Weekly backup every Sunday at 03:00 UTC.
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: db-backup-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    name: Encrypted pg_dump Artifact
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DATABASE_URL_UNPOOLED: ${{ secrets.DATABASE_URL_UNPOOLED }}
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      BACKUP_PASSPHRASE: ${{ secrets.BACKUP_ENCRYPTION_PASSPHRASE }}
+    steps:
+      - name: Check required secrets
+        id: check
+        run: |
+          if [ -z "${DATABASE_URL_UNPOOLED:-$DATABASE_URL}" ]; then
+            echo "Skipping backup: DATABASE_URL_UNPOOLED / DATABASE_URL secret is not configured."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$BACKUP_PASSPHRASE" ]; then
+            echo "Skipping backup: BACKUP_ENCRYPTION_PASSPHRASE secret is not configured."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Install PostgreSQL client tools
+        if: steps.check.outputs.ready == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-client
+
+      - name: Dump and encrypt database
+        if: steps.check.outputs.ready == 'true'
+        id: dump
+        run: |
+          set -euo pipefail
+          STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+          ARCHIVE="tuff-db-${STAMP}.dump.gpg"
+          DB_URI="${DATABASE_URL_UNPOOLED:-$DATABASE_URL}"
+          pg_dump --format=custom --no-owner --no-privileges "$DB_URI" \
+            | gpg --batch --yes --symmetric --cipher-algo AES256 \
+                  --passphrase-fd 3 --output "$ARCHIVE" 3<<<"$BACKUP_PASSPHRASE"
+          echo "archive=${ARCHIVE}" >> "$GITHUB_OUTPUT"
+          ls -lh "$ARCHIVE"
+
+      - name: Upload encrypted backup artifact
+        if: steps.check.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: db-backup-${{ github.run_id }}
+          path: ${{ steps.dump.outputs.archive }}
+          retention-days: 30
+          if-no-files-found: error

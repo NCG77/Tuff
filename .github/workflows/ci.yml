@@ -17,6 +17,7 @@ jobs:
   frontend:
     name: Frontend (Type-check, Lint, Build)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -30,11 +31,18 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Audit high-severity npm dependencies
+        continue-on-error: true
+        run: npm audit --audit-level=high --omit=dev
+
       - name: Type-check
         run: npm run type-check
 
       - name: Lint
         run: npm run lint
+
+      - name: Run frontend unit tests
+        run: npm run test:unit
 
       - name: Build Next.js production bundle
         env:
@@ -50,6 +58,7 @@ jobs:
   backend:
     name: Backend (Pytest)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -64,10 +73,74 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r backend/requirements.txt pytest
+          pip install -r backend/requirements.txt pytest pip-audit ruff
+
+      - name: Check Python syntax and undefined names
+        run: ruff check backend --select E9,F63,F7,F82
+
+      - name: Audit Python dependencies
+        continue-on-error: true
+        run: pip-audit -r backend/requirements.txt
 
       - name: Run pytest suite
         env:
-          ENVIRONMENT: development
+          ENVIRONMENT: test
           FIREBASE_PROJECT_ID: ci-placeholder
         run: pytest backend/tests
+
+  backend-postgres-rls:
+    name: Backend (Postgres Migrations & RLS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_postgres_password
+          POSTGRES_DB: tuff_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt pytest
+
+      - name: Ensure PostgreSQL client is available
+        run: |
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+
+      - name: Run Alembic migrations and provision app role
+        env:
+          DATABASE_URL_UNPOOLED: postgresql+psycopg://postgres:ci_postgres_password@localhost:5432/tuff_ci
+          DATABASE_URL: postgresql+psycopg://postgres:ci_postgres_password@localhost:5432/tuff_ci
+          PGPASSWORD: ci_postgres_password
+        run: |
+          (cd backend && alembic upgrade head)
+          psql -h localhost -U postgres -d tuff_ci -v ON_ERROR_STOP=1 -f backend/scripts/provision_db_roles.sql
+
+      - name: Run Postgres RLS isolation tests
+        env:
+          ENVIRONMENT: test
+          FIREBASE_PROJECT_ID: ci-placeholder
+          TEST_POSTGRES_URL: postgresql+psycopg://postgres:ci_postgres_password@localhost:5432/tuff_ci
+        run: pytest backend/tests/test_rls_postgres.py

@@ -1,0 +1,77 @@
+services:
+  - type: web
+    name: tuff-backend
+    runtime: docker
+    plan: free
+    rootDir: backend
+    healthCheckPath: /api/health/live
+    autoDeploy: true
+    envVars:
+      - key: PORT
+        value: "8000"
+      - key: ENVIRONMENT
+        value: production
+      - key: LOG_FORMAT
+        value: json
+      - key: TUFF_ALLOW_LIVE_DESTRUCTIVE
+        value: "false"
+      - key: TUFF_MCP_ALLOW_WRITE
+        value: "false"
+      - key: TUFF_GROQ_ZDR_VERIFIED
+        value: "false"
+      - key: PAYPAL_MODE
+        value: live
+      - key: DATABASE_URL
+        sync: false
+      - key: DATABASE_URL_UNPOOLED
+        sync: false
+      - key: FRONTEND_URL
+        sync: false
+      - key: FIREBASE_PROJECT_ID
+        sync: false
+      - key: FIREBASE_CREDENTIALS_JSON
+        sync: false
+      - key: TUFF_AWS_ACCOUNT_ID
+        sync: false
+      - key: TUFF_CFN_TEMPLATE_URL
+        sync: false
+      - key: TUFF_SECRET_ENCRYPTION_KEY
+        sync: false
+      - key: ENCRYPTION_KEY
+        sync: false
+      - key: TUFF_ENABLE_LIVE_PRICING
+        value: "false"
+      - key: TUFF_ADMIN_SECRET
+        sync: false
+      - key: TUFF_MCP_BEARER_TOKEN
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: RAZORPAY_WEBHOOK_SECRET
+        sync: false
+      - key: PAYPAL_CLIENT_ID
+        sync: false
+      - key: PAYPAL_CLIENT_SECRET
+        sync: false
+      - key: PAYPAL_WEBHOOK_ID
+        sync: false
+      - key: PAYPAL_PRODUCT_ID
+        sync: false
+      - key: UPSTASH_REDIS_REST_URL
+        sync: false
+      - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false
+      - key: SENTRY_DSN
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: RESEND_FROM_EMAIL
+        sync: false
+      - key: TURNSTILE_SECRET_KEY
+        sync: false
