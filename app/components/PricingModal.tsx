@@ -144,7 +144,7 @@ const TIERS: TierConfig[] = [
       '15 AI explanations / mo',
       'No-AI scans & dry-run diffs',
       '13+ checks across 12+ AWS services',
-      'Local uvx tuff-mcp (read-only default)',
+      'Local tuff-mcp (from repo; PyPI soon)',
     ],
     ctaLabel: 'Continue on Free',
   },
@@ -551,7 +551,7 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
             Plans and billing
           </h2>
           <p className="tuff-pricing-subtitle">
-            Start free with local <code>uvx tuff-mcp</code>, or automate AWS waste detection across
+            Start free with local <code>tuff-mcp</code> (run from repo; PyPI soon), or automate AWS waste detection across
             accounts, Slack/Discord, and GitHub Fix-as-a-PR.
           </p>
 

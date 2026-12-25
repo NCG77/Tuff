@@ -28,9 +28,24 @@ const THEME_INIT_SCRIPT = `
 `;
 
 export const metadata: Metadata = {
-  title: "Tuff - Cloud Security and Cost Optimization Tool",
+  metadataBase: new URL("https://tuff-phi.vercel.app"),
+  title: "Tuff — Zero-Custody AWS Cost & Security Scanner",
   description:
-    "Tuff is a tool designed to help developers identify and fix security vulnerabilities and cost inefficiencies in their cloud infrastructure. With Tuff, you can easily analyze your cloud environment, receive actionable insights, and implement best practices for both security and cost optimization.",
+    "Audit 12 AWS services via read-only cross-account IAM, generate Fix-as-a-PR Terraform diffs, and run the free local tuff-mcp server — with zero static AWS keys.",
+  openGraph: {
+    type: "website",
+    siteName: "Tuff",
+    title: "Tuff — Zero-Custody AWS Cost & Security Scanner",
+    description:
+      "13+ read-only checks across 12+ AWS services, Terraform PR diffs, ZDR AI insights, and a free local MCP server.",
+    url: "https://tuff-phi.vercel.app",
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: "Tuff — Zero-Custody AWS Cost & Security Scanner",
+    description:
+      "Stop paying for idle AWS infrastructure with zero-custody IAM audits, Terraform diffs, and local MCP.",
+  },
 };
 
 export default function RootLayout({

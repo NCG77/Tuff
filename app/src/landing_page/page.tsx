@@ -37,7 +37,7 @@ const LANDING_TIERS: LandingTier[] = [
       '15 AI explanations / mo',
       'No-AI scans & dry-run diffs',
       '13+ checks across 12+ AWS services',
-      'Local uvx tuff-mcp (read-only default)',
+      'Local tuff-mcp (from repo; PyPI soon)',
     ],
     ctaLabel: 'Start Free',
     href: '/src/signup_page',
@@ -327,7 +327,7 @@ export default function LandingPage() {
   useEffect(() => {
     if (!terminalRef.current) return;
     const lines = [
-      { t: 'dim', s: '# Tuff · Zero-Custody FinOps Engine (uvx tuff-mcp · 7 tools)' },
+      { t: 'dim', s: '# Tuff · Zero-Custody FinOps Engine (local tuff-mcp · 7 tools)' },
       { t: '', s: '' },
       { t: 'dim', s: '> sts:AssumeRole + ExternalId → ephemeral read-only session' },
       { t: 'dim', s: '> Auditing 13+ checks across 12+ AWS services (incl. SageMaker & Bedrock)...' },
@@ -500,14 +500,14 @@ export default function LandingPage() {
             </h1>
             <p className="subtitle fade-up d4">
               Zero-custody FinOps via sts:AssumeRole + ExternalId, a lean 7-tool local MCP
-              (uvx tuff-mcp), and Fix-as-a-PR Terraform &amp; CLI diffs.
+              (tuff-mcp, run from repo · PyPI coming soon), and Fix-as-a-PR Terraform &amp; CLI diffs.
             </p>
           </div>
 
           <div className="hero-bottom fade-up d5">
             <div className="hero-footnote">
               sts:AssumeRole · ExternalId<br />
-              uvx tuff-mcp · Fix-as-a-PR
+              local tuff-mcp · Fix-as-a-PR
             </div>
             <div className="hero-corner">
               Read-only by default<br />
@@ -537,7 +537,7 @@ export default function LandingPage() {
           <div className="metric">
             <div className="metric-num">100%</div>
             <div className="metric-label">Actions need your approval</div>
-            <div className="metric-sub">Read-only uvx tuff-mcp default · Terraform/CLI PR diffs</div>
+            <div className="metric-sub">Read-only tuff-mcp default · Terraform/CLI PR diffs</div>
           </div>
         </div>
 
@@ -582,7 +582,7 @@ export default function LandingPage() {
               <div className="phase-title">Interface</div>
               <div className="phase-desc">
                 Explore findings in the Next.js console or locally via the lean 7-tool{' '}
-                <code>uvx tuff-mcp</code> server (read-only by default; <code>--allow-write</code>{' '}
+                <code>uvx --from ./backend tuff-mcp</code> server (PyPI coming soon; read-only by default; <code>--allow-write</code>{' '}
                 opt-in).
               </div>
             </div>

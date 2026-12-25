@@ -93,7 +93,7 @@ export default function HelpPanel({ onUpgradeClick }: { onUpgradeClick: () => vo
             <div className={styles.helpIconBox}>
               <Terminal size={22} />
             </div>
-            <h3 className={styles.helpSectionTitle}>Local IDE &amp; Agent MCP (uvx tuff-mcp)</h3>
+            <h3 className={styles.helpSectionTitle}>Local IDE &amp; Agent MCP (tuff-mcp)</h3>
           </div>
 
           <div className={styles.helpBody}>
@@ -104,16 +104,16 @@ export default function HelpPanel({ onUpgradeClick }: { onUpgradeClick: () => vo
             <ol>
               <li>
                 <strong>Launch locally:</strong> Install <code>uv</code> (Python package runner) and
-                configure your MCP client with <code>uvx tuff-mcp</code>. It uses your local AWS
+                configure your MCP client with <code>uvx --from ./backend tuff-mcp</code> (PyPI coming soon). It uses your local AWS
                 SSO/profile credentials without sending keys to any external server.
               </li>
               <li>
-                <strong>Read-Only by Default:</strong> By default, <code>uvx tuff-mcp</code> exposes
+                <strong>Read-Only by Default:</strong> By default, <code>tuff-mcp</code> exposes
                 read-only inspection and Fix-as-a-PR Terraform HCL / AWS CLI diff generation.
               </li>
               <li>
                 <strong>Opt-in Mutations:</strong> Direct execution tools remain locked unless you
-                explicitly start the server with <code>uvx tuff-mcp --allow-write</code> and confirm
+                explicitly start the server with <code>uvx --from ./backend tuff-mcp --allow-write</code> and confirm
                 each action.
               </li>
             </ol>
@@ -209,7 +209,7 @@ export default function HelpPanel({ onUpgradeClick }: { onUpgradeClick: () => vo
               <li>
                 <strong>Free / Local MCP ($0 / ₹0):</strong> 1 AWS account, manual scans, 15 AI
                 explanations/mo, <strong>No-AI / Deterministic Mode</strong>, CLI &amp; Terraform
-                diffs, and unlimited local <code>uvx tuff-mcp</code>.
+                diffs, and unlimited local <code>uvx --from ./backend tuff-mcp</code> (PyPI coming soon).
               </li>
               <li>
                 <strong>Indie / Builder ($19/mo · $190/yr | ₹999/mo · ₹9,999/yr):</strong> Up to 3

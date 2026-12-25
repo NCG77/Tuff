@@ -66,7 +66,7 @@ const TRUST_PILLARS: TrustCard[] = [
       {
         label: 'Single-Use Confirmation Tokens (5-min TTL)',
         detail:
-          'State-changing and destructive actions require an explicit single-use confirmation token (CSPRNG, SHA-256 hashed, 5-minute TTL) bound to the user, connection, resource, region, and action type. Local uvx tuff-mcp stays read-only unless --allow-write is passed.',
+          'State-changing and destructive actions require an explicit single-use confirmation token (CSPRNG, SHA-256 hashed, 5-minute TTL) bound to the user, connection, resource, region, and action type. Local tuff-mcp (uvx --from ./backend tuff-mcp; PyPI coming soon) stays read-only unless --allow-write is passed.',
       },
       {
         label: 'Destructive Safeguards & Rollback Warnings (Startup+)',
@@ -198,7 +198,7 @@ function PillarIcon({ icon }: { icon: TrustCard['icon'] }) {
  * Public Security & Trust Pack page rendered at `/security`.
  *
  * Documents Tuff's zero-custody AWS onboarding (`sts:AssumeRole` + `ExternalId`),
- * read-only default scanners and `uvx tuff-mcp` gate, Zero Data Retention (ZDR)
+ * read-only default scanners and `tuff-mcp` gate, Zero Data Retention (ZDR)
  * LLM routing with pre-inference pseudonymization, infrastructure sub-processors,
  * and service limitation-of-liability terms.
  */
@@ -545,7 +545,7 @@ export default function SecurityPage() {
                   className="px-1.5 py-0.5 rounded text-xs"
                   style={{ background: 'var(--bg-subtle)', color: 'var(--accent-strong)' }}
                 >
-                  uvx tuff-mcp --allow-write
+                  uvx --from ./backend tuff-mcp --allow-write
                 </code>
                 .
               </li>

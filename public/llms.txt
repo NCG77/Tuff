@@ -1,0 +1,35 @@
+# Tuff
+
+> Zero-custody AWS infrastructure waste and security scanner with Fix-as-a-PR Terraform diffs, CloudTrail least-privilege IAM, scan-over-scan drift detection, and a free local MCP server.
+
+## Key Pages
+
+- [Home](https://tuff-phi.vercel.app/): Overview of AWS waste scanning, zero-custody IAM onboarding, remediation diffs, and pricing.
+- [Security & Trust Pack](https://tuff-phi.vercel.app/security): Zero-custody architecture, read-only defaults, single-use confirmation tokens, fail-closed ZDR AI routing, redaction, and sub-processor isolation.
+- [Demo Video](https://youtu.be/WhWnkBHnzdY): Product walkthrough video.
+- [GitHub Repository](https://github.com/NCG77/Tuff): Source repository (MCP server lives in `backend/`).
+
+## Capabilities (13+ Checks Across 12+ AWS Services)
+
+- EC2 (idle, stopped, rightsizing, ASG guards), EBS (unattached volumes and `gp2`→`gp3` online migration), S3 public access exposure, VPC unused, RDS idle, NAT Gateways, Elastic IPs, Aged EBS Snapshots, Idle Load Balancers (ELB/ALB/NLB), CloudWatch Logs unbounded retention, Open Security Groups (`0.0.0.0/0` and `::/0` SSH/RDP, DB/cache ports, and all-traffic ingress with `revoke_sg_ingress`), and Idle AI Endpoints (SageMaker real-time endpoints and Bedrock provisioned model throughputs). Pricing uses the free, 7-day-cached AWS Price List API.
+- Zero-custody onboarding via cross-account IAM (`sts:AssumeRole` + server-generated per-tenant `ExternalId`) with one-click CloudFormation Quick-Create, Terraform module, and multi-account workspaces; no static AWS keys stored.
+- Safe Fix-as-a-PR Markdown proposals under `.tuff/remediations/*.md` (Startup+), deterministic Terraform HCL diffs, and AWS CLI remediation commands. Live mutations require single-use 5-minute CSPRNG SHA-256-hashed confirmation tokens (`POST /api/execute/confirm`), async polling for `scale_instance`, and `TUFF_ALLOW_LIVE_DESTRUCTIVE=true` + Startup+ tier + typed `confirm_resource_id` for destructive actions (including `release_eip`).
+- Fail-closed Zero Data Retention (ZDR) AI routing: enforces OpenRouter ZDR (`zdr: true`, `data_collection: "deny"`); Groq fallback is disabled unless `TUFF_GROQ_ZDR_VERIFIED=true`. Supports deterministic No-AI mode (`use_ai=false`, 0 quota).
+- Pre-inference redaction strips tags and masks AWS account IDs, ARNs, IPv4 & IPv6 addresses, resource IDs, DNS/SG/log group/endpoint names, and inline secret values (AWS keys, API/payment tokens, webhook URLs, DB URIs, and auth headers).
+- Scan-over-scan security drift drawer (`GET /api/scans/drift`, Indie+), daily/weekly scheduled scans (`/api/schedules`, Indie+, triggered via `.github/workflows/scheduled-scans.yml`), SSRF-safe Slack/Discord/Resend email notifications encrypted at rest (HKDF-SHA256 + AES-256-GCM), CloudTrail least-privilege IAM + Access Analyzer (Startup+), audit Report Builder exports (JSON/Markdown/HTML, Startup+; white-label custom `brand_name`/`logo_url` on Agency), and cross-account portfolio rollup (Agency).
+- 8-tool MCP server (`tuff-mcp` v0.2.0): 7 read-only tools (including `tuff_prepare_remediation` for single-use confirmation tokens) and 1 write tool (`tuff_remediate_resource`, `dry_run=true` default and gated by `--allow-write`). Supports local `stdio` and multi-tenant Bearer-authenticated `streamable-http` (`>=32`-char `TUFF_MCP_BEARER_TOKEN` or verified Firebase ID tokens). Run from repo today via `uvx --from ./backend tuff-mcp` (PyPI publish pending).
+
+## Pricing (2026 Plans)
+
+PayPal handles USD subscriptions; Razorpay handles INR subscriptions (both monthly and yearly).
+
+- Free / Local MCP: $0 / ₹0 — 1 AWS account, manual scans across 12+ AWS services, 15 AI explanations/mo, No-AI scans & dry-run diffs, unlimited local `tuff-mcp` (from repo; PyPI pending).
+- Indie / Builder: $19/mo ($190/yr) · ₹999/mo (₹9,999/yr) — up to 3 AWS accounts, 10,000 AI explanations/mo, drift history, alerts, scheduled scans, Slack/Discord/Email notifications.
+- Startup / Team: $49/mo ($490/yr) · ₹2,999/mo (₹29,999/yr) — up to 10 AWS accounts, 50,000 AI explanations/mo, gated destructive remediation, GitHub Fix-as-a-PR proposals, CloudTrail least-privilege IAM + Access Analyzer, audit report exports.
+- Agency / Consultant: $129/mo ($1,290/yr) · ₹7,999/mo (₹79,999/yr) — up to 25 client AWS accounts, 200,000 AI explanations/mo, white-label HTML/JSON/Markdown reports, cross-account portfolio rollup.
+
+## Important Limitations
+
+- `tuff-mcp` is not yet published on PyPI; run it from this repository via `uvx --from ./backend tuff-mcp`.
+- Groq ZDR fallback is fail-closed and disabled unless `TUFF_GROQ_ZDR_VERIFIED=true`.
+- Scheduled scans are dispatched via GitHub Actions cron (`.github/workflows/scheduled-scans.yml`) calling the backend rather than an always-on in-app scheduler worker.
