@@ -1420,6 +1420,8 @@ class AWSEngine:
                     logger.info("Skipping lifecycle check for bucket %s: %s", bucket_name, code or exc)
 
         return findings
+
+    def _vpc_dependency_inventory(self, ec2_client, vpc_id: str) -> dict:
         """Collect what would block or need cleanup before DeleteVpc."""
 
         def _ids(items, key):

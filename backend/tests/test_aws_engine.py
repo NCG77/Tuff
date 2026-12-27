@@ -419,20 +419,26 @@ class TestScanFunctions:
         paginator.paginate.return_value = [{"Vpcs": [vpc]}]
         mock_ec2.get_paginator.return_value = paginator
 
-        # Mock inventory returning empty dependencies
-        mock_engine._vpc_dependency_inventory = MagicMock(return_value={
-            "eni_count": 0,
-            "nat_gateway_count": 0,
-            "subnet_count": 0,
-            "internet_gateway_count": 0,
-            "endpoint_count": 0,
-            "peering_count": 0,
-            "hard_blockers": [],
-            "cleanup_items": [],
-        })
+        for describe in (
+            mock_ec2.describe_network_interfaces,
+            mock_ec2.describe_nat_gateways,
+            mock_ec2.describe_subnets,
+            mock_ec2.describe_internet_gateways,
+            mock_ec2.describe_egress_only_internet_gateways,
+            mock_ec2.describe_route_tables,
+            mock_ec2.describe_security_groups,
+            mock_ec2.describe_network_acls,
+            mock_ec2.describe_vpc_endpoints,
+            mock_ec2.describe_vpc_peering_connections,
+            mock_ec2.describe_vpn_gateways,
+        ):
+            describe.return_value = {}
         mock_engine.client = MagicMock(return_value=mock_ec2)
 
         findings = mock_engine.scan_vpc()
+        mock_ec2.describe_network_interfaces.assert_called_once_with(
+            Filters=[{"Name": "vpc-id", "Values": ["vpc-test123"]}]
+        )
         assert len(findings) == 1
         assert findings[0]["resource_id"] == "vpc-test123"
         assert findings[0]["issue"] == "Unused VPC"
