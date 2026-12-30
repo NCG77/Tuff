@@ -290,8 +290,32 @@ Review existing external subscriptions before cutover. Existing mandates cannot 
 ### Render / Backend Hosting (`render.yaml` & `backend/Dockerfile`)
 The repository includes a multi-stage, non-root `backend/Dockerfile` (`python:3.11-slim`, user `tuff`, healthcheck on `/api/health/live`) and a Render Blueprint at `render.yaml` (`runtime: docker`, `rootDir: backend`, `healthCheckPath: /api/health/live`, `LOG_FORMAT=json`, fail-closed defaults).
 1. Deploy via Blueprint (`render.yaml`) or create a Docker Web Service pointing to `backend/`.
-2. Set runtime secrets: `DATABASE_URL` (non-owner `tuff_app` role with `?sslmode=require`), `DATABASE_URL_UNPOOLED` (migrations/backups only), `FRONTEND_URL` (exact HTTPS origins, no wildcards), `FIREBASE_PROJECT_ID`, `TUFF_AWS_ACCOUNT_ID`, `TUFF_SECRET_ENCRYPTION_KEY`, `TUFF_ADMIN_SECRET`, AI keys (`OPENROUTER_API_KEY` / `GROQ_API_KEY`, keeping `TUFF_GROQ_ZDR_VERIFIED=false` until verified), billing secrets (`RAZORPAY_*`, `PAYPAL_*`), and optional SaaS integrations (`UPSTASH_REDIS_REST_*`, `SENTRY_DSN`, `RESEND_*`, `TURNSTILE_SECRET_KEY`).
+2. Set runtime secrets: `DATABASE_URL` (non-owner `tuff_app` role with `?sslmode=require`), `DATABASE_URL_UNPOOLED` (migrations/backups only), `FRONTEND_URL` (exact HTTPS origins, no wildcards), `FIREBASE_PROJECT_ID`, `TUFF_AWS_ACCOUNT_ID`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_DEFAULT_REGION`, `TUFF_SECRET_ENCRYPTION_KEY`, `TUFF_ADMIN_SECRET`, AI keys (`OPENROUTER_API_KEY` / `GROQ_API_KEY`, keeping `TUFF_GROQ_ZDR_VERIFIED=false` until verified), billing secrets (`RAZORPAY_*`, `PAYPAL_*`), and optional SaaS integrations (`UPSTASH_REDIS_REST_*`, `SENTRY_DSN`, `RESEND_*`, `TURNSTILE_SECRET_KEY`).
 3. Point uptime monitoring (e.g., **Better Stack**) at `GET /api/health/live` (zero-DB liveness probe) and use `GET /api/health/ready` for DB readiness checks.
+
+#### AWS STS Caller Account Setup (Tuff's Own Account)
+The backend uses Tuff's own minimal AWS account only to call `sts:AssumeRole` into customer-owned IAM roles.
+
+1. **Create a dedicated AWS account for Tuff:** Enable MFA on the root user immediately, **never create root access keys**, and add a `$1` monthly cost alert in **AWS Budgets**.
+2. **Create a minimal IAM policy (`TuffAssumeRoleOnly`):**
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Effect": "Allow",
+         "Action": "sts:AssumeRole",
+         "Resource": "arn:aws:iam::*:role/TuffReadOnlyAuditRole"
+       }
+     ]
+   }
+   ```
+   *Use `"Resource": "arn:aws:iam::*:role/*"` only if you allow customers to connect custom IAM role names.*
+3. **Create a programmatic IAM user (`tuff-backend-sts`):** Leave console access disabled, attach only `TuffAssumeRoleOnly`, and generate one access key pair (**Application running outside AWS**).
+4. **Configure Render (or local overrides):** Set `TUFF_AWS_ACCOUNT_ID` (the 12-digit ID of this account), `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_DEFAULT_REGION=us-east-1` strictly in Render's **Environment** tab (or gitignored `backend/.env.local`). Never commit them to Git or expose them in `NEXT_PUBLIC_*` variables.
+5. **`TUFF_CFN_TEMPLATE_URL` is optional:** Leave it unset if you are not hosting the CloudFormation template on S3; `quick_create_url` will be empty, while **Copy CloudFormation YAML** and the **Terraform HCL Module** tab in the dashboard still work whenever `TUFF_AWS_ACCOUNT_ID` is set.
+
+*Cost & rotation:* AWS STS `AssumeRole` calls and the short-lived 15-minute session tokens (`DurationSeconds=900` in `backend/aws_engine.py`) are **$0** and fetched fresh in memory per request (never persisted). If `AWS_ACCESS_KEY_ID` or `AWS_SECRET_ACCESS_KEY` is ever exposed, delete the key in IAM (`tuff-backend-sts`), create a replacement key, and update Render's Environment tab immediately.
 
 ### Docker (Local Build)
 ```bash

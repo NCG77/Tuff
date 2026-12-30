@@ -33,6 +33,12 @@ services:
         sync: false
       - key: TUFF_AWS_ACCOUNT_ID
         sync: false
+      - key: AWS_ACCESS_KEY_ID
+        sync: false
+      - key: AWS_SECRET_ACCESS_KEY
+        sync: false
+      - key: AWS_DEFAULT_REGION
+        value: us-east-1
       - key: TUFF_CFN_TEMPLATE_URL
         sync: false
       - key: TUFF_SECRET_ENCRYPTION_KEY
