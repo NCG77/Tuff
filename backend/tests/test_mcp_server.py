@@ -701,6 +701,86 @@ class TestMCPToolsInvocation:
         history = tuff_get_scan_history()
         assert history == []
 
+    @patch("mcp_server.bind_rls_user")
+    def test_tuff_get_scan_history_omits_findings_column_from_sql(self, mock_bind_rls):
+        from datetime import datetime, timedelta, timezone
+        import re
+        from sqlalchemy import create_engine, event
+        from sqlalchemy.orm import sessionmaker
+        from sqlalchemy.pool import StaticPool
+        from db import Base, InfrastructureLog
+
+        eng = create_engine(
+            "sqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(bind=eng)
+        SessionCls = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+
+        with SessionCls() as db:
+            db.add_all([
+                InfrastructureLog(
+                    scan_id="mcp-old",
+                    user_id="tenant-sql",
+                    region="us-east-1",
+                    status="completed",
+                    findings=[{"id": "i-1", "explanation": "x" * 1000}],
+                    findings_count=3,
+                    timestamp=now - timedelta(hours=2),
+                    error_message=None,
+                ),
+                InfrastructureLog(
+                    scan_id="mcp-new",
+                    user_id="tenant-sql",
+                    region="us-west-2",
+                    status="partial",
+                    findings=[{"id": "i-2", "explanation": "y" * 1000}],
+                    findings_count=4,
+                    timestamp=now - timedelta(hours=1),
+                    error_message="failed with key AKIAIOSFODNN7EXAMPLE",
+                ),
+                InfrastructureLog(
+                    scan_id="mcp-other",
+                    user_id="other-tenant",
+                    region="eu-west-1",
+                    status="completed",
+                    findings=[{"id": "i-3"}],
+                    findings_count=1,
+                    timestamp=now,
+                ),
+            ])
+            db.commit()
+
+        executed_sql = []
+
+        def _capture(conn, cursor, statement, parameters, context, executemany):
+            executed_sql.append(statement)
+
+        event.listen(eng, "before_cursor_execute", _capture)
+        token = _current_tenant_id.set("tenant-sql")
+        try:
+            with patch("mcp_server.SessionLocal", SessionCls):
+                history = tuff_get_scan_history(limit=10)
+        finally:
+            _current_tenant_id.reset(token)
+            event.remove(eng, "before_cursor_execute", _capture)
+            eng.dispose()
+
+        assert [row["scan_id"] for row in history] == ["mcp-new", "mcp-old"]
+        assert history[0]["region"] == "us-west-2"
+        assert history[0]["findings_count"] == 4
+        assert history[0]["status"] == "partial"
+        assert "AKIAIOSFODNN7EXAMPLE" not in (history[0]["error_message"] or "")
+        assert history[1]["error_message"] is None
+        mock_bind_rls.assert_called_once()
+
+        infra_queries = [q for q in executed_sql if "infrastructure_logs" in q.lower()]
+        assert len(infra_queries) == 1
+        select_clause = infra_queries[0].lower().split("from")[0]
+        assert re.search(r"\bfindings\b", select_clause) is None
+
 
 class TestMCPRemediateResource:
     """Test safety checks, read-only gate, dry-run validations, and live execution."""
