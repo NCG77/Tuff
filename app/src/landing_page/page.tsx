@@ -461,7 +461,7 @@ export default function LandingPage() {
           </div>
           <div className="nav-right">
             <ThemeToggle variant={isScrolled ? 'default' : 'overlay'} />
-            <Link href="/src/login_page" className="pill">Request Access</Link>
+            <Link href="/src/login_page" prefetch={false} className="pill">Request Access</Link>
             <button
               type="button"
               className={`hamburger ${mobileMenuOpen ? 'is-open' : ''}`}
@@ -482,7 +482,7 @@ export default function LandingPage() {
             <a href="#queue" onClick={() => setMobileMenuOpen(false)}>Queue</a>
             <a href="#pricing" onClick={() => setMobileMenuOpen(false)}>Pricing</a>
             <Link href="/security" onClick={() => setMobileMenuOpen(false)}>Security</Link>
-            <Link href="/src/login_page" className="mobile-nav-cta" onClick={() => setMobileMenuOpen(false)}>
+            <Link href="/src/login_page" prefetch={false} className="mobile-nav-cta" onClick={() => setMobileMenuOpen(false)}>
               Request Access →
             </Link>
           </div>
@@ -886,6 +886,7 @@ export default function LandingPage() {
 
                   <Link
                     href={tier.href}
+                    prefetch={false}
                     className="w-full inline-flex items-center justify-center min-h-[42px] px-4 py-2.5 rounded-lg text-xs font-semibold uppercase tracking-[0.08em] no-underline transition-opacity hover:opacity-90"
                     style={
                       tier.recommended
@@ -979,7 +980,7 @@ export default function LandingPage() {
             the commands. You click approve.
           </p>
           <div className="cta-btns">
-            <Link href="/src/signup_page" className="btn-filled">Deploy Tuff →</Link>
+            <Link href="/src/signup_page" prefetch={false} className="btn-filled">Deploy Tuff →</Link>
           </div>
         </section>
 

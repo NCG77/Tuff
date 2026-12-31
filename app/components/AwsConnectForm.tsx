@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import styles from "@/app/src/main_page/page.module.css";
+import styles from "@/app/src/(auth)/main_page/page.module.css";
 import {
   api,
   devLog,

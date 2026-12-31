@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import styles from "@/app/src/main_page/page.module.css";
+import styles from "@/app/src/(auth)/main_page/page.module.css";
 import { useAuth } from "@/app/context/AuthContext";
 import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
 import type { TierEntitlements } from "@/app/lib/types";

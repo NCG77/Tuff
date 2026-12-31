@@ -1,6 +1,6 @@
 "use client";
 
-import styles from "@/app/src/main_page/page.module.css";
+import styles from "@/app/src/(auth)/main_page/page.module.css";
 import type { DashboardTab } from "@/app/lib/types";
 
 interface TabFiltersProps {

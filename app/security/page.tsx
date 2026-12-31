@@ -260,6 +260,7 @@ export default function SecurityPage() {
             </Link>
             <Link
               href="/src/main_page"
+              prefetch={false}
               className="inline-flex items-center gap-1.5 text-xs uppercase tracking-[0.12em] font-semibold px-3.5 py-2 rounded-full no-underline"
               style={{
                 background: 'var(--accent-gradient)',
@@ -330,6 +331,7 @@ export default function SecurityPage() {
           <div className="flex flex-wrap gap-3">
             <Link
               href="/src/main_page"
+              prefetch={false}
               className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg text-xs uppercase tracking-[0.13em] font-semibold no-underline"
               style={{
                 background: 'var(--accent-gradient)',
@@ -581,6 +583,7 @@ export default function SecurityPage() {
                 </Link>
                 <Link
                   href="/src/main_page"
+                  prefetch={false}
                   className="text-xs font-semibold uppercase tracking-[0.12em] no-underline"
                   style={{ color: 'var(--accent-strong)' }}
                 >
@@ -616,6 +619,7 @@ export default function SecurityPage() {
             </Link>
             <Link
               href="/src/main_page"
+              prefetch={false}
               className="hover:underline no-underline"
               style={{ color: 'inherit' }}
             >

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import styles from "@/app/src/main_page/page.module.css";
+import styles from "@/app/src/(auth)/main_page/page.module.css";
 import TabFilters from "@/app/components/TabFilters";
 import CodeDrawer, { generateTerraformFallback } from "@/app/components/CodeDrawer";
 import ReportBuilderModal from "@/app/components/ReportBuilderModal";

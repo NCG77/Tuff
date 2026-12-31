@@ -1,22 +1,24 @@
-"use client"
+"use client";
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import ThemeToggle from "@/app/components/ThemeToggle";
-import { useAuth } from "../../context/AuthContext";
-import { logErrorForDebug } from "../../lib/errorHandler";
-import styles from "./login.module.css";
+import { useAuth } from "@/app/context/AuthContext";
+import { logErrorForDebug } from "@/app/lib/errorHandler";
+import styles from "./index.module.css";
 
-export default function Login() {
+const MIN_PASSWORD_LENGTH = 8;
+
+export default function SignupPage() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
-  const { signIn, signInWithGoogle, user, loading: authLoading } = useAuth();
+  const { signUp, signInWithGoogle, user, loading: authLoading } = useAuth();
   const router = useRouter();
 
-  // Someone who is already signed in has no reason to see the form.
   useEffect(() => {
     if (!authLoading && user) router.replace("/src/main_page");
   }, [authLoading, user, router]);
@@ -24,17 +26,33 @@ export default function Login() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
+
+    if (password !== confirmPassword) {
+      setError("Passwords do not match");
+      return;
+    }
+
+    // Tuff holds AWS credentials that can stop and delete infrastructure, so
+    // the 6-character Firebase floor is too low for this account.
+    if (password.length < MIN_PASSWORD_LENGTH) {
+      setError(`Password must be at least ${MIN_PASSWORD_LENGTH} characters`);
+      return;
+    }
+
+    if (!/[a-zA-Z]/.test(password) || !/[0-9]/.test(password)) {
+      setError("Password must include at least one letter and one number");
+      return;
+    }
+
     setLoading(true);
 
     try {
-      await signIn(email, password);
+      await signUp(email, password);
       router.push("/src/main_page");
     } catch (err) {
-      logErrorForDebug(err, 'Login.handleSubmit');
-      // AuthContext has already translated the Firebase error code into
-      // readable copy. Re-running the mapper here discarded it, because a
-      // plain Error carries no `code` and fell through to the generic message.
-      setError(err instanceof Error ? err.message : "Unable to sign in. Please try again.");
+      logErrorForDebug(err, 'Signup.handleSubmit');
+      // AuthContext already mapped the Firebase code to readable copy.
+      setError(err instanceof Error ? err.message : "Unable to create account. Please try again.");
     } finally {
       setLoading(false);
     }
@@ -48,7 +66,7 @@ export default function Login() {
       await signInWithGoogle();
       router.push("/src/main_page");
     } catch (err) {
-      logErrorForDebug(err, 'Login.handleGoogleSignIn');
+      logErrorForDebug(err, 'Signup.handleGoogleSignIn');
       setError(err instanceof Error ? err.message : "Unable to sign in with Google. Please try again.");
     } finally {
       setLoading(false);
@@ -65,8 +83,8 @@ export default function Login() {
       </div>
       <div className={styles.left}>
         <div className={styles.card}>
-          <h1 className={styles.title}>Welcome Back</h1>
-          <p className={styles.subtitle}>Sign in to continue to Tuff</p>
+          <h1 className={styles.title}>Create Account</h1>
+          <p className={styles.subtitle}>Get started with Tuff</p>
 
           {error && (
             <div className={styles.error} role="alert" aria-live="assertive">
@@ -100,7 +118,27 @@ export default function Login() {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 className={styles.input}
-                placeholder="Enter your password"
+                placeholder="Create a password"
+                autoComplete="new-password"
+                minLength={MIN_PASSWORD_LENGTH}
+                required
+              />
+              <p className={styles.hintText}>
+                At least {MIN_PASSWORD_LENGTH} characters, including a letter and a number.
+              </p>
+            </div>
+
+            <div className={styles.inputGroup}>
+              <label htmlFor="confirmPassword" className={styles.label}>
+                Confirm Password
+              </label>
+              <input
+                id="confirmPassword"
+                type="password"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                className={styles.input}
+                placeholder="Confirm your password"
                 required
               />
             </div>
@@ -110,7 +148,7 @@ export default function Login() {
               className={styles.submitButton}
               disabled={loading}
             >
-              {loading ? "Signing in..." : "Sign In"}
+              {loading ? "Creating account..." : "Sign Up"}
             </button>
           </form>
 
@@ -145,9 +183,9 @@ export default function Login() {
           </button>
 
           <p className={styles.linkText}>
-            Don&apos;t have an account?{" "}
-            <Link href="/src/signup_page" className={styles.link}>
-              Sign up
+            Already have an account?{" "}
+            <Link href="/src/login_page" className={styles.link}>
+              Sign in
             </Link>
           </p>
         </div>
