@@ -256,7 +256,7 @@ export default function SecurityPage() {
               }}
             >
               <ArrowLeft size={14} aria-hidden="true" />
-              <span className="hidden xs:inline">Home</span>
+              <span className="sr-only sm:not-sr-only">Home</span>
             </Link>
             <Link
               href="/src/main_page"
