@@ -636,6 +636,22 @@
   width: 100%;
 }
 
+.virtualListInner {
+  position: relative;
+  width: 100%;
+}
+
+.virtualRowItem {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+}
+
+.virtualRowItem .findingRow {
+  margin-bottom: 0;
+}
+
 .emptyState,
 .emptyStateFiltered {
   text-align: center;
