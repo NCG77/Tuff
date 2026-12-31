@@ -652,6 +652,7 @@
 }
 
 .findingRow {
+  position: relative;
   display: grid;
   grid-template-columns: 1.4fr 1fr 0.75fr 0.75fr 0.85fr 0.7fr auto;
   gap: 12px;
@@ -662,13 +663,17 @@
   margin-bottom: 8px;
   border-radius: 8px;
   transition: all 0.2s ease;
-  cursor: pointer;
 }
 
 .findingRow:hover {
   background: var(--bg-surface-hover);
   border-color: var(--border-default);
   box-shadow: var(--shadow-sm);
+}
+
+.findingRow:has(.findingRowTrigger:focus-visible) {
+  background: var(--bg-surface-hover);
+  border-color: var(--accent);
 }
 
 .findingIdWrapper {
@@ -684,6 +689,31 @@
   color: var(--text-primary);
   letter-spacing: 0.01em;
   word-break: break-word;
+}
+
+.findingRowTrigger {
+  background: transparent;
+  border: none;
+  padding: 0;
+  margin: 0;
+  text-align: left;
+  cursor: pointer;
+  align-self: flex-start;
+  max-width: 100%;
+  border-radius: 4px;
+}
+
+.findingRowTrigger::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: 8px;
+}
+
+.findingRowTrigger:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .findingInst {
@@ -736,6 +766,8 @@
 }
 
 .actionButtons {
+  position: relative;
+  z-index: 2;
   display: flex;
   gap: 8px;
   justify-content: flex-end;
