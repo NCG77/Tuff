@@ -141,13 +141,13 @@ nav.nav-bar.nav-scrolled .nav-center a:hover {
 
 nav.nav-bar.nav-scrolled .pill {
   background: var(--bg-subtle);
-  border-color: var(--border-default);
+  border-color: var(--border-control);
   color: var(--text-primary);
 }
 
 nav.nav-bar.nav-scrolled .pill:hover {
   background: var(--bg-subtle-strong);
-  border-color: var(--border-strong);
+  border-color: var(--accent);
   color: var(--accent-strong);
 }
 
@@ -167,7 +167,7 @@ button.hamburger {
 }
 
 nav.nav-bar.nav-scrolled button.hamburger {
-  border-color: var(--border-default);
+  border-color: var(--border-control);
 }
 
 .hamburger span {
@@ -432,7 +432,7 @@ nav.nav-bar.nav-scrolled .hamburger span {
   font-style: italic;
   font-size: 52px;
   font-weight: 400;
-  color: var(--border-strong);
+  color: var(--text-faint);
   line-height: 1;
   margin-bottom: 20px;
 }

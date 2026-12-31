@@ -897,12 +897,12 @@ export default function LandingPage() {
                           ? {
                               background: 'transparent',
                               color: 'var(--text-secondary)',
-                              border: '1px solid var(--border-subtle)',
+                              border: '1px solid var(--border-control)',
                             }
                           : {
                               background: 'var(--bg-subtle-strong)',
                               color: 'var(--text-primary)',
-                              border: '1px solid var(--border-default)',
+                              border: '1px solid var(--border-control)',
                             }
                     }
                   >
