@@ -506,6 +506,20 @@ def test_existing_scans_remain_unassigned_after_repeat_upgrade():
             assert connection.exec_driver_sql(f"SELECT id, user_id FROM {table}").one() == (1, None)
         assert connection.exec_driver_sql("SELECT ai_month, ai_used FROM user_subscriptions").all() == []
 
+
+def test_upgrade_scan_schema_adds_scan_schedule_lease_columns():
+    engine = create_engine("sqlite:///:memory:")
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TABLE scan_schedules (id VARCHAR PRIMARY KEY, user_id VARCHAR)"
+        )
+        connection.exec_driver_sql("INSERT INTO scan_schedules VALUES ('s1', 'u1')")
+        db_module._upgrade_scan_schema(connection)
+        db_module._upgrade_scan_schema(connection)
+        assert connection.exec_driver_sql(
+            "SELECT id, user_id, lease_owner, lease_expires_at FROM scan_schedules"
+        ).one() == ("s1", "u1", None, None)
+
 def test_neon_dns_fallback_verifies_hostname_and_expires():
     connect = db_module._neon_connector()
     dialect = MagicMock()
