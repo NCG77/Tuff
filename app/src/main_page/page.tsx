@@ -1313,9 +1313,15 @@ export default function MainPage() {
 
   if (loading || !user) {
     return (
-      <div className={styles.loadingContainer} role="status" aria-live="polite">
+      <main
+        id="main-content"
+        tabIndex={-1}
+        className={styles.loadingContainer}
+        role="status"
+        aria-live="polite"
+      >
         Loading your secure operations console…
-      </div>
+      </main>
     );
   }
 
@@ -1339,7 +1345,10 @@ export default function MainPage() {
         />
       )}
 
-      <aside className={`${styles.sidebar} ${isMobileMenuOpen ? styles.active : ""}`}>
+      <aside
+        aria-label="Console navigation"
+        className={`${styles.sidebar} ${isMobileMenuOpen ? styles.active : ""}`}
+      >
         <div className={styles.sidebarLogo}>
           <span className={styles.logoText}>Tuff</span>
           <span className={styles.logoSubtext}>{"// console"}</span>
@@ -1433,14 +1442,14 @@ export default function MainPage() {
         <div className={styles.userCard}>
           <div className={styles.avatar}>{user.email?.[0]?.toUpperCase() ?? "?"}</div>
           <div className={styles.userMeta}>
-            <h4>{user.email?.split("@")[0]}</h4>
+            <p className={styles.userName}>{user.email?.split("@")[0]}</p>
             <p>{user.email}</p>
           </div>
         </div>
       </aside>
 
-      <main className={styles.mainContent}>
-        <div className={styles.topbar}>
+      <div className={styles.contentColumn}>
+        <header className={styles.topbar}>
           <div className={styles.topbarTitleGroup}>
             <button
               type="button"
@@ -1474,7 +1483,9 @@ export default function MainPage() {
             </div>
             <ThemeToggle />
           </div>
-        </div>
+        </header>
+
+        <main id="main-content" tabIndex={-1} className={styles.mainContent}>
 
         {isColdStarting && (
           <div className={styles.noticeBanner} role="status" aria-live="polite">
@@ -1559,7 +1570,7 @@ export default function MainPage() {
         {showAwsForm && (
           <div className={styles.largeCard}>
             <div className={styles.cardHeader}>
-              <h3>Connect AWS Account</h3>
+              <h2>Connect AWS Account</h2>
               <button className={styles.closeBtn} onClick={() => setShowAwsForm(false)} aria-label="Close">
                 ✕
               </button>
@@ -1642,7 +1653,8 @@ export default function MainPage() {
             )
           )}
         </div>
-      </main>
+        </main>
+      </div>
 
       <PricingModal
         isOpen={isPricingModalOpen}

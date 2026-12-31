@@ -53,7 +53,7 @@ export default function ResourceScanner({
     <div className={styles.resourceCardsPanel}>
       <div className={styles.scannerHeaderRow}>
         <div>
-          <h3 className={styles.scannerTitle}>Select Resource Type to Analyze</h3>
+          <h2 className={styles.scannerTitle}>Select Resource Type to Analyze</h2>
           <label className={styles.checkboxRow} style={{ marginTop: "0.35rem" }}>
             <input
               type="checkbox"

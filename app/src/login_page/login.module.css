@@ -1,10 +1,15 @@
 .page {
   min-height: 100vh;
-  display: grid;
-  grid-template-columns: 1fr 1.1fr;
   background: var(--bg-page-gradient);
   width: 100%;
   position: relative;
+}
+
+.main {
+  min-height: 100vh;
+  display: grid;
+  grid-template-columns: 1fr 1.1fr;
+  width: 100%;
 }
 
 .topBar {
@@ -83,7 +88,7 @@
   text-transform: uppercase;
 }
 
-.brand h1 {
+.brand h2 {
   font-size: 3rem;
   line-height: 1.12;
   color: #f8f3ec;
@@ -304,7 +309,7 @@
 }
 
 @media (max-width: 900px) {
-  .page {
+  .main {
     grid-template-columns: 1fr;
   }
 

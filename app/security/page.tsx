@@ -15,7 +15,7 @@ import {
 import ThemeToggle from '@/app/components/ThemeToggle';
 
 export const metadata: Metadata = {
-  title: 'Security & Trust Pack — Tuff FinOps',
+  title: 'Security & Trust Pack',
   description:
     'Zero credential custody (sts:AssumeRole + ExternalId), read-only defaults, Zero Data Retention (ZDR) LLM routing, sub-processor isolation, and liability terms.',
 };
@@ -246,35 +246,37 @@ export default function SecurityPage() {
           </div>
 
           <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-            <Link
-              href="/"
-              className="inline-flex items-center gap-1.5 text-xs uppercase tracking-[0.12em] font-medium px-3 py-2 rounded-full border transition-colors no-underline"
-              style={{
-                borderColor: 'var(--border-default)',
-                color: 'var(--text-secondary)',
-                background: 'var(--bg-surface)',
-              }}
-            >
-              <ArrowLeft size={14} aria-hidden="true" />
-              <span className="hidden xs:inline">Home</span>
-            </Link>
-            <Link
-              href="/src/main_page"
-              className="inline-flex items-center gap-1.5 text-xs uppercase tracking-[0.12em] font-semibold px-3.5 py-2 rounded-full no-underline"
-              style={{
-                background: 'var(--accent-gradient)',
-                color: 'var(--accent-contrast)',
-              }}
-            >
-              Dashboard
-            </Link>
+            <nav aria-label="Security page navigation" className="flex items-center gap-2 sm:gap-3">
+              <Link
+                href="/"
+                className="inline-flex items-center gap-1.5 text-xs uppercase tracking-[0.12em] font-medium px-3 py-2 rounded-full border transition-colors no-underline"
+                style={{
+                  borderColor: 'var(--border-default)',
+                  color: 'var(--text-secondary)',
+                  background: 'var(--bg-surface)',
+                }}
+              >
+                <ArrowLeft size={14} aria-hidden="true" />
+                <span className="hidden xs:inline">Home</span>
+              </Link>
+              <Link
+                href="/src/main_page"
+                className="inline-flex items-center gap-1.5 text-xs uppercase tracking-[0.12em] font-semibold px-3.5 py-2 rounded-full no-underline"
+                style={{
+                  background: 'var(--accent-gradient)',
+                  color: 'var(--accent-contrast)',
+                }}
+              >
+                Dashboard
+              </Link>
+            </nav>
             <ThemeToggle />
           </div>
         </div>
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-10 sm:py-16 space-y-12">
+      <main id="main-content" tabIndex={-1} className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-10 sm:py-16 space-y-12">
         {/* Hero */}
         <section
           className="rounded-2xl border p-6 sm:p-10 shadow-sm"

@@ -450,44 +450,47 @@ export default function LandingPage() {
       <div className="outer-bg"></div>
 
       <div className="frame">
-        <nav ref={navRef} className={`nav-bar ${isScrolled ? 'nav-scrolled' : ''}`}>
-          <Link href="/src/landing_page" className="logo">Tuff</Link>
-          <div className="nav-center">
-            <a href="#architecture">Architecture</a>
-            <a href="#demo">Demo</a>
-            <a href="#queue">Queue</a>
-            <a href="#pricing">Pricing</a>
-            <Link href="/security">Security</Link>
-          </div>
-          <div className="nav-right">
-            <ThemeToggle variant={isScrolled ? 'default' : 'overlay'} />
-            <Link href="/src/login_page" className="pill">Request Access</Link>
-            <button
-              type="button"
-              className={`hamburger ${mobileMenuOpen ? 'is-open' : ''}`}
-              onClick={() => setMobileMenuOpen((prev) => !prev)}
-              aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
-              aria-expanded={mobileMenuOpen}
-            >
-              <span></span>
-              <span></span>
-            </button>
-          </div>
-        </nav>
+        <header>
+          <nav ref={navRef} className={`nav-bar ${isScrolled ? 'nav-scrolled' : ''}`} aria-label="Primary">
+            <Link href="/src/landing_page" className="logo">Tuff</Link>
+            <div className="nav-center">
+              <a href="#architecture">Architecture</a>
+              <a href="#demo">Demo</a>
+              <a href="#queue">Queue</a>
+              <a href="#pricing">Pricing</a>
+              <Link href="/security">Security</Link>
+            </div>
+            <div className="nav-right">
+              <ThemeToggle variant={isScrolled ? 'default' : 'overlay'} />
+              <Link href="/src/login_page" className="pill">Request Access</Link>
+              <button
+                type="button"
+                className={`hamburger ${mobileMenuOpen ? 'is-open' : ''}`}
+                onClick={() => setMobileMenuOpen((prev) => !prev)}
+                aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
+                aria-expanded={mobileMenuOpen}
+              >
+                <span></span>
+                <span></span>
+              </button>
+            </div>
+          </nav>
 
-        {mobileMenuOpen && (
-          <div className="mobile-nav-drawer" role="dialog" aria-label="Mobile navigation">
-            <a href="#architecture" onClick={() => setMobileMenuOpen(false)}>Architecture</a>
-            <a href="#demo" onClick={() => setMobileMenuOpen(false)}>Demo</a>
-            <a href="#queue" onClick={() => setMobileMenuOpen(false)}>Queue</a>
-            <a href="#pricing" onClick={() => setMobileMenuOpen(false)}>Pricing</a>
-            <Link href="/security" onClick={() => setMobileMenuOpen(false)}>Security</Link>
-            <Link href="/src/login_page" className="mobile-nav-cta" onClick={() => setMobileMenuOpen(false)}>
-              Request Access →
-            </Link>
-          </div>
-        )}
+          {mobileMenuOpen && (
+            <div className="mobile-nav-drawer" role="dialog" aria-label="Mobile navigation">
+              <a href="#architecture" onClick={() => setMobileMenuOpen(false)}>Architecture</a>
+              <a href="#demo" onClick={() => setMobileMenuOpen(false)}>Demo</a>
+              <a href="#queue" onClick={() => setMobileMenuOpen(false)}>Queue</a>
+              <a href="#pricing" onClick={() => setMobileMenuOpen(false)}>Pricing</a>
+              <Link href="/security" onClick={() => setMobileMenuOpen(false)}>Security</Link>
+              <Link href="/src/login_page" className="mobile-nav-cta" onClick={() => setMobileMenuOpen(false)}>
+                Request Access →
+              </Link>
+            </div>
+          )}
+        </header>
 
+        <main id="main-content" tabIndex={-1}>
         <section className="hero">
           <div className="hero-headline">
             <div className="eyebrow fade-up d2">
@@ -543,7 +546,7 @@ export default function LandingPage() {
 
         <section className="phases-section" id="architecture">
           <div className="section-header">
-            <span className="section-label">System Architecture</span>
+            <h2 className="section-label">System Architecture</h2>
             <div className="section-rule"></div>
           </div>
           <div className="phases-grid">
@@ -982,6 +985,7 @@ export default function LandingPage() {
             <Link href="/src/signup_page" className="btn-filled">Deploy Tuff →</Link>
           </div>
         </section>
+        </main>
 
         <footer>
           <span className="f-logo">tuff</span>

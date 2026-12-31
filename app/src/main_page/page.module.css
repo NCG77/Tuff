@@ -214,7 +214,7 @@
   font-size: 14px;
 }
 
-.userCard h4 {
+.userCard .userName {
   font-family: "Jost", sans-serif;
   font-size: 13px;
   font-weight: 600;
@@ -225,7 +225,7 @@
   white-space: nowrap;
 }
 
-.userCard p {
+.userCard p:not(.userName) {
   font-family: "Jost", sans-serif;
   font-size: 11px;
   color: var(--text-muted);
@@ -236,7 +236,7 @@
   white-space: nowrap;
 }
 
-.mainContent {
+.contentColumn {
   flex: 1;
   min-width: 0;
   margin-left: 280px;
@@ -247,6 +247,14 @@
   overflow-x: hidden;
   overflow-y: auto;
   background: transparent;
+}
+
+.mainContent {
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+  width: 100%;
+  min-width: 0;
 }
 
 .topbar {
@@ -415,6 +423,7 @@
 }
 
 .statLabel {
+  display: block;
   font-family: "Jost", sans-serif;
   font-size: 11px;
   color: var(--text-muted);
@@ -425,6 +434,7 @@
 }
 
 .statValue {
+  display: block;
   font-family: "Cormorant Garamond", serif;
   font-size: 34px;
   font-weight: 500;
@@ -467,6 +477,7 @@
   gap: 16px;
 }
 
+.cardHeader h2,
 .cardHeader h3 {
   font-family: "Cormorant Garamond", serif;
   font-weight: 500;
@@ -2918,7 +2929,7 @@
     width: 240px;
   }
 
-  .mainContent {
+  .contentColumn {
     margin-left: 240px;
     padding: 28px 32px;
   }
@@ -2985,9 +2996,13 @@
     z-index: 999;
   }
 
-  .mainContent {
+  .contentColumn {
     margin-left: 0;
     padding: 18px 16px 28px;
+    gap: 18px;
+  }
+
+  .mainContent {
     gap: 18px;
   }
 
