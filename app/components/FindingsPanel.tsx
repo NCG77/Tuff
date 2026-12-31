@@ -1,9 +1,19 @@
+"use client";
+
 import { useCallback, useEffect, useMemo, useState } from "react";
+import dynamic from "next/dynamic";
 import styles from "@/app/src/main_page/page.module.css";
 import TabFilters from "@/app/components/TabFilters";
-import CodeDrawer, { generateTerraformFallback } from "@/app/components/CodeDrawer";
-import ReportBuilderModal from "@/app/components/ReportBuilderModal";
-import DriftDrawer from "@/app/components/DriftDrawer";
+
+const CodeDrawer = dynamic(() => import("@/app/components/CodeDrawer"), {
+  ssr: false,
+});
+const ReportBuilderModal = dynamic(() => import("@/app/components/ReportBuilderModal"), {
+  ssr: false,
+});
+const DriftDrawer = dynamic(() => import("@/app/components/DriftDrawer"), {
+  ssr: false,
+});
 import { useAuth } from "@/app/context/AuthContext";
 import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
 import { formatCurrency } from "@/app/lib/format";
@@ -211,11 +221,6 @@ function approveButtonLabel(finding: Finding): string {
   if (lower.includes("elastic ip") || lower.includes("elastic_ip")) return "Release EIP";
   if (lower.includes("nat")) return "Delete NAT";
   return "Approve";
-}
-
-function buildFallbackPrDiff(finding: Finding): string {
-  if (finding.terraform_diff?.trim()) return finding.terraform_diff.trim();
-  return generateTerraformFallback(finding);
 }
 
 export default function FindingsPanel({
@@ -436,6 +441,9 @@ export default function FindingsPanel({
 
     try {
       const token = await user.getIdToken();
+      const terraformDiff =
+        selectedFinding.terraform_diff?.trim() ||
+        (await import("@/app/components/CodeDrawer")).generateTerraformFallback(selectedFinding);
       const res = await fetch(api.endpoints.githubPr, {
         method: "POST",
         headers: {
@@ -446,7 +454,7 @@ export default function FindingsPanel({
           repo: prRepo.trim(),
           base_branch: prBaseBranch.trim() || "main",
           file_path: prFilePath.trim(),
-          terraform_diff: buildFallbackPrDiff(selectedFinding),
+          terraform_diff: terraformDiff,
           title: prTitle.trim() || `chore(tuff): remediate ${selectedFinding.id}`,
           github_token: prToken.trim(),
         }),
@@ -1344,23 +1352,27 @@ export default function FindingsPanel({
         );
       })()}
 
-      <ReportBuilderModal
-        isOpen={showReportModal}
-        onClose={() => setShowReportModal(false)}
-        entitlements={entitlements}
-        defaultAccountAlias={defaultAccountAlias}
-        onUpgradeClick={() => {
-          setShowReportModal(false);
-          onUpgradeClick?.();
-        }}
-      />
+      {showReportModal && (
+        <ReportBuilderModal
+          isOpen={showReportModal}
+          onClose={() => setShowReportModal(false)}
+          entitlements={entitlements}
+          defaultAccountAlias={defaultAccountAlias}
+          onUpgradeClick={() => {
+            setShowReportModal(false);
+            onUpgradeClick?.();
+          }}
+        />
+      )}
 
-      <DriftDrawer
-        isOpen={showDriftDrawer}
-        onClose={() => setShowDriftDrawer(false)}
-        driftSummary={driftSummary ?? null}
-        onItemSnoozed={onDriftItemSnoozed}
-      />
+      {showDriftDrawer && driftSummary && (
+        <DriftDrawer
+          isOpen={showDriftDrawer}
+          onClose={() => setShowDriftDrawer(false)}
+          driftSummary={driftSummary}
+          onItemSnoozed={onDriftItemSnoozed}
+        />
+      )}
 
       {showIamModal && (
         <div
