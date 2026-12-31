@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import { AuthProvider } from "./context/AuthContext";
+import { LiveAnnouncerProvider } from "./context/LiveAnnouncerContext";
 import { ThemeProvider } from "./context/ThemeContext";
 import "./globals.css";
 
@@ -65,7 +66,9 @@ export default function RootLayout({
       </head>
       <body className="min-h-full flex flex-col">
         <ThemeProvider>
-          <AuthProvider>{children}</AuthProvider>
+          <AuthProvider>
+            <LiveAnnouncerProvider>{children}</LiveAnnouncerProvider>
+          </AuthProvider>
         </ThemeProvider>
       </body>
     </html>

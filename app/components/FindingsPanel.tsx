@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import styles from "@/app/src/main_page/page.module.css";
+import { getAccessibleTabId } from "@/app/components/AccessibleTabs";
 import TabFilters from "@/app/components/TabFilters";
 import CodeDrawer, { generateTerraformFallback } from "@/app/components/CodeDrawer";
 import ReportBuilderModal from "@/app/components/ReportBuilderModal";
 import DriftDrawer from "@/app/components/DriftDrawer";
 import { useAuth } from "@/app/context/AuthContext";
+import { useLiveAnnouncer } from "@/app/context/LiveAnnouncerContext";
 import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
 import { formatCurrency } from "@/app/lib/format";
 import {
@@ -239,6 +241,9 @@ export default function FindingsPanel({
   onDriftItemSnoozed,
 }: FindingsPanelProps) {
   const { user } = useAuth();
+  const { announce } = useLiveAnnouncer();
+  const filterTabsId = useId();
+  const findingsPanelId = `${filterTabsId}-panel`;
   const [regionFilter, setRegionFilter] = useState<string>("all");
 
   // Feature entitlement gates (stay unlocked while entitlements are still loading)
@@ -291,6 +296,51 @@ export default function FindingsPanel({
     };
   }, []);
 
+  // Announce remediation execution state transitions (activeJobs and approved sets).
+  const hasMountedExecutionRef = useRef(false);
+  const prevJobStatusesRef = useRef<Record<string, string>>({});
+  const prevApprovedRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const nextJobStatuses: Record<string, string> = {};
+    if (activeJobs) {
+      for (const [uid, job] of Object.entries(activeJobs)) {
+        nextJobStatuses[uid] = job.status;
+      }
+    }
+
+    if (!hasMountedExecutionRef.current) {
+      hasMountedExecutionRef.current = true;
+      prevJobStatusesRef.current = nextJobStatuses;
+      prevApprovedRef.current = new Set(approved);
+      return;
+    }
+
+    const findResourceLabel = (uid: string) =>
+      findings.find((item) => item.uid === uid)?.id ?? uid;
+
+    const announcements: string[] = [];
+
+    for (const [uid, status] of Object.entries(nextJobStatuses)) {
+      if (prevJobStatusesRef.current[uid] !== status) {
+        announcements.push(`Remediation for ${findResourceLabel(uid)} is ${status}.`);
+      }
+    }
+
+    for (const uid of approved) {
+      if (!prevApprovedRef.current.has(uid) && !nextJobStatuses[uid]) {
+        announcements.push(`Executing remediation for ${findResourceLabel(uid)}.`);
+      }
+    }
+
+    prevJobStatusesRef.current = nextJobStatuses;
+    prevApprovedRef.current = new Set(approved);
+
+    if (announcements.length > 0) {
+      announce(announcements[announcements.length - 1]);
+    }
+  }, [activeJobs, approved, findings, announce]);
+
   // Close confirmation or CloudTrail IAM modal with Escape.
   useEffect(() => {
     if (!confirmation && !showIamModal) return;
@@ -320,6 +370,7 @@ export default function FindingsPanel({
   const handleHumanize = async () => {
     if (!selectedFinding || !user) return;
     setIsHumanizing(true);
+    announce("Generating plain-English summary.");
     try {
       const token = await user.getIdToken();
       const res = await fetch(api.endpoints.humanize, {
@@ -334,11 +385,14 @@ export default function FindingsPanel({
       if (res.ok) {
         const data = await res.json();
         setHumanizedText(data.humanized_text);
+        announce("Plain-English summary ready.");
       } else {
         setHumanizedText(await extractErrorMessage(res, "Could not generate a plain-English summary."));
+        announce("Could not generate plain-English summary.");
       }
     } catch {
       setHumanizedText(networkErrorMessage());
+      announce("Could not generate plain-English summary.");
     } finally {
       setIsHumanizing(false);
     }
@@ -532,6 +586,7 @@ export default function FindingsPanel({
     try {
       await navigator.clipboard.writeText(JSON.stringify(iamResult.policy, null, 2));
       setIamCopied(true);
+      announce("IAM policy JSON copied to clipboard");
       setTimeout(() => setIamCopied(false), 2000);
     } catch {
       setIamError("Clipboard permission denied.");
@@ -723,9 +778,16 @@ export default function FindingsPanel({
           allCount={allCount}
           costCount={costCount}
           securityCount={securityCount}
+          idPrefix={filterTabsId}
+          panelId={findingsPanelId}
         />
       </div>
 
+      <div
+        role="tabpanel"
+        id={findingsPanelId}
+        aria-labelledby={getAccessibleTabId(filterTabsId, effectiveTableFilter)}
+      >
       <div className={styles.queueCols}>
         <span className={styles.colLabel}>Resource ID</span>
         <span className={styles.colLabel}>Type</span>
@@ -853,6 +915,7 @@ export default function FindingsPanel({
             </div>
           ))
         )}
+      </div>
       </div>
 
       {selectedFinding && (
