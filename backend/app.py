@@ -1230,6 +1230,7 @@ Resources:
                   - s3:GetEncryptionConfiguration
                   - s3:GetBucketVersioning
                   - s3:GetLifecycleConfiguration
+                  - cloudwatch:GetMetricData
                   - cloudwatch:GetMetricStatistics
                   - cloudwatch:ListMetrics
                   - logs:DescribeLogGroups
@@ -3870,6 +3871,7 @@ def generate_iam_policy(current_user: dict = Depends(get_current_user)):
                     "s3:ListAllMyBuckets",
                     "s3:GetBucketPublicAccessBlock",
                     "s3:GetBucketLocation",
+                    "cloudwatch:GetMetricData",
                     "cloudwatch:GetMetricStatistics",
                     "cloudwatch:ListMetrics",
                     "autoscaling:DescribeAutoScalingGroups",

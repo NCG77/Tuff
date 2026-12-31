@@ -1,9 +1,10 @@
+import concurrent.futures
 import json
 import logging
 import re
 import shlex
 from datetime import datetime, timedelta, timezone
-from typing import Iterable, Optional
+from typing import Any, Iterable, Optional
 
 import boto3
 from botocore.config import Config
@@ -33,6 +34,16 @@ MIN_VOLUME_AGE_DAYS = 7
 MIN_INSTANCE_METRICS_AGE_HOURS = 24
 # Stopped instances still bill for attached EBS; ignore very recent stops.
 MIN_STOPPED_AGE_DAYS = 1
+
+# CloudWatch GetMetricData accepts at most 500 MetricDataQueries per request.
+_CLOUDWATCH_GET_METRIC_DATA_MAX_QUERIES = 500
+# Bounded worker pool used when falling back to get_metric_statistics.
+_CLOUDWATCH_FALLBACK_MAX_WORKERS = 8
+_CLOUDWATCH_ACCESS_DENIED_CODES = frozenset({
+    "AccessDenied",
+    "AccessDeniedException",
+    "UnauthorizedOperation",
+})
 
 # Bounded timeouts and retries keep a single unreachable region from
 # hanging the whole scan request.
@@ -283,6 +294,7 @@ data "aws_iam_policy_document" "tuff_readonly_audit" {{
       "s3:GetEncryptionConfiguration",
       "s3:GetBucketVersioning",
       "s3:GetLifecycleConfiguration",
+      "cloudwatch:GetMetricData",
       "cloudwatch:GetMetricStatistics",
       "cloudwatch:ListMetrics",
       "logs:DescribeLogGroups",
@@ -689,6 +701,7 @@ class AWSEngine:
 
         self._client_config = _BOTO_CONFIG
         self._db = db
+        self._scan_cache: Optional[dict[str, Any]] = None
         self.region = resolved_region
         self.role_arn = role_arn_clean
         self.external_id = external_id_clean
@@ -721,6 +734,14 @@ class AWSEngine:
             self.session = boto3.Session(**session_kwargs)
 
     def client(self, service: str):
+        if self._scan_cache is not None:
+            clients = self._scan_cache["clients"]
+            cached = clients.get(service)
+            if cached is not None:
+                return cached
+            created = self.session.client(service, config=self._client_config)
+            clients[service] = created
+            return created
         return self.session.client(service, config=self._client_config)
 
     def _metric_averages(self, cw_client, namespace: str, metric_name: str, dimensions: list, statistic: str = "Average") -> list:
@@ -735,6 +756,136 @@ class AWSEngine:
         )
         return [point[statistic] for point in stats.get("Datapoints", [])]
 
+    def _fallback_metric_statistics_batch(self, cw_client, queries: list[dict[str, Any]]) -> dict[Any, list]:
+        """Fetch metrics concurrently via get_metric_statistics with bounded workers."""
+        results: dict[Any, list] = {q["key"]: [] for q in queries}
+        if not queries:
+            return results
+        if len(queries) == 1:
+            q = queries[0]
+            results[q["key"]] = self._metric_averages(
+                cw_client,
+                q["namespace"],
+                q["metric_name"],
+                q["dimensions"],
+                statistic=q["statistic"],
+            )
+            return results
+
+        max_workers = min(_CLOUDWATCH_FALLBACK_MAX_WORKERS, len(queries))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_key = {
+                executor.submit(
+                    self._metric_averages,
+                    cw_client,
+                    q["namespace"],
+                    q["metric_name"],
+                    q["dimensions"],
+                    q["statistic"],
+                ): q["key"]
+                for q in queries
+            }
+            for future in concurrent.futures.as_completed(future_to_key):
+                key = future_to_key[future]
+                results[key] = future.result()
+        return results
+
+    def _batch_metric_values(
+        self,
+        cw_client,
+        queries: list[dict[str, Any]],
+        *,
+        period: int = 86400,
+        lookback_days: int = LOOKBACK_DAYS,
+    ) -> dict[Any, list]:
+        """Fetch CloudWatch metrics in batches via GetMetricData with automatic fallback.
+
+        Each entry in ``queries`` must contain:
+        ``key``, ``namespace``, ``metric_name``, ``dimensions``, and ``statistic``.
+        Query IDs are deterministic lowercase ``m_<index>`` strings to satisfy
+        CloudWatch's ID format rules without embedding raw resource IDs.
+        """
+        results: dict[Any, list] = {q["key"]: [] for q in queries}
+        if not queries:
+            return results
+
+        if self._scan_cache is not None and self._scan_cache.get("get_metric_data_unavailable"):
+            return self._fallback_metric_statistics_batch(cw_client, queries)
+
+        get_metric_data = getattr(cw_client, "get_metric_data", None)
+        if not callable(get_metric_data):
+            if self._scan_cache is not None:
+                self._scan_cache["get_metric_data_unavailable"] = True
+            return self._fallback_metric_statistics_batch(cw_client, queries)
+
+        end_time = datetime.now(timezone.utc)
+        start_time = end_time - timedelta(days=lookback_days)
+
+        for chunk_start in range(0, len(queries), _CLOUDWATCH_GET_METRIC_DATA_MAX_QUERIES):
+            chunk = queries[chunk_start : chunk_start + _CLOUDWATCH_GET_METRIC_DATA_MAX_QUERIES]
+            id_to_key: dict[str, Any] = {}
+            metric_data_queries: list[dict[str, Any]] = []
+            for idx, q in enumerate(chunk):
+                qid = f"m_{idx}"
+                id_to_key[qid] = q["key"]
+                metric_data_queries.append({
+                    "Id": qid,
+                    "MetricStat": {
+                        "Metric": {
+                            "Namespace": q["namespace"],
+                            "MetricName": q["metric_name"],
+                            "Dimensions": q["dimensions"],
+                        },
+                        "Period": period,
+                        "Stat": q["statistic"],
+                    },
+                    "ReturnData": True,
+                })
+
+            next_token = None
+            while True:
+                req_kwargs: dict[str, Any] = {
+                    "MetricDataQueries": metric_data_queries,
+                    "StartTime": start_time,
+                    "EndTime": end_time,
+                }
+                if next_token:
+                    req_kwargs["NextToken"] = next_token
+
+                try:
+                    resp = get_metric_data(**req_kwargs)
+                except ClientError as exc:
+                    error_code = (exc.response or {}).get("Error", {}).get("Code", "")
+                    if error_code in _CLOUDWATCH_ACCESS_DENIED_CODES:
+                        logger.info(
+                            "cloudwatch:GetMetricData denied in %s (%s); falling back to get_metric_statistics",
+                            self.region,
+                            error_code,
+                        )
+                        if self._scan_cache is not None:
+                            self._scan_cache["get_metric_data_unavailable"] = True
+                        return self._fallback_metric_statistics_batch(cw_client, queries)
+                    raise
+
+                if not isinstance(resp, dict):
+                    if self._scan_cache is not None:
+                        self._scan_cache["get_metric_data_unavailable"] = True
+                    return self._fallback_metric_statistics_batch(cw_client, queries)
+
+                for item in resp.get("MetricDataResults", []):
+                    if not isinstance(item, dict):
+                        continue
+                    qid = item.get("Id")
+                    if qid in id_to_key:
+                        values = item.get("Values") or []
+                        results[id_to_key[qid]].extend(values)
+
+                next_token = resp.get("NextToken")
+                if not isinstance(next_token, str) or not next_token:
+                    break
+
+        return results
+
     def _instances_in_states(self, ec2_client, states: list) -> list:
         instances = []
         # Paginated: describe_instances truncates at 1000 reservations, so an
@@ -747,7 +898,12 @@ class AWSEngine:
         return instances
 
     def _running_instances(self, ec2_client) -> list:
-        return self._instances_in_states(ec2_client, ["running"])
+        if self._scan_cache is not None and "running_instances" in self._scan_cache:
+            return self._scan_cache["running_instances"]
+        instances = self._instances_in_states(ec2_client, ["running"])
+        if self._scan_cache is not None:
+            self._scan_cache["running_instances"] = instances
+        return instances
 
     def _attached_volume_monthly_cost(self, ec2_client, instances: list) -> dict:
         """Map instance_id -> estimated monthly EBS cost for attached volumes."""
@@ -800,6 +956,8 @@ class AWSEngine:
         Gracefully returns ``{}`` when ``autoscaling:DescribeAutoScalingInstances``
         is denied or unavailable so minimal read-only roles keep working.
         """
+        if self._scan_cache is not None and "asg_instance_ids" in self._scan_cache:
+            return self._scan_cache["asg_instance_ids"]
         asg_map: dict[str, str] = {}
         try:
             asg_client = self.client("autoscaling")
@@ -816,7 +974,11 @@ class AWSEngine:
                             asg_map[iid] = asg_name
         except (ClientError, BotoCoreError, Exception) as exc:
             logger.info("ASG instance lookup skipped in %s: %s", self.region, exc)
+            if self._scan_cache is not None:
+                self._scan_cache["asg_instance_ids"] = {}
             return {}
+        if self._scan_cache is not None:
+            self._scan_cache["asg_instance_ids"] = asg_map
         return asg_map
 
     def scan_zombie_ec2(self) -> list:
@@ -825,13 +987,41 @@ class AWSEngine:
         findings = []
 
         running = self._running_instances(ec2_client)
-        if running:
-            logger.info(
-                "EC2 idle scan in %s: evaluating %s running instance(s)",
-                self.region,
-                len(running),
-            )
-        asg_map = self._asg_instance_ids() if running else {}
+        if not running:
+            return findings
+
+        logger.info(
+            "EC2 idle scan in %s: evaluating %s running instance(s)",
+            self.region,
+            len(running),
+        )
+        asg_map = self._asg_instance_ids()
+
+        metric_queries: list[dict[str, Any]] = []
+        for instance in running:
+            instance_id = instance['InstanceId']
+            dims = [{'Name': 'InstanceId', 'Value': instance_id}]
+            metric_queries.append({
+                "key": (instance_id, "CPUUtilization"),
+                "namespace": "AWS/EC2",
+                "metric_name": "CPUUtilization",
+                "dimensions": dims,
+                "statistic": "Average",
+            })
+            metric_queries.append({
+                "key": (instance_id, "NetworkIn"),
+                "namespace": "AWS/EC2",
+                "metric_name": "NetworkIn",
+                "dimensions": dims,
+                "statistic": "Average",
+            })
+
+        metric_results = self._batch_metric_values(cw_client, metric_queries)
+        if self._scan_cache is not None:
+            cpu_cache = self._scan_cache["ec2_cpu_metrics"]
+            for instance in running:
+                iid = instance['InstanceId']
+                cpu_cache[iid] = list(metric_results.get((iid, "CPUUtilization"), []))
 
         for instance in running:
             instance_id = instance['InstanceId']
@@ -839,9 +1029,7 @@ class AWSEngine:
             age_hours = self._instance_age_hours(instance)
             asg_name = asg_map.get(instance_id)
 
-            averages = self._metric_averages(
-                cw_client, 'AWS/EC2', 'CPUUtilization', [{'Name': 'InstanceId', 'Value': instance_id}]
-            )
+            averages = metric_results.get((instance_id, "CPUUtilization"), [])
             if not averages:
                 # Brand-new hosts often have no datapoints yet — skip briefly.
                 # After the grace window, still surface them for manual review,
@@ -898,9 +1086,7 @@ class AWSEngine:
                 })
                 continue
 
-            net_in_avgs = self._metric_averages(
-                cw_client, 'AWS/EC2', 'NetworkIn', [{'Name': 'InstanceId', 'Value': instance_id}]
-            )
+            net_in_avgs = metric_results.get((instance_id, "NetworkIn"), [])
             max_avg_cpu = max(averages)
 
             if not net_in_avgs:
@@ -1771,88 +1957,125 @@ class AWSEngine:
         cw_client = self.client('cloudwatch')
         rds_findings = []
 
+        available_dbs = []
         for page in rds_client.get_paginator('describe_db_instances').paginate():
             for db in page.get('DBInstances', []):
-                db_id = db['DBInstanceIdentifier']
-
                 if db['DBInstanceStatus'] != 'available':
                     continue
+                available_dbs.append(db)
 
-                connection_peaks = self._metric_averages(
-                    cw_client, 'AWS/RDS', 'DatabaseConnections',
-                    [{'Name': 'DBInstanceIdentifier', 'Value': db_id}], statistic='Maximum'
+        if not available_dbs:
+            return rds_findings
+
+        metric_queries = [
+            {
+                "key": db['DBInstanceIdentifier'],
+                "namespace": "AWS/RDS",
+                "metric_name": "DatabaseConnections",
+                "dimensions": [{'Name': 'DBInstanceIdentifier', 'Value': db['DBInstanceIdentifier']}],
+                "statistic": "Maximum",
+            }
+            for db in available_dbs
+        ]
+        metric_results = self._batch_metric_values(cw_client, metric_queries)
+
+        for db in available_dbs:
+            db_id = db['DBInstanceIdentifier']
+            connection_peaks = metric_results.get(db_id, [])
+            # Without datapoints there is no evidence the database is idle.
+            # Treating "no metrics" as "zero connections" flagged healthy
+            # databases whose metrics had not been published yet.
+            if not connection_peaks:
+                continue
+
+            if max(connection_peaks) == 0:
+                instance_class = db['DBInstanceClass']
+                engine = db.get("Engine") or ""
+                is_aurora = "aurora" in engine.lower()
+                deletion_protection = bool(db.get("DeletionProtection"))
+                blockers = []
+                if is_aurora:
+                    blockers.append("Aurora engines must be stopped via the cluster in AWS")
+                actionable = not is_aurora
+                recommendation = (
+                    "Snapshot the database, then stop or delete it if the workload is genuinely retired."
                 )
-                # Without datapoints there is no evidence the database is idle.
-                # Treating "no metrics" as "zero connections" flagged healthy
-                # databases whose metrics had not been published yet.
-                if not connection_peaks:
-                    continue
-
-                if max(connection_peaks) == 0:
-                    instance_class = db['DBInstanceClass']
-                    engine = db.get("Engine") or ""
-                    is_aurora = "aurora" in engine.lower()
-                    deletion_protection = bool(db.get("DeletionProtection"))
-                    blockers = []
-                    if is_aurora:
-                        blockers.append("Aurora engines must be stopped via the cluster in AWS")
-                    actionable = not is_aurora
+                if is_aurora:
                     recommendation = (
-                        "Snapshot the database, then stop or delete it if the workload is genuinely retired."
+                        "This Aurora database looks idle, but Tuff will not stop it directly. "
+                        "Stop or delete the Aurora cluster in the AWS console."
                     )
-                    if is_aurora:
-                        recommendation = (
-                            "This Aurora database looks idle, but Tuff will not stop it directly. "
-                            "Stop or delete the Aurora cluster in the AWS console."
-                        )
-                    elif deletion_protection:
-                        recommendation += (
-                            " Deletion protection is enabled — Tuff can still stop it, but "
-                            "termination from AWS requires disabling protection first."
-                        )
-                    rds_findings.append({
-                        "resource_type": "RDS",
-                        "resource_id": db_id,
-                        "issue": "Idle Database Instance",
-                        "severity": "high",
-                        "metrics": {
-                            "engine": engine,
-                            "instance_class": instance_class,
-                            "max_connections_observed": max(connection_peaks),
-                            "observation_days": LOOKBACK_DAYS,
-                            "multi_az": db.get('MultiAZ', False),
-                            "deletion_protection": deletion_protection,
-                            "actionable": actionable,
-                            "blocking_dependencies": blockers,
-                        },
-                        "region": self.region,
-                        "recommendation": recommendation,
-                        "estimated_monthly_cost": _monthly_rds_cost(
-                            instance_class,
-                            region=self.region,
-                            multi_az=bool(db.get("MultiAZ", False)),
-                            db=self._db,
-                        ),
+                elif deletion_protection:
+                    recommendation += (
+                        " Deletion protection is enabled — Tuff can still stop it, but "
+                        "termination from AWS requires disabling protection first."
+                    )
+                rds_findings.append({
+                    "resource_type": "RDS",
+                    "resource_id": db_id,
+                    "issue": "Idle Database Instance",
+                    "severity": "high",
+                    "metrics": {
+                        "engine": engine,
+                        "instance_class": instance_class,
+                        "max_connections_observed": max(connection_peaks),
+                        "observation_days": LOOKBACK_DAYS,
+                        "multi_az": db.get('MultiAZ', False),
+                        "deletion_protection": deletion_protection,
                         "actionable": actionable,
-                    })
+                        "blocking_dependencies": blockers,
+                    },
+                    "region": self.region,
+                    "recommendation": recommendation,
+                    "estimated_monthly_cost": _monthly_rds_cost(
+                        instance_class,
+                        region=self.region,
+                        multi_az=bool(db.get("MultiAZ", False)),
+                        db=self._db,
+                    ),
+                    "actionable": actionable,
+                })
         return rds_findings
 
     def scan_scaling_candidates(self) -> list:
         ec2_client = self.client('ec2')
-        cw_client = self.client('cloudwatch')
         findings = []
 
         running = self._running_instances(ec2_client)
-        asg_map = self._asg_instance_ids() if running else {}
+        if not running:
+            return findings
+        asg_map = self._asg_instance_ids()
+
+        cpu_cache = self._scan_cache["ec2_cpu_metrics"] if self._scan_cache is not None else None
+        cpu_by_instance: dict[str, list] = {}
+        missing_queries: list[dict[str, Any]] = []
+        for instance in running:
+            instance_id = instance['InstanceId']
+            if cpu_cache is not None and instance_id in cpu_cache:
+                cpu_by_instance[instance_id] = cpu_cache[instance_id]
+            else:
+                missing_queries.append({
+                    "key": instance_id,
+                    "namespace": "AWS/EC2",
+                    "metric_name": "CPUUtilization",
+                    "dimensions": [{'Name': 'InstanceId', 'Value': instance_id}],
+                    "statistic": "Average",
+                })
+
+        if missing_queries:
+            cw_client = self.client('cloudwatch')
+            fetched = self._batch_metric_values(cw_client, missing_queries)
+            for iid, vals in fetched.items():
+                cpu_by_instance[iid] = vals
+                if cpu_cache is not None:
+                    cpu_cache[iid] = list(vals)
 
         for instance in running:
             instance_id = instance['InstanceId']
             current_type = instance['InstanceType']
             asg_name = asg_map.get(instance_id)
 
-            averages = self._metric_averages(
-                cw_client, 'AWS/EC2', 'CPUUtilization', [{'Name': 'InstanceId', 'Value': instance_id}]
-            )
+            averages = cpu_by_instance.get(instance_id, [])
             if not averages:
                 continue
 
@@ -1923,17 +2146,35 @@ class AWSEngine:
             if not isinstance(next_token, str) or not next_token:
                 break
 
-        for gw in nat_gateways:
-            if gw.get("State") != "available":
-                continue
+        available_gws = [gw for gw in nat_gateways if gw.get("State") == "available"]
+        if not available_gws:
+            return findings
+
+        metric_queries: list[dict[str, Any]] = []
+        for gw in available_gws:
             nat_id = gw["NatGatewayId"]
             dims = [{"Name": "NatGatewayId", "Value": nat_id}]
-            out_pts = self._metric_averages(
-                cw_client, "AWS/NATGateway", "BytesOutToDestination", dims, statistic="Sum"
-            )
-            in_pts = self._metric_averages(
-                cw_client, "AWS/NATGateway", "BytesInFromSource", dims, statistic="Sum"
-            )
+            metric_queries.append({
+                "key": (nat_id, "BytesOutToDestination"),
+                "namespace": "AWS/NATGateway",
+                "metric_name": "BytesOutToDestination",
+                "dimensions": dims,
+                "statistic": "Sum",
+            })
+            metric_queries.append({
+                "key": (nat_id, "BytesInFromSource"),
+                "namespace": "AWS/NATGateway",
+                "metric_name": "BytesInFromSource",
+                "dimensions": dims,
+                "statistic": "Sum",
+            })
+
+        metric_results = self._batch_metric_values(cw_client, metric_queries)
+
+        for gw in available_gws:
+            nat_id = gw["NatGatewayId"]
+            out_pts = metric_results.get((nat_id, "BytesOutToDestination"), [])
+            in_pts = metric_results.get((nat_id, "BytesInFromSource"), [])
 
             if not out_pts and not in_pts:
                 age_hours = self._resource_age_hours(gw.get("CreateTime"))
@@ -2118,6 +2359,8 @@ class AWSEngine:
             if not isinstance(marker, str) or not marker:
                 break
 
+        eligible_lbs = []
+        metric_queries: list[dict[str, Any]] = []
         for lb in load_balancers:
             lb_type = (lb.get("Type") or "").lower()
             if lb_type not in ("application", "network"):
@@ -2131,14 +2374,23 @@ class AWSEngine:
             dim_value = lb_arn.split(":loadbalancer/", 1)[-1] if ":loadbalancer/" in lb_arn else lb_name
             namespace = "AWS/ApplicationELB" if lb_type == "application" else "AWS/NetworkELB"
             metric_name = "RequestCount" if lb_type == "application" else "ActiveFlowCount"
+            idx = len(eligible_lbs)
+            eligible_lbs.append((idx, lb, lb_type, lb_arn, lb_name, metric_name))
+            metric_queries.append({
+                "key": idx,
+                "namespace": namespace,
+                "metric_name": metric_name,
+                "dimensions": [{"Name": "LoadBalancer", "Value": dim_value}],
+                "statistic": "Sum",
+            })
 
-            pts = self._metric_averages(
-                cw_client,
-                namespace,
-                metric_name,
-                [{"Name": "LoadBalancer", "Value": dim_value}],
-                statistic="Sum",
-            )
+        if not eligible_lbs:
+            return findings
+
+        metric_results = self._batch_metric_values(cw_client, metric_queries)
+
+        for idx, lb, lb_type, lb_arn, lb_name, metric_name in eligible_lbs:
+            pts = metric_results.get(idx, [])
             if not pts:
                 age_hours = self._resource_age_hours(lb.get("CreatedTime"))
                 if age_hours is not None and age_hours < MIN_INSTANCE_METRICS_AGE_HOURS:
@@ -2503,6 +2755,8 @@ class AWSEngine:
             if not isinstance(next_token, str) or not next_token:
                 break
 
+        eligible_sm_endpoints = []
+        sm_metric_queries: list[dict[str, Any]] = []
         for ep in endpoints:
             endpoint_name = ep.get("EndpointName")
             if not endpoint_name:
@@ -2517,13 +2771,20 @@ class AWSEngine:
             if age_hours is not None and age_hours < MIN_INSTANCE_METRICS_AGE_HOURS:
                 continue
 
-            inv_pts = self._metric_averages(
-                cw,
-                "AWS/SageMaker",
-                "Invocations",
-                [{"Name": "EndpointName", "Value": endpoint_name}],
-                statistic="Sum",
-            )
+            idx = len(eligible_sm_endpoints)
+            eligible_sm_endpoints.append((idx, ep, ep_desc, endpoint_name))
+            sm_metric_queries.append({
+                "key": idx,
+                "namespace": "AWS/SageMaker",
+                "metric_name": "Invocations",
+                "dimensions": [{"Name": "EndpointName", "Value": endpoint_name}],
+                "statistic": "Sum",
+            })
+
+        sm_metric_results = self._batch_metric_values(cw, sm_metric_queries) if sm_metric_queries else {}
+
+        for idx, ep, ep_desc, endpoint_name in eligible_sm_endpoints:
+            inv_pts = sm_metric_results.get(idx, [])
             missing_metrics = not inv_pts
             total_invocations = None if missing_metrics else float(sum(inv_pts))
             if total_invocations is not None and total_invocations > 0.0:
@@ -2626,6 +2887,8 @@ class AWSEngine:
                 if not isinstance(next_token, str) or not next_token:
                     break
 
+            eligible_bedrock = []
+            bedrock_queries: list[dict[str, Any]] = []
             for item in summaries:
                 if item.get("status") != "InService":
                     continue
@@ -2633,22 +2896,30 @@ class AWSEngine:
                 if not model_name:
                     continue
                 model_metric_id = item.get("provisionedModelArn") or model_name
+                idx = len(eligible_bedrock)
+                eligible_bedrock.append((idx, item, model_name))
+                bedrock_queries.append({
+                    "key": idx,
+                    "namespace": "AWS/Bedrock",
+                    "metric_name": "Invocations",
+                    "dimensions": [{"Name": "ModelId", "Value": model_metric_id}],
+                    "statistic": "Sum",
+                })
+
+            bedrock_results: dict[Any, list] = {}
+            if bedrock_queries:
                 try:
-                    bedrock_pts = self._metric_averages(
-                        cw,
-                        "AWS/Bedrock",
-                        "Invocations",
-                        [{"Name": "ModelId", "Value": model_metric_id}],
-                        statistic="Sum",
-                    )
+                    bedrock_results = self._batch_metric_values(cw, bedrock_queries)
                 except (ClientError, BotoCoreError, Exception) as exc:
                     logger.info(
-                        "Bedrock CloudWatch check skipped for %s in %s: %s",
-                        model_name,
+                        "Bedrock CloudWatch check skipped in %s: %s",
                         self.region,
                         exc,
                     )
-                    continue
+                    eligible_bedrock = []
+
+            for idx, item, model_name in eligible_bedrock:
+                bedrock_pts = bedrock_results.get(idx, [])
 
                 # Skip when CloudWatch has no datapoints or shows active invocations.
                 if not bedrock_pts:
@@ -2881,15 +3152,23 @@ class AWSEngine:
 
         all_findings = []
         failures = []
-        for _group, label, scanner in scanners:
-            try:
-                all_findings.extend(scanner())
-            except (ClientError, BotoCoreError) as e:
-                logger.warning("%s scan failed in %s: %s", label, self.region, e)
-                failures.append(label)
-            except Exception as e:
-                logger.exception("%s scan raised unexpectedly in %s: %s", label, self.region, e)
-                failures.append(label)
+        self._scan_cache = {
+            "clients": {},
+            "ec2_cpu_metrics": {},
+            "get_metric_data_unavailable": False,
+        }
+        try:
+            for _group, label, scanner in scanners:
+                try:
+                    all_findings.extend(scanner())
+                except (ClientError, BotoCoreError) as e:
+                    logger.warning("%s scan failed in %s: %s", label, self.region, e)
+                    failures.append(label)
+                except Exception as e:
+                    logger.exception("%s scan raised unexpectedly in %s: %s", label, self.region, e)
+                    failures.append(label)
+        finally:
+            self._scan_cache = None
 
         if failures and len(failures) == len(scanners):
             raise RuntimeError(

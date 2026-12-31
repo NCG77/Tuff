@@ -61,7 +61,7 @@ const TRUST_PILLARS: TrustCard[] = [
       {
         label: '13+ Read-Only Cloud Checks (12+ Services)',
         detail:
-          'Audits cover EC2, EBS (including gp2→gp3), S3, VPC, RDS, NAT Gateways, Elastic IPs, Snapshots, ELB, CloudWatch Logs, Security Groups (including DB/cache ports), SageMaker, and Bedrock using strictly read-only Describe, List, and GetMetricStatistics calls.',
+          'Audits cover EC2, EBS (including gp2→gp3), S3, VPC, RDS, NAT Gateways, Elastic IPs, Snapshots, ELB, CloudWatch Logs, Security Groups (including DB/cache ports), SageMaker, and Bedrock using strictly read-only Describe, List, GetMetricData, and GetMetricStatistics calls.',
       },
       {
         label: 'Single-Use Confirmation Tokens (5-min TTL)',
