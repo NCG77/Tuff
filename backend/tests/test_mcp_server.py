@@ -4,6 +4,9 @@ import asyncio
 import json
 import os
 import sys
+import threading
+import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -1060,6 +1063,208 @@ class TestMCPStreamableHttpAuth:
         assert result == "ok"
         assert seen == ["firebase-user-99"]
         assert _current_tenant_id.get() == "local_stdio_user"
+
+    def test_bearer_auth_middleware_offloads_blocking_verification(self):
+        main_thread_id = threading.get_ident()
+        worker_thread_ids = []
+        observed = []
+        responses = []
+
+        def slow_verify(auth_header):
+            worker_thread_ids.append(threading.get_ident())
+            time.sleep(0.15)
+            assert auth_header == "Bearer slow-token"
+            return {"uid": "firebase-user-slow"}
+
+        async def downstream_app(scope, receive, send):
+            observed.append((
+                _current_tenant_id.get(),
+                _transport_mode.get(),
+                scope["state"].get("tuff_uid"),
+            ))
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        async def run_test():
+            done = asyncio.Event()
+            ticks = 0
+
+            async def heartbeat():
+                nonlocal ticks
+                while not done.is_set():
+                    ticks += 1
+                    await asyncio.sleep(0.01)
+
+            middleware = BearerAuthMiddleware(downstream_app)
+            scope = {
+                "type": "http",
+                "headers": [(b"authorization", b"Bearer slow-token")],
+            }
+
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(message):
+                responses.append(message)
+
+            hb_task = asyncio.create_task(heartbeat())
+            try:
+                await middleware(scope, receive, send)
+            finally:
+                done.set()
+                await hb_task
+            return ticks
+
+        with patch("mcp_server.verify_mcp_bearer_token", side_effect=slow_verify):
+            ticks = asyncio.run(run_test())
+
+        assert worker_thread_ids and worker_thread_ids[0] != main_thread_id
+        assert ticks >= 3
+        assert responses[0]["status"] == 200
+        assert observed == [("firebase-user-slow", "streamable-http", "firebase-user-slow")]
+        assert _current_tenant_id.get() == "local_stdio_user"
+        assert _transport_mode.get() == "stdio"
+
+    def test_tenant_context_middleware_offloads_fallback_verification(self):
+        main_thread_id = threading.get_ident()
+        worker_thread_ids = []
+        seen = []
+
+        def slow_verify(auth_header):
+            worker_thread_ids.append(threading.get_ident())
+            time.sleep(0.15)
+            assert auth_header == "Bearer fallback-token"
+            return {"uid": "firebase-fallback-user"}
+
+        async def _call_next(_ctx):
+            seen.append((_current_tenant_id.get(), _transport_mode.get()))
+            return "ok"
+
+        ctx = SimpleNamespace(
+            request=SimpleNamespace(
+                state=SimpleNamespace(),
+                headers={"authorization": "Bearer fallback-token"},
+            )
+        )
+
+        async def run_test():
+            done = asyncio.Event()
+            ticks = 0
+
+            async def heartbeat():
+                nonlocal ticks
+                while not done.is_set():
+                    ticks += 1
+                    await asyncio.sleep(0.01)
+
+            hb_task = asyncio.create_task(heartbeat())
+            try:
+                result = await _tenant_context_middleware(ctx, _call_next)
+            finally:
+                done.set()
+                await hb_task
+            return result, ticks
+
+        with patch("mcp_server.verify_mcp_bearer_token", side_effect=slow_verify):
+            result, ticks = asyncio.run(run_test())
+
+        assert result == "ok"
+        assert worker_thread_ids and worker_thread_ids[0] != main_thread_id
+        assert ticks >= 3
+        assert seen == [("firebase-fallback-user", "streamable-http")]
+        assert ctx.request.state.tuff_uid == "firebase-fallback-user"
+        assert _current_tenant_id.get() == "local_stdio_user"
+        assert _transport_mode.get() == "stdio"
+
+    def test_bearer_and_tenant_middleware_verify_once_and_fail_closed(self):
+        seen_tenants = []
+
+        async def downstream_with_state(scope, receive, send):
+            ctx = SimpleNamespace(
+                request=SimpleNamespace(
+                    state=SimpleNamespace(**scope.get("state", {})),
+                    headers={"authorization": "Bearer valid-token"},
+                )
+            )
+
+            async def _call_next(_ctx):
+                seen_tenants.append(("with_state", _current_tenant_id.get()))
+                return "ok"
+
+            await _tenant_context_middleware(ctx, _call_next)
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        async def downstream_without_state(scope, receive, send):
+            ctx = SimpleNamespace(
+                request=SimpleNamespace(
+                    state=SimpleNamespace(),
+                    headers={"authorization": "Bearer valid-token"},
+                )
+            )
+
+            async def _call_next(_ctx):
+                seen_tenants.append(("without_state", _current_tenant_id.get()))
+                return "ok"
+
+            await _tenant_context_middleware(ctx, _call_next)
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        with patch(
+            "mcp_server.verify_mcp_bearer_token",
+            return_value={"uid": "tenant-dedup"},
+        ) as mock_verify:
+            resp_a = TestClient(BearerAuthMiddleware(downstream_with_state)).get(
+                "/mcp", headers={"Authorization": "Bearer valid-token"}
+            )
+            assert resp_a.status_code == 200
+            assert mock_verify.call_count == 1
+
+            mock_verify.reset_mock()
+            resp_b = TestClient(BearerAuthMiddleware(downstream_without_state)).get(
+                "/mcp", headers={"Authorization": "Bearer valid-token"}
+            )
+            assert resp_b.status_code == 200
+            assert mock_verify.call_count == 1
+
+        assert seen_tenants == [
+            ("with_state", "tenant-dedup"),
+            ("without_state", "tenant-dedup"),
+        ]
+
+        # Fail closed on missing or invalid tokens in both middlewares
+        with patch(
+            "mcp_server.verify_mcp_bearer_token",
+            side_effect=ValueError("Invalid token"),
+        ):
+            bad_resp = TestClient(BearerAuthMiddleware(downstream_with_state)).get(
+                "/mcp", headers={"Authorization": "Bearer bad-token"}
+            )
+            assert bad_resp.status_code == 401
+            assert bad_resp.json()["detail"] == "Invalid or missing bearer token"
+
+            missing_resp = TestClient(BearerAuthMiddleware(downstream_with_state)).get("/mcp")
+            assert missing_resp.status_code == 401
+            assert missing_resp.json()["detail"] == "Invalid or missing bearer token"
+
+            ctx_invalid = SimpleNamespace(
+                request=SimpleNamespace(
+                    state=SimpleNamespace(),
+                    headers={"authorization": "Bearer bad-token"},
+                )
+            )
+            with pytest.raises(ValueError, match="Invalid token"):
+                asyncio.run(_tenant_context_middleware(ctx_invalid, lambda _c: None))
+
+            ctx_missing = SimpleNamespace(
+                request=SimpleNamespace(
+                    state=SimpleNamespace(),
+                    headers={},
+                )
+            )
+            with pytest.raises(ValueError, match="Invalid token"):
+                asyncio.run(_tenant_context_middleware(ctx_missing, lambda _c: None))
 
 
 class TestMCPMainEntrypoint:
