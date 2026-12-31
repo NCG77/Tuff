@@ -1,7 +1,9 @@
+import concurrent.futures
 import json
 import logging
 import re
 import shlex
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import Iterable, Optional
 
@@ -34,11 +36,16 @@ MIN_INSTANCE_METRICS_AGE_HOURS = 24
 # Stopped instances still bill for attached EBS; ignore very recent stops.
 MIN_STOPPED_AGE_DAYS = 1
 
+# Bounded worker pool for per-bucket S3 API fan-out. Kept at or below the
+# botocore connection pool size so workers do not contend on pooled sockets.
+MAX_PARALLEL_S3_BUCKETS = 8
+
 # Bounded timeouts and retries keep a single unreachable region from
 # hanging the whole scan request.
 _BOTO_CONFIG = Config(
     connect_timeout=10,
     read_timeout=30,
+    max_pool_connections=max(10, MAX_PARALLEL_S3_BUCKETS),
     retries={"max_attempts": 3, "mode": "standard"},
 )
 
@@ -689,6 +696,10 @@ class AWSEngine:
 
         self._client_config = _BOTO_CONFIG
         self._db = db
+        self._s3_lock = threading.Lock()
+        self._s3_client = None
+        self._s3_buckets_cache: Optional[list[dict]] = None
+        self._s3_bucket_regions: dict[str, str] = {}
         self.region = resolved_region
         self.role_arn = role_arn_clean
         self.external_id = external_id_clean
@@ -722,6 +733,68 @@ class AWSEngine:
 
     def client(self, service: str):
         return self.session.client(service, config=self._client_config)
+
+    def _get_s3_client(self):
+        """Return a shared S3 client for this engine instance.
+
+        Must be called on the calling thread before worker fan-out because
+        ``boto3.Session.client`` is not thread-safe.
+        """
+        with self._s3_lock:
+            if self._s3_client is None:
+                self._s3_client = self.client("s3")
+            return self._s3_client
+
+    def _get_s3_buckets(self, s3_client) -> list[dict]:
+        """Return the cached ``list_buckets`` inventory, caching only successes."""
+        with self._s3_lock:
+            if self._s3_buckets_cache is not None:
+                return list(self._s3_buckets_cache)
+
+        buckets_response = s3_client.list_buckets()
+        buckets = list(buckets_response.get("Buckets", []) or [])
+        with self._s3_lock:
+            if self._s3_buckets_cache is None:
+                self._s3_buckets_cache = buckets
+            return list(self._s3_buckets_cache)
+
+    def _get_s3_bucket_region(self, s3_client, bucket_name: str) -> str:
+        """Resolve and cache a bucket's AWS region, caching only successful lookups."""
+        with self._s3_lock:
+            cached_region = self._s3_bucket_regions.get(bucket_name)
+        if cached_region is not None:
+            return cached_region
+
+        try:
+            loc = s3_client.get_bucket_location(Bucket=bucket_name)
+            # us-east-1 returns LocationConstraint null.
+            bucket_region = loc.get("LocationConstraint") or "us-east-1"
+        except ClientError as exc:
+            logger.info("Could not resolve region for bucket %s: %s", bucket_name, exc)
+            return "global"
+
+        with self._s3_lock:
+            self._s3_bucket_regions[bucket_name] = bucket_region
+        return bucket_region
+
+    @staticmethod
+    def _run_s3_bucket_checks(buckets: list[dict], check_fn) -> list:
+        """Execute per-bucket checks concurrently while preserving bucket order."""
+        if not buckets:
+            return []
+        if len(buckets) == 1:
+            return list(check_fn(buckets[0]) or [])
+
+        findings: list = []
+        worker_count = min(MAX_PARALLEL_S3_BUCKETS, len(buckets))
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=worker_count,
+            thread_name_prefix="tuff-s3-scan",
+        ) as executor:
+            futures = [executor.submit(check_fn, bucket) for bucket in buckets]
+            for future in futures:
+                findings.extend(future.result() or [])
+        return findings
 
     def _metric_averages(self, cw_client, namespace: str, metric_name: str, dimensions: list, statistic: str = "Average") -> list:
         stats = cw_client.get_metric_statistics(
@@ -1147,11 +1220,10 @@ class AWSEngine:
         so a Mumbai-only scan still surfaces exposed buckets without
         duplicating findings on an all-regions run.
         """
-        s3_client = self.client('s3')
-        findings = []
+        s3_client = self._get_s3_client()
+        buckets = self._get_s3_buckets(s3_client)
 
-        buckets_response = s3_client.list_buckets()
-        for bucket in buckets_response.get('Buckets', []):
+        def _check_bucket(bucket: dict) -> list:
             bucket_name = bucket['Name']
 
             try:
@@ -1172,34 +1244,29 @@ class AWSEngine:
                     # AccessDenied and friends are logged rather than silently
                     # dropped, so a too-narrow IAM policy is diagnosable.
                     logger.info("Skipping bucket %s: %s", bucket_name, code or e)
-                    continue
+                    return []
 
-            if is_exposed:
-                bucket_region = "global"
-                try:
-                    loc = s3_client.get_bucket_location(Bucket=bucket_name)
-                    # us-east-1 returns LocationConstraint null.
-                    bucket_region = loc.get("LocationConstraint") or "us-east-1"
-                except ClientError as e:
-                    logger.info("Could not resolve region for bucket %s: %s", bucket_name, e)
+            if not is_exposed:
+                return []
 
-                findings.append({
-                    "resource_type": "S3_Bucket",
-                    "resource_id": bucket_name,
-                    "issue": "Public Access Block Disabled",
-                    "severity": "critical",
-                    "metrics": {
-                        "public_sharing_risk": "High",
-                        "actionable": True,
-                        "blocking_dependencies": [],
-                    },
-                    "region": bucket_region,
-                    "estimated_monthly_cost": 0,
-                    "recommendation": "Enable Public Access Block configuration to secure bucket contents.",
+            bucket_region = self._get_s3_bucket_region(s3_client, bucket_name)
+            return [{
+                "resource_type": "S3_Bucket",
+                "resource_id": bucket_name,
+                "issue": "Public Access Block Disabled",
+                "severity": "critical",
+                "metrics": {
+                    "public_sharing_risk": "High",
                     "actionable": True,
-                })
+                    "blocking_dependencies": [],
+                },
+                "region": bucket_region,
+                "estimated_monthly_cost": 0,
+                "recommendation": "Enable Public Access Block configuration to secure bucket contents.",
+                "actionable": True,
+            }]
 
-        return findings
+        return self._run_s3_bucket_checks(buckets, _check_bucket)
 
     @staticmethod
     def _policy_has_wildcard_allow(policy_doc: dict) -> tuple[bool, bool]:
@@ -1241,18 +1308,13 @@ class AWSEngine:
         ``scan_public_s3``). Every sub-check tolerates ``AccessDenied`` so
         existing minimal read-only roles keep working.
         """
-        s3_client = self.client("s3")
-        findings = []
+        s3_client = self._get_s3_client()
+        buckets = self._get_s3_buckets(s3_client)
 
-        buckets_response = s3_client.list_buckets()
-        for bucket in buckets_response.get("Buckets", []):
+        def _check_bucket(bucket: dict) -> list:
+            bucket_findings: list = []
             bucket_name = bucket["Name"]
-            bucket_region = "global"
-            try:
-                loc = s3_client.get_bucket_location(Bucket=bucket_name)
-                bucket_region = loc.get("LocationConstraint") or "us-east-1"
-            except ClientError as exc:
-                logger.info("Could not resolve region for bucket %s: %s", bucket_name, exc)
+            bucket_region = self._get_s3_bucket_region(s3_client, bucket_name)
 
             # 1. Bucket policy Principal: "*"
             try:
@@ -1262,7 +1324,7 @@ class AWSEngine:
                 if isinstance(policy_doc, dict):
                     has_public, conditional_only = self._policy_has_wildcard_allow(policy_doc)
                     if has_public:
-                        findings.append({
+                        bucket_findings.append({
                             "resource_type": "S3_Bucket",
                             "resource_id": bucket_name,
                             "issue": "Public Bucket Policy",
@@ -1303,7 +1365,7 @@ class AWSEngine:
             except ClientError as exc:
                 code = exc.response.get("Error", {}).get("Code", "")
                 if code == "ServerSideEncryptionConfigurationNotFoundError":
-                    findings.append({
+                    bucket_findings.append({
                         "resource_type": "S3_Bucket",
                         "resource_id": bucket_name,
                         "issue": "Missing Default Bucket Encryption",
@@ -1331,7 +1393,7 @@ class AWSEngine:
                 ver_resp = s3_client.get_bucket_versioning(Bucket=bucket_name)
                 status = ver_resp.get("Status") if isinstance(ver_resp, dict) else None
                 if status != "Enabled":
-                    findings.append({
+                    bucket_findings.append({
                         "resource_type": "S3_Bucket",
                         "resource_id": bucket_name,
                         "issue": "Bucket Versioning Disabled",
@@ -1367,7 +1429,7 @@ class AWSEngine:
                     for r in rules
                 )
                 if not has_abort_mpu:
-                    findings.append({
+                    bucket_findings.append({
                         "resource_type": "S3_Bucket",
                         "resource_id": bucket_name,
                         "issue": "Missing Incomplete Multipart Upload Lifecycle Rule",
@@ -1393,7 +1455,7 @@ class AWSEngine:
             except ClientError as exc:
                 code = exc.response.get("Error", {}).get("Code", "")
                 if code == "NoSuchLifecycleConfiguration":
-                    findings.append({
+                    bucket_findings.append({
                         "resource_type": "S3_Bucket",
                         "resource_id": bucket_name,
                         "issue": "Missing Incomplete Multipart Upload Lifecycle Rule",
@@ -1419,7 +1481,9 @@ class AWSEngine:
                 elif code != "AccessDenied":
                     logger.info("Skipping lifecycle check for bucket %s: %s", bucket_name, code or exc)
 
-        return findings
+            return bucket_findings
+
+        return self._run_s3_bucket_checks(buckets, _check_bucket)
 
     def _vpc_dependency_inventory(self, ec2_client, vpc_id: str) -> dict:
         """Collect what would block or need cleanup before DeleteVpc."""
