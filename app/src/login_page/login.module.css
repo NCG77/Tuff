@@ -166,13 +166,27 @@
   background: var(--bg-input);
   color: var(--text-primary);
   transition: border-color 0.25s ease, box-shadow 0.25s ease, background-color 0.25s ease;
-  outline: none;
   width: 100%;
 }
 
 .input:focus {
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--bg-subtle-strong);
+}
+
+.input:focus-visible {
+  border-color: var(--accent-strong);
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--focus-ring-offset);
+}
+
+@media (forced-colors: active) {
+  .input:focus,
+  .input:focus-visible {
+    outline: 2px solid transparent;
+    outline-offset: 2px;
+    box-shadow: none;
+  }
 }
 
 .input::placeholder {
