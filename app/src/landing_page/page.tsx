@@ -2,8 +2,24 @@
 
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
-import { Check, Globe, IndianRupee, ShieldCheck, Sparkles } from 'lucide-react';
+import { Check, Globe, IndianRupee, Pause, Play, RotateCcw, ShieldCheck, Sparkles } from 'lucide-react';
 import ThemeToggle from '@/app/components/ThemeToggle';
+import {
+  SAVINGS_COUNTER_FINAL_TEXT,
+  TERMINAL_COLOR_MAP,
+  TERMINAL_INITIAL_DELAY_MS,
+  TERMINAL_LINES,
+  createCompletedTerminalProgress,
+  createInitialTerminalProgress,
+  getReducedMotionMatches,
+  isTerminalComplete,
+  shouldAnimateSavingsCounter,
+  stepTerminalProgress,
+  subscribeReducedMotion,
+  type TerminalLine,
+  type TerminalPartialLine,
+  type TerminalProgress,
+} from './motion';
 import './index.css';
 
 type Currency = 'USD' | 'INR';
@@ -201,6 +217,47 @@ const DEMO_FINDINGS: DemoFinding[] = [
 
 const GRAIN_TILE_SIZE = 128;
 
+const SUBSCRIBE_REDUCED_MOTION = (onStoreChange: () => void) =>
+  subscribeReducedMotion(() => onStoreChange());
+const GET_REDUCED_MOTION_SNAPSHOT = () => getReducedMotionMatches();
+const GET_REDUCED_MOTION_SERVER_SNAPSHOT = () => false;
+
+function renderTerminalLines(
+  term: HTMLElement,
+  done: readonly TerminalLine[],
+  partial: TerminalPartialLine | null = null,
+) {
+  const frag = document.createDocumentFragment();
+  const appendRow = (rowCls: string, text: string) => {
+    if (rowCls) {
+      const span = document.createElement('span');
+      span.className = rowCls;
+      span.textContent = text;
+      frag.appendChild(span);
+    } else {
+      frag.appendChild(document.createTextNode(text));
+    }
+  };
+
+  done.forEach((row, idx) => {
+    if (idx > 0) frag.appendChild(document.createTextNode('\n'));
+    appendRow(TERMINAL_COLOR_MAP[row.t] || '', row.s);
+  });
+
+  if (partial !== null) {
+    if (done.length > 0) frag.appendChild(document.createTextNode('\n'));
+    appendRow(TERMINAL_COLOR_MAP[partial.t] || '', partial.s);
+    if (partial.showCursor) {
+      const cursor = document.createElement('span');
+      cursor.className = 't-cursor';
+      frag.appendChild(cursor);
+    }
+  }
+
+  term.replaceChildren(frag);
+  term.scrollTop = term.scrollHeight;
+}
+
 export default function LandingPage() {
   const grainCanvasRef = useRef<HTMLCanvasElement>(null);
   const savingsCountRef = useRef<HTMLDivElement>(null);
@@ -218,16 +275,21 @@ export default function LandingPage() {
   const [currencyOverride, setCurrencyOverride] = useState<Currency | null>(null);
   const currency = currencyOverride ?? defaultCurrency;
   const [billingCycle, setBillingCycle] = useState<BillingCycle>('monthly');
+  const prefersReducedMotion = useSyncExternalStore(
+    SUBSCRIBE_REDUCED_MOTION,
+    GET_REDUCED_MOTION_SNAPSHOT,
+    GET_REDUCED_MOTION_SERVER_SNAPSHOT,
+  );
+  const [isTerminalPaused, setIsTerminalPaused] = useState(false);
+  const [terminalCompleted, setTerminalCompleted] = useState(false);
+  const [terminalRunId, setTerminalRunId] = useState(0);
+  const terminalProgressRef = useRef<TerminalProgress>(createInitialTerminalProgress());
 
   useEffect(() => {
     const canvas = grainCanvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-
-    // Honour the OS "reduce motion" setting: a permanently animating grain
-    // overlay is exactly the kind of effect that setting exists to stop.
-    const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
     // The noise is generated into a small offscreen tile and tiled across the
     // viewport. The previous version allocated a full-viewport ImageData and
@@ -293,11 +355,17 @@ export default function LandingPage() {
       if (timeoutId) clearTimeout(timeoutId);
       window.removeEventListener('resize', resize);
     };
-  }, []);
+  }, [prefersReducedMotion]);
 
   useEffect(() => {
     if (!savingsCountRef.current) return;
     const el = savingsCountRef.current;
+
+    if (!shouldAnimateSavingsCounter(prefersReducedMotion)) {
+      el.textContent = SAVINGS_COUNTER_FINAL_TEXT;
+      return;
+    }
+
     // 13+ checks across 12+ AWS services: EC2, EBS (gp2→gp3), S3, VPC, RDS, NAT,
     // EIP, Snapshots, ELB, CloudWatch Logs, Security Groups (DB/cache ports), SageMaker, Bedrock.
     const target = 13;
@@ -310,7 +378,8 @@ export default function LandingPage() {
         const tick = (now: number) => {
           const p = Math.min((now - start) / 1200, 1);
           const ease = 1 - Math.pow(1 - p, 4);
-          el.textContent = p < 1 ? String(Math.max(1, Math.round(ease * target))) : '13+';
+          el.textContent =
+            p < 1 ? String(Math.max(1, Math.round(ease * target))) : SAVINGS_COUNTER_FINAL_TEXT;
           if (p < 1) rafId = requestAnimationFrame(tick);
         };
         tick(start);
@@ -322,89 +391,56 @@ export default function LandingPage() {
       cancelAnimationFrame(rafId);
       obs.disconnect();
     };
-  }, []);
+  }, [prefersReducedMotion]);
 
   useEffect(() => {
-    if (!terminalRef.current) return;
-    const lines = [
-      { t: 'dim', s: '# Tuff · Zero-Custody FinOps Engine (local tuff-mcp · 7 tools)' },
-      { t: '', s: '' },
-      { t: 'dim', s: '> sts:AssumeRole + ExternalId → ephemeral read-only session' },
-      { t: 'dim', s: '> Auditing 13+ checks across 12+ AWS services (incl. SageMaker & Bedrock)...' },
-      { t: '', s: '' },
-      { t: 'green', s: '[SCAN]  CloudWatch — 14d CPU + NetworkIn window' },
-      { t: 'green', s: '[COST]  c5.2xlarge  →  $0.340 / hr' },
-      { t: 'green', s: '[COST]  t3.large    →  $0.083 / hr' },
-      { t: '', s: '' },
-      { t: 'sand', s: '[FINDING] i-0a1b2c3d4e' },
-      { t: 'muted', s: '  Instance : c5.2xlarge  ·  us-east-1' },
-      { t: 'muted', s: '  Avg CPU  : 3.2%  over 14 days' },
-      { t: 'sand', s: '  Status   : OVER-PROVISIONED  ⚠' },
-      { t: '', s: '' },
-      { t: 'green', s: '[FIX-AS-A-PR · TERRAFORM & CLI DIFF]' },
-      { t: 'muted', s: '  - instance_type = "c5.2xlarge"' },
-      { t: 'green', s: '  + instance_type = "t3.large"   # saves $174.24/mo' },
-      { t: 'muted', s: '  aws ec2 modify-instance-attribute --instance-id i-0a1b2c3d4e' },
-      { t: '', s: '' },
-      { t: 'sand', s: '[STATUS] Read-only default · Awaiting your approval →' },
-    ];
-
-    const colorMap: { [key: string]: string } = {
-      dim: 't-dim',
-      sand: 't-sand',
-      green: 't-green',
-      muted: 't-muted',
-      '': '',
-    };
     const term = terminalRef.current;
-    let li = 0;
-    let ci = 0;
+    if (!term) return;
+
+    if (prefersReducedMotion) {
+      const completed = createCompletedTerminalProgress(TERMINAL_LINES);
+      terminalProgressRef.current = completed;
+      renderTerminalLines(term, completed.done, null);
+      return;
+    }
+
+    if (isTerminalPaused) {
+      return;
+    }
+
+    if (isTerminalComplete(terminalProgressRef.current, TERMINAL_LINES.length)) {
+      renderTerminalLines(term, terminalProgressRef.current.done, null);
+      const doneTimer = setTimeout(() => {
+        setTerminalCompleted(true);
+      }, 0);
+      return () => clearTimeout(doneTimer);
+    }
+
     let cancelled = false;
     let timeoutId: ReturnType<typeof setTimeout>;
-    const done: Array<{ t: string; s: string }> = [];
 
-    const type = () => {
-      if (cancelled || li >= lines.length) return;
-      const { t, s } = lines[li];
-      const cls = colorMap[t] || '';
-      if (ci <= s.length) {
-        const partial = s.slice(0, ci);
-        const frag = document.createDocumentFragment();
-        const appendRow = (rowCls: string, text: string) => {
-          if (rowCls) {
-            const span = document.createElement('span');
-            span.className = rowCls;
-            span.textContent = text;
-            frag.appendChild(span);
-          } else {
-            frag.appendChild(document.createTextNode(text));
-          }
-        };
+    const tick = () => {
+      if (cancelled) return;
+      const step = stepTerminalProgress(terminalProgressRef.current, TERMINAL_LINES);
+      terminalProgressRef.current = step.next;
 
-        done.forEach((row, idx) => {
-          if (idx > 0) frag.appendChild(document.createTextNode('\n'));
-          appendRow(colorMap[row.t] || '', row.s);
-        });
-        if (done.length > 0) frag.appendChild(document.createTextNode('\n'));
-        appendRow(cls, partial);
-        if (ci !== s.length) {
-          const cursor = document.createElement('span');
-          cursor.className = 't-cursor';
-          frag.appendChild(cursor);
-        }
-
-        term.replaceChildren(frag);
-        ci++;
-        term.scrollTop = term.scrollHeight;
-        timeoutId = setTimeout(type, ci === 1 ? 55 : 13);
-      } else {
-        done.push({ t, s });
-        li++;
-        ci = 0;
-        timeoutId = setTimeout(type, li < lines.length ? 70 : 0);
+      if (step.partialLine) {
+        renderTerminalLines(term, step.next.done, step.partialLine);
+      } else if (step.completed) {
+        renderTerminalLines(term, step.next.done, null);
+        setTerminalCompleted(true);
+        return;
       }
+
+      timeoutId = setTimeout(tick, step.delayMs);
     };
-    timeoutId = setTimeout(type, 1000);
+
+    const isFreshInitialRun =
+      terminalRunId === 0 &&
+      terminalProgressRef.current.li === 0 &&
+      terminalProgressRef.current.ci === 0 &&
+      terminalProgressRef.current.done.length === 0;
+    timeoutId = setTimeout(tick, isFreshInitialRun ? TERMINAL_INITIAL_DELAY_MS : 13);
 
     // The timer chain used to keep firing after unmount, writing into a
     // detached node.
@@ -412,7 +448,7 @@ export default function LandingPage() {
       cancelled = true;
       clearTimeout(timeoutId);
     };
-  }, []);
+  }, [prefersReducedMotion, isTerminalPaused, terminalRunId]);
 
   useEffect(() => {
     const handleScroll = () => {
@@ -438,6 +474,17 @@ export default function LandingPage() {
 
   const handleDismiss = (id: string) => {
     setDismissed((prev) => new Set(prev).add(id));
+  };
+
+  const handleToggleTerminalPause = () => {
+    setIsTerminalPaused((prev) => !prev);
+  };
+
+  const handleReplayTerminal = () => {
+    terminalProgressRef.current = createInitialTerminalProgress();
+    setIsTerminalPaused(false);
+    setTerminalCompleted(false);
+    setTerminalRunId((prev) => prev + 1);
   };
 
   const findings = DEMO_FINDINGS;
@@ -605,12 +652,39 @@ export default function LandingPage() {
                 the exact change needed to fix it — held for your approval.
               </p>
             </div>
-            <div className="terminal-wrap">
+            <div className={`terminal-wrap ${isTerminalPaused ? 'term-paused' : ''}`}>
               <div className="term-bar">
                 <div className="dot"></div>
                 <div className="dot"></div>
                 <div className="dot"></div>
                 <span className="term-title">tuff-agent · main</span>
+                {!prefersReducedMotion &&
+                  (terminalCompleted ? (
+                    <button
+                      type="button"
+                      className="term-toggle-btn"
+                      onClick={handleReplayTerminal}
+                      aria-label="Replay terminal animation"
+                    >
+                      <RotateCcw size={12} aria-hidden="true" />
+                      <span>Replay</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="term-toggle-btn"
+                      onClick={handleToggleTerminalPause}
+                      aria-pressed={isTerminalPaused}
+                      aria-label="Pause terminal animation"
+                    >
+                      {isTerminalPaused ? (
+                        <Play size={12} aria-hidden="true" />
+                      ) : (
+                        <Pause size={12} aria-hidden="true" />
+                      )}
+                      <span>Pause</span>
+                    </button>
+                  ))}
               </div>
               <div className="term-body" ref={terminalRef} id="terminal"></div>
             </div>
