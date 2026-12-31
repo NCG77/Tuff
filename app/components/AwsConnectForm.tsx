@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import styles from "@/app/src/main_page/page.module.css";
+import FormField from "@/app/components/FormField";
 import {
   api,
   devLog,
@@ -73,6 +74,7 @@ export default function AwsConnectForm({
   onToggleUseAi,
 }: AwsConnectFormProps) {
   const { user } = useAuth();
+  const formErrorId = useId();
 
   const initial = useMemo(() => {
     const stored = user ? loadAwsConnection(user.uid) : null;
@@ -667,7 +669,7 @@ export default function AwsConnectForm({
       </h3>
 
       {error && (
-        <p role="alert" className={styles.awsError}>
+        <p id={formErrorId} role="alert" className={styles.awsError}>
           {error}
         </p>
       )}
@@ -719,38 +721,47 @@ export default function AwsConnectForm({
       )}
 
       {generatedWebhookToken && (
-        <div className={`${styles.insightBox} ${styles.insightBoxAccent}`} style={{ marginBottom: "1rem" }}>
-          <div className={styles.insightLabel}>
-            One-Time EventBridge / SNS Token — {generatedWebhookToken.connectionLabel}
-          </div>
-          <p className={styles.insightText}>
-            Copy this token now and pass it in the <code>X-Tuff-Webhook-Token</code> header. For
-            security, Tuff stores only a hash and will not show this value again.
-          </p>
-          <div className={styles.externalIdRow}>
-            <input
-              type="text"
-              readOnly
-              value={generatedWebhookToken.token}
-              onFocus={(e) => e.currentTarget.select()}
-              className={`${styles.awsInput} ${styles.externalIdInput}`}
-            />
-            <button
-              type="button"
-              onClick={() => handleCopy("webhook_token", generatedWebhookToken.token)}
-              className={styles.copyChipBtn}
-            >
-              {copiedField === "webhook_token" ? "Copied ✓" : "Copy Token"}
-            </button>
-            <button
-              type="button"
-              onClick={() => setGeneratedWebhookToken(null)}
-              className={styles.secondaryActionBtn}
-            >
-              Dismiss
-            </button>
-          </div>
-        </div>
+        <FormField
+          label={`One-Time EventBridge / SNS Token — ${generatedWebhookToken.connectionLabel}`}
+          labelClassName={styles.insightLabel}
+          hint={
+            <>
+              Copy this token now and pass it in the <code>X-Tuff-Webhook-Token</code> header. For
+              security, Tuff stores only a hash and will not show this value again.
+            </>
+          }
+          hintClassName={styles.insightText}
+          hintPosition="before"
+          className={`${styles.insightBox} ${styles.insightBoxAccent}`}
+          style={{ marginBottom: "1rem" }}
+        >
+          {(fieldProps) => (
+            <div className={styles.externalIdRow}>
+              <input
+                {...fieldProps}
+                type="text"
+                readOnly
+                value={generatedWebhookToken.token}
+                onFocus={(e) => e.currentTarget.select()}
+                className={`${styles.awsInput} ${styles.externalIdInput}`}
+              />
+              <button
+                type="button"
+                onClick={() => handleCopy("webhook_token", generatedWebhookToken.token)}
+                className={styles.copyChipBtn}
+              >
+                {copiedField === "webhook_token" ? "Copied ✓" : "Copy Token"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setGeneratedWebhookToken(null)}
+                className={styles.secondaryActionBtn}
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+        </FormField>
       )}
 
       {(savedConnections.length > 0 || typeof maxAccounts === "number") && (
@@ -995,24 +1006,36 @@ export default function AwsConnectForm({
       </div>
 
       <form onSubmit={runRoleScan} className={styles.awsForm}>
-        <label htmlFor="aws-role-arn" className={styles.awsLabel}>
-          2. IAM Role ARN
-        </label>
-        <p className={styles.onboardingStepDesc} style={{ margin: "-0.25rem 0 0.25rem" }}>
-          After your stack finishes in AWS, open <strong>CloudFormation → Outputs</strong> (or your
-          Terraform output) and paste the <code>RoleArn</code> value below.
-        </p>
-        <input
-          id="aws-role-arn"
-          type="text"
-          autoComplete="off"
-          spellCheck={false}
-          placeholder="arn:aws:iam::123456789012:role/TuffAuditRole"
-          value={roleArn}
-          onChange={(e) => setRoleArn(e.target.value)}
-          required
-          className={styles.awsInput}
-        />
+        <FormField
+          label="2. IAM Role ARN"
+          labelClassName={styles.awsLabel}
+          hint={
+            <>
+              After your stack finishes in AWS, open <strong>CloudFormation → Outputs</strong> (or
+              your Terraform output) and paste the <code>RoleArn</code> value below.
+            </>
+          }
+          hintClassName={styles.onboardingStepDesc}
+          hintStyle={{ margin: "-0.25rem 0 0.25rem" }}
+          hintPosition="before"
+          className={styles.awsForm}
+          invalid={Boolean(error)}
+          externalErrorId={error ? formErrorId : undefined}
+        >
+          {(fieldProps) => (
+            <input
+              {...fieldProps}
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="arn:aws:iam::123456789012:role/TuffAuditRole"
+              value={roleArn}
+              onChange={(e) => setRoleArn(e.target.value)}
+              required
+              className={styles.awsInput}
+            />
+          )}
+        </FormField>
 
         <div className={styles.awsInlineFields}>
           <div className={styles.awsFieldCol}>

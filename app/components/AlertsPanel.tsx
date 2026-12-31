@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import styles from "@/app/src/main_page/page.module.css";
+import CheckboxGroup from "@/app/components/CheckboxGroup";
+import FormField from "@/app/components/FormField";
 import { useAuth } from "@/app/context/AuthContext";
 import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
 import { formatTimestamp } from "@/app/lib/format";
@@ -58,6 +60,9 @@ export default function AlertsPanel({
   onUpgradeClick,
 }: AlertsPanelProps) {
   const { user } = useAuth();
+  const digestErrorId = useId();
+  const scheduleErrorId = useId();
+  const alertFormErrorId = useId();
   const [showAlertForm, setShowAlertForm] = useState(false);
 
   // Entitlement gates (default open only while profile entitlements haven't loaded yet)
@@ -429,7 +434,7 @@ export default function AlertsPanel({
         ) : (
           <>
             {digestError && (
-              <p role="alert" className={styles.awsError}>
+              <p id={digestErrorId} role="alert" className={styles.awsError}>
                 {digestError}
               </p>
             )}
@@ -440,44 +445,50 @@ export default function AlertsPanel({
             )}
 
             <form onSubmit={handleAddChannel} className={styles.digestForm}>
-              <div className={styles.formGroup}>
-                <label htmlFor="digest-channel-type">Channel</label>
-                <select
-                  id="digest-channel-type"
-                  value={channelType}
-                  onChange={(e) => {
-                    setChannelType(e.target.value as "slack" | "discord" | "email");
-                    setWebhookUrl("");
-                    setDigestError(null);
-                  }}
-                  className={styles.formInput}
-                >
-                  <option value="slack">Slack Webhook</option>
-                  <option value="discord">Discord Webhook</option>
-                  <option value="email">Email Digest</option>
-                </select>
-              </div>
+              <FormField label="Channel" className={styles.formGroup}>
+                {(fieldProps) => (
+                  <select
+                    {...fieldProps}
+                    value={channelType}
+                    onChange={(e) => {
+                      setChannelType(e.target.value as "slack" | "discord" | "email");
+                      setWebhookUrl("");
+                      setDigestError(null);
+                    }}
+                    className={styles.formInput}
+                  >
+                    <option value="slack">Slack Webhook</option>
+                    <option value="discord">Discord Webhook</option>
+                    <option value="email">Email Digest</option>
+                  </select>
+                )}
+              </FormField>
 
-              <div className={styles.formGroup}>
-                <label htmlFor="digest-webhook-url">
-                  {channelType === "email" ? "Email Address" : "Webhook URL"}
-                </label>
-                <input
-                  id="digest-webhook-url"
-                  type={channelType === "email" ? "email" : "url"}
-                  placeholder={
-                    channelType === "email"
-                      ? "finops@company.com"
-                      : channelType === "discord"
-                        ? "https://discord.com/api/webhooks/..."
-                        : "https://hooks.slack.com/services/..."
-                  }
-                  value={webhookUrl}
-                  onChange={(e) => setWebhookUrl(e.target.value)}
-                  required
-                  className={styles.formInput}
-                />
-              </div>
+              <FormField
+                label={channelType === "email" ? "Email Address" : "Webhook URL"}
+                className={styles.formGroup}
+                invalid={Boolean(digestError)}
+                externalErrorId={digestError ? digestErrorId : undefined}
+              >
+                {(fieldProps) => (
+                  <input
+                    {...fieldProps}
+                    type={channelType === "email" ? "email" : "url"}
+                    autoComplete={channelType === "email" ? "email" : "url"}
+                    placeholder={
+                      channelType === "email"
+                        ? "finops@company.com"
+                        : channelType === "discord"
+                          ? "https://discord.com/api/webhooks/..."
+                          : "https://hooks.slack.com/services/..."
+                    }
+                    value={webhookUrl}
+                    onChange={(e) => setWebhookUrl(e.target.value)}
+                    required
+                    className={styles.formInput}
+                  />
+                )}
+              </FormField>
 
               <button
                 type="submit"
@@ -554,7 +565,7 @@ export default function AlertsPanel({
         ) : (
           <>
             {scheduleError && (
-              <p role="alert" className={styles.awsError}>
+              <p id={scheduleErrorId} role="alert" className={styles.awsError}>
                 {scheduleError}
               </p>
             )}
@@ -592,29 +603,34 @@ export default function AlertsPanel({
                 </div>
               </div>
 
-              <div className={styles.formGroup}>
-                <span className={styles.awsLabel}>Regions</span>
-                <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem" }}>
-                  {SCHEDULE_REGION_OPTIONS.map((r) => {
-                    const checked = scheduleRegions.includes(r);
-                    return (
-                      <label
-                        key={r}
-                        className={styles.checkboxRow}
-                        style={{ margin: 0, paddingRight: "0.5rem" }}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => toggleScheduleRegion(r)}
-                          className={styles.checkboxInput}
-                        />
-                        <span>{r}</span>
-                      </label>
-                    );
-                  })}
-                </div>
-              </div>
+              <CheckboxGroup
+                legend="Regions"
+                className={styles.formGroup}
+                legendClassName={styles.awsLabel}
+                legendStyle={{ marginBottom: "8px" }}
+                optionsStyle={{ display: "flex", flexWrap: "wrap", gap: "0.5rem" }}
+                invalid={Boolean(scheduleError && scheduleRegions.length === 0)}
+                externalErrorId={scheduleError ? scheduleErrorId : undefined}
+              >
+                {SCHEDULE_REGION_OPTIONS.map((r) => {
+                  const checked = scheduleRegions.includes(r);
+                  return (
+                    <label
+                      key={r}
+                      className={styles.checkboxRow}
+                      style={{ margin: 0, paddingRight: "0.5rem" }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleScheduleRegion(r)}
+                        className={styles.checkboxInput}
+                      />
+                      <span>{r}</span>
+                    </label>
+                  );
+                })}
+              </CheckboxGroup>
 
               <label className={styles.checkboxRow}>
                 <input
@@ -710,76 +726,104 @@ export default function AlertsPanel({
           <>
             {showAlertForm && (
           <div className={styles.alertForm}>
-            <div className={styles.formGroup}>
-              <label>Resource Type</label>
-              <select
-                value={newAlert.resourceType}
-                onChange={(e) =>
-                  setNewAlert({
-                    ...newAlert,
-                    resourceType: e.target.value,
-                  })
-                }
-                className={styles.formInput}
-              >
-                {ALERT_RESOURCE_TYPES.map((rt) => (
-                  <option key={rt.value} value={rt.value}>
-                    {rt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
+            <FormField
+              label="Resource Type"
+              className={styles.formGroup}
+              invalid={Boolean(formError)}
+              externalErrorId={formError ? alertFormErrorId : undefined}
+            >
+              {(fieldProps) => (
+                <select
+                  {...fieldProps}
+                  value={newAlert.resourceType}
+                  onChange={(e) =>
+                    setNewAlert({
+                      ...newAlert,
+                      resourceType: e.target.value,
+                    })
+                  }
+                  className={styles.formInput}
+                >
+                  {ALERT_RESOURCE_TYPES.map((rt) => (
+                    <option key={rt.value} value={rt.value}>
+                      {rt.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </FormField>
 
-            <div className={styles.formGroup}>
-              <label>Metric</label>
-              <select
-                value={newAlert.metric}
-                onChange={(e) =>
-                  setNewAlert({ ...newAlert, metric: e.target.value })
-                }
-                className={styles.formInput}
-              >
-                <option value="cpu">CPU Utilization (%)</option>
-                <option value="save">Monthly Savings ($)</option>
-                <option value="cur">Current Cost ($)</option>
-              </select>
-            </div>
+            <FormField
+              label="Metric"
+              className={styles.formGroup}
+              invalid={Boolean(formError)}
+              externalErrorId={formError ? alertFormErrorId : undefined}
+            >
+              {(fieldProps) => (
+                <select
+                  {...fieldProps}
+                  value={newAlert.metric}
+                  onChange={(e) =>
+                    setNewAlert({ ...newAlert, metric: e.target.value })
+                  }
+                  className={styles.formInput}
+                >
+                  <option value="cpu">CPU Utilization (%)</option>
+                  <option value="save">Monthly Savings ($)</option>
+                  <option value="cur">Current Cost ($)</option>
+                </select>
+              )}
+            </FormField>
 
-            <div className={styles.formGroup}>
-              <label>Condition</label>
-              <select
-                value={newAlert.thresholdType}
-                onChange={(e) =>
-                  setNewAlert({
-                    ...newAlert,
-                    thresholdType: e.target.value,
-                  })
-                }
-                className={styles.formInput}
-              >
-                <option value="below">Below</option>
-                <option value="above">Above</option>
-              </select>
-            </div>
+            <FormField
+              label="Condition"
+              className={styles.formGroup}
+              invalid={Boolean(formError)}
+              externalErrorId={formError ? alertFormErrorId : undefined}
+            >
+              {(fieldProps) => (
+                <select
+                  {...fieldProps}
+                  value={newAlert.thresholdType}
+                  onChange={(e) =>
+                    setNewAlert({
+                      ...newAlert,
+                      thresholdType: e.target.value,
+                    })
+                  }
+                  className={styles.formInput}
+                >
+                  <option value="below">Below</option>
+                  <option value="above">Above</option>
+                </select>
+              )}
+            </FormField>
 
-            <div className={styles.formGroup}>
-              <label>Threshold Value</label>
-              <input
-                type="number"
-                value={newAlert.threshold}
-                onChange={(e) =>
-                  setNewAlert({
-                    ...newAlert,
-                    threshold: parseFloat(e.target.value) || 0,
-                  })
-                }
-                className={styles.formInput}
-                placeholder="Enter threshold value"
-              />
-            </div>
+            <FormField
+              label="Threshold Value"
+              className={styles.formGroup}
+              invalid={Boolean(formError)}
+              externalErrorId={formError ? alertFormErrorId : undefined}
+            >
+              {(fieldProps) => (
+                <input
+                  {...fieldProps}
+                  type="number"
+                  value={newAlert.threshold}
+                  onChange={(e) =>
+                    setNewAlert({
+                      ...newAlert,
+                      threshold: parseFloat(e.target.value) || 0,
+                    })
+                  }
+                  className={styles.formInput}
+                  placeholder="Enter threshold value"
+                />
+              )}
+            </FormField>
 
             {formError && (
-              <p role="alert" className={styles.formErrorText}>
+              <p id={alertFormErrorId} role="alert" className={styles.formErrorText}>
                 {formError}
               </p>
             )}

@@ -1,8 +1,9 @@
 "use client"
 
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
+import FormField from "@/app/components/FormField";
 import ThemeToggle from "@/app/components/ThemeToggle";
 import { useAuth } from "../../context/AuthContext";
 import { logErrorForDebug } from "../../lib/errorHandler";
@@ -13,6 +14,7 @@ export default function Login() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const formErrorId = useId();
   const { signIn, signInWithGoogle, user, loading: authLoading } = useAuth();
   const router = useRouter();
 
@@ -69,41 +71,53 @@ export default function Login() {
           <p className={styles.subtitle}>Sign in to continue to Tuff</p>
 
           {error && (
-            <div className={styles.error} role="alert" aria-live="assertive">
+            <div id={formErrorId} className={styles.error} role="alert" aria-live="assertive">
               {error}
             </div>
           )}
 
           <form onSubmit={handleSubmit} className={styles.form}>
-            <div className={styles.inputGroup}>
-              <label htmlFor="email" className={styles.label}>
-                Email
-              </label>
-              <input
-                id="email"
-                type="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className={styles.input}
-                placeholder="Enter your email"
-                required
-              />
-            </div>
+            <FormField
+              label="Email"
+              className={styles.inputGroup}
+              labelClassName={styles.label}
+              invalid={Boolean(error)}
+              externalErrorId={error ? formErrorId : undefined}
+            >
+              {(fieldProps) => (
+                <input
+                  {...fieldProps}
+                  type="email"
+                  autoComplete="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  className={styles.input}
+                  placeholder="Enter your email"
+                  required
+                />
+              )}
+            </FormField>
 
-            <div className={styles.inputGroup}>
-              <label htmlFor="password" className={styles.label}>
-                Password
-              </label>
-              <input
-                id="password"
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className={styles.input}
-                placeholder="Enter your password"
-                required
-              />
-            </div>
+            <FormField
+              label="Password"
+              className={styles.inputGroup}
+              labelClassName={styles.label}
+              invalid={Boolean(error)}
+              externalErrorId={error ? formErrorId : undefined}
+            >
+              {(fieldProps) => (
+                <input
+                  {...fieldProps}
+                  type="password"
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className={styles.input}
+                  placeholder="Enter your password"
+                  required
+                />
+              )}
+            </FormField>
 
             <button
               type="submit"
