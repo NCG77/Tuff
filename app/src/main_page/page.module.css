@@ -2953,13 +2953,16 @@
     width: 100%;
     max-width: 280px;
     left: -290px;
-    transition: left 0.28s ease;
+    visibility: hidden;
+    transition: left 0.28s ease, visibility 0s linear 0.28s;
     background: var(--bg-sidebar-mobile);
     box-shadow: var(--shadow-lg);
   }
 
   .sidebar.active {
     left: 0;
+    visibility: visible;
+    transition: left 0.28s ease, visibility 0s linear 0s;
   }
 
   .sidebarCloseBtn {

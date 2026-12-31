@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import styles from "@/app/src/main_page/page.module.css";
 import TabFilters from "@/app/components/TabFilters";
 import CodeDrawer, { generateTerraformFallback } from "@/app/components/CodeDrawer";
 import ReportBuilderModal from "@/app/components/ReportBuilderModal";
 import DriftDrawer from "@/app/components/DriftDrawer";
+import AccessibleDialog from "@/app/components/AccessibleDialog";
+import { useFocusTrap } from "@/app/components/useFocusTrap";
 import { useAuth } from "@/app/context/AuthContext";
 import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
 import { formatCurrency } from "@/app/lib/format";
@@ -284,25 +286,15 @@ export default function FindingsPanel({
   const [iamResult, setIamResult] = useState<LeastPrivilegeResult | null>(null);
   const [iamCopied, setIamCopied] = useState(false);
 
+  const findingsListRef = useRef<HTMLDivElement | null>(null);
+  const detailPanelRef = useRef<HTMLDivElement | null>(null);
+
   // Clear sensitive GitHub PAT when component unmounts.
   useEffect(() => {
     return () => {
       setPrToken("");
     };
   }, []);
-
-  // Close confirmation or CloudTrail IAM modal with Escape.
-  useEffect(() => {
-    if (!confirmation && !showIamModal) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setConfirmation(null);
-        setShowIamModal(false);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [confirmation, showIamModal]);
 
   const handleSelectFinding = (finding: Finding | null) => {
     setHumanizedText(null);
@@ -316,6 +308,13 @@ export default function FindingsPanel({
     }
     onSelectFinding(finding);
   };
+
+  useFocusTrap({
+    isOpen: Boolean(selectedFinding),
+    containerRef: detailPanelRef,
+    onEscape: () => handleSelectFinding(null),
+    fallbackFocusRef: findingsListRef,
+  });
 
   const handleHumanize = async () => {
     if (!selectedFinding || !user) return;
@@ -736,7 +735,7 @@ export default function FindingsPanel({
         <span className={styles.colLabel}>Action</span>
       </div>
 
-      <div id="findings" className={styles.findingsContainer}>
+      <div id="findings" ref={findingsListRef} tabIndex={-1} className={styles.findingsContainer}>
         {findings.length === 0 ? (
           <div className={styles.emptyState}>
             No scan results yet. Connect an AWS account and run a scan to see findings here.
@@ -856,10 +855,17 @@ export default function FindingsPanel({
       </div>
 
       {selectedFinding && (
-        <div className={styles.detailPanel}>
+        <div
+          ref={detailPanelRef}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="finding-detail-title"
+          tabIndex={-1}
+          className={styles.detailPanel}
+        >
           <div className={styles.detailHeader}>
             <div>
-              <h2 className={styles.detailTitle}>{selectedFinding.id}</h2>
+              <h2 id="finding-detail-title" className={styles.detailTitle}>{selectedFinding.id}</h2>
               <p className={styles.detailType}>{selectedFinding.type}</p>
             </div>
             <button
@@ -1234,17 +1240,13 @@ export default function FindingsPanel({
           matchesTypedId;
 
         return (
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="confirm-title"
-            className={styles.confirmOverlay}
-            onClick={() => setConfirmation(null)}
+          <AccessibleDialog
+            isOpen
+            onClose={() => setConfirmation(null)}
+            ariaLabelledBy="confirm-title"
+            backdropClassName={styles.confirmOverlay}
+            dialogClassName={styles.confirmDialog}
           >
-            <div
-              onClick={(e) => e.stopPropagation()}
-              className={styles.confirmDialog}
-            >
               <h3 id="confirm-title" className={styles.confirmTitle}>
                 {requiresTypedId ? "Confirm Destructive Action" : "Confirm Remediation"}
               </h3>
@@ -1339,8 +1341,7 @@ export default function FindingsPanel({
                   {requiresTypedId ? "Confirm & Execute" : "Yes, continue"}
                 </button>
               </div>
-            </div>
-          </div>
+          </AccessibleDialog>
         );
       })()}
 
@@ -1362,18 +1363,13 @@ export default function FindingsPanel({
         onItemSnoozed={onDriftItemSnoozed}
       />
 
-      {showIamModal && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="iam-modal-title"
-          className={styles.confirmOverlay}
-          onClick={() => setShowIamModal(false)}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className={styles.iamModalDialog}
-          >
+      <AccessibleDialog
+        isOpen={showIamModal}
+        onClose={() => setShowIamModal(false)}
+        ariaLabelledBy="iam-modal-title"
+        backdropClassName={styles.confirmOverlay}
+        dialogClassName={styles.iamModalDialog}
+      >
             <div className={styles.iamModalHeader}>
               <div>
                 <h3 id="iam-modal-title" className={styles.iamModalTitle}>
@@ -1480,9 +1476,7 @@ export default function FindingsPanel({
                   )}
               </div>
             )}
-          </div>
-        </div>
-      )}
+      </AccessibleDialog>
     </div>
   );
 }

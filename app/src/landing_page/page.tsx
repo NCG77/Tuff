@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import Link from 'next/link';
 import { Check, Globe, IndianRupee, ShieldCheck, Sparkles } from 'lucide-react';
 import ThemeToggle from '@/app/components/ThemeToggle';
+import AccessibleDialog from '@/app/components/AccessibleDialog';
 import './index.css';
 
 type Currency = 'USD' | 'INR';
@@ -424,12 +425,13 @@ export default function LandingPage() {
   }, []);
 
   useEffect(() => {
-    if (!mobileMenuOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMobileMenuOpen(false);
+    if (!mobileMenuOpen || typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 768px)');
+    const handleChange = (e: MediaQueryListEvent) => {
+      if (!e.matches) setMobileMenuOpen(false);
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    mq.addEventListener('change', handleChange);
+    return () => mq.removeEventListener('change', handleChange);
   }, [mobileMenuOpen]);
 
   const handleApprove = (id: string) => {
@@ -468,6 +470,7 @@ export default function LandingPage() {
               onClick={() => setMobileMenuOpen((prev) => !prev)}
               aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
               aria-expanded={mobileMenuOpen}
+              aria-controls="landing-mobile-nav-drawer"
             >
               <span></span>
               <span></span>
@@ -475,8 +478,14 @@ export default function LandingPage() {
           </div>
         </nav>
 
-        {mobileMenuOpen && (
-          <div className="mobile-nav-drawer" role="dialog" aria-label="Mobile navigation">
+        <AccessibleDialog
+          isOpen={mobileMenuOpen}
+          onClose={() => setMobileMenuOpen(false)}
+          dialogId="landing-mobile-nav-drawer"
+          dialogClassName="mobile-nav-drawer"
+          ariaLabel="Mobile navigation"
+          backdropStyle={{ position: 'fixed', inset: 0, zIndex: 101, background: 'transparent' }}
+        >
             <a href="#architecture" onClick={() => setMobileMenuOpen(false)}>Architecture</a>
             <a href="#demo" onClick={() => setMobileMenuOpen(false)}>Demo</a>
             <a href="#queue" onClick={() => setMobileMenuOpen(false)}>Queue</a>
@@ -485,8 +494,7 @@ export default function LandingPage() {
             <Link href="/src/login_page" className="mobile-nav-cta" onClick={() => setMobileMenuOpen(false)}>
               Request Access →
             </Link>
-          </div>
-        )}
+        </AccessibleDialog>
 
         <section className="hero">
           <div className="hero-headline">

@@ -8,6 +8,7 @@ import StatsPanel from "@/app/components/StatsPanel";
 import ResourceScanner from "@/app/components/ResourceScanner";
 import FindingsPanel from "@/app/components/FindingsPanel";
 import ThemeToggle from "@/app/components/ThemeToggle";
+import { useFocusTrap } from "@/app/components/useFocusTrap";
 
 const LazyLoadingFallback = () => (
   <div className={styles.emptyState} role="status" aria-live="polite">
@@ -335,14 +336,29 @@ export default function MainPage() {
     };
   }, [user]);
 
+  const [isMobileViewport, setIsMobileViewport] = useState(false);
+  const sidebarRef = useRef<HTMLElement | null>(null);
+  const sidebarBackdropRef = useRef<HTMLDivElement | null>(null);
+
   useEffect(() => {
-    if (!isMobileMenuOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setIsMobileMenuOpen(false);
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(max-width: 768px)");
+    const syncViewport = (matches: boolean) => {
+      setIsMobileViewport(matches);
+      if (!matches) setIsMobileMenuOpen(false);
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isMobileMenuOpen]);
+    syncViewport(mq.matches);
+    const onChange = (e: MediaQueryListEvent) => syncViewport(e.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  useFocusTrap({
+    isOpen: isMobileViewport && isMobileMenuOpen,
+    containerRef: sidebarRef,
+    excludeFromInertRef: sidebarBackdropRef,
+    onEscape: () => setIsMobileMenuOpen(false),
+  });
 
   const authHeaders = useCallback(async () => {
     if (!user) return null;
@@ -1333,13 +1349,23 @@ export default function MainPage() {
     <div className={styles.dashboardLayout}>
       {isMobileMenuOpen && (
         <div
+          ref={sidebarBackdropRef}
           className={styles.sidebarBackdrop}
           onClick={() => setIsMobileMenuOpen(false)}
           aria-hidden="true"
         />
       )}
 
-      <aside className={`${styles.sidebar} ${isMobileMenuOpen ? styles.active : ""}`}>
+      <aside
+        id="dashboard-mobile-sidebar"
+        ref={sidebarRef}
+        className={`${styles.sidebar} ${isMobileMenuOpen ? styles.active : ""}`}
+        role={isMobileViewport && isMobileMenuOpen ? "dialog" : undefined}
+        aria-modal={isMobileViewport && isMobileMenuOpen ? "true" : undefined}
+        aria-label={isMobileViewport && isMobileMenuOpen ? "Dashboard navigation" : undefined}
+        tabIndex={isMobileViewport && isMobileMenuOpen ? -1 : undefined}
+        inert={isMobileViewport && !isMobileMenuOpen ? true : undefined}
+      >
         <div className={styles.sidebarLogo}>
           <span className={styles.logoText}>Tuff</span>
           <span className={styles.logoSubtext}>{"// console"}</span>
@@ -1448,6 +1474,7 @@ export default function MainPage() {
               onClick={() => setIsMobileMenuOpen((prev) => !prev)}
               aria-label="Open navigation menu"
               aria-expanded={isMobileMenuOpen}
+              aria-controls="dashboard-mobile-sidebar"
             >
               <Menu size={20} />
             </button>
