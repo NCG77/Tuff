@@ -1421,7 +1421,9 @@ class AWSEngine:
 
         return findings
 
-    def _vpc_dependency_inventory(self, ec2_client, vpc_id: str) -> dict:
+    def _vpc_dependency_inventory(
+        self, ec2_client, vpc_id: str, stop_if_active: bool = False
+    ) -> dict:
         """Collect what would block or need cleanup before DeleteVpc."""
 
         def _ids(items, key):
@@ -1434,12 +1436,40 @@ class AWSEngine:
                 logger.info("VPC %s: could not list %s: %s", vpc_id, label, e)
                 return []
 
+        def _early_inventory(eni_list, nat_list):
+            hard_blockers = []
+            if eni_list:
+                hard_blockers.append(f"{len(eni_list)} network interface(s)")
+            if nat_list:
+                hard_blockers.append(f"{len(nat_list)} NAT gateway(s)")
+            return {
+                "eni_count": len(eni_list),
+                "nat_gateway_count": len(nat_list),
+                "subnet_count": 0,
+                "internet_gateway_count": 0,
+                "endpoint_count": 0,
+                "peering_count": 0,
+                "vpn_gateway_count": 0,
+                "hard_blockers": hard_blockers,
+                "cleanup_items": [],
+                "subnet_ids": [],
+                "internet_gateway_ids": [],
+                "egress_only_igw_ids": [],
+                "custom_route_table_ids": [],
+                "non_default_sg_ids": [],
+                "non_default_acl_ids": [],
+                "route_tables": [],
+            }
+
         enis = _safe(
             "network interfaces",
             lambda: ec2_client.describe_network_interfaces(
                 Filters=[{"Name": "vpc-id", "Values": [vpc_id]}]
             ).get("NetworkInterfaces", []),
         )
+        if stop_if_active and enis:
+            return _early_inventory(enis, [])
+
         nat_gateways = _safe(
             "NAT gateways",
             lambda: [
@@ -1450,6 +1480,8 @@ class AWSEngine:
                 if g.get("State") not in ("deleted", "deleting")
             ],
         )
+        if stop_if_active and nat_gateways:
+            return _early_inventory(enis, nat_gateways)
         subnets = _safe(
             "subnets",
             lambda: ec2_client.describe_subnets(
@@ -1581,7 +1613,9 @@ class AWSEngine:
             for v in page.get("Vpcs", []):
                 vpc_id = v["VpcId"]
                 is_default = bool(v.get("IsDefault", False))
-                inventory = self._vpc_dependency_inventory(ec2_client, vpc_id)
+                inventory = self._vpc_dependency_inventory(
+                    ec2_client, vpc_id, stop_if_active=True
+                )
 
                 # Only surface VPCs with no live network attachments / NATs —
                 # those with ENIs are in active use.
