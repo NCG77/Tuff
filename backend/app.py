@@ -1320,7 +1320,7 @@ def sync_user_tier(current_user: dict = Depends(get_current_user), db: Session =
 def bootstrap_me(
     include: str = Query(
         "profile",
-        description="Comma-separated slices: profile, alerts, logs (or all)",
+        description="Comma-separated slices: profile, alerts, logs, latest_scan, drift (or all)",
     ),
     logs_limit: int = Query(100, ge=1, le=500),
     alerts_limit: int = Query(100, ge=1, le=500),
@@ -1339,7 +1339,7 @@ def bootstrap_me(
     if not requested:
         requested = {"profile"}
 
-    unknown = requested - {"profile", "alerts", "logs"}
+    unknown = requested - {"profile", "alerts", "logs", "latest_scan", "drift"}
     if unknown:
         raise HTTPException(
             status_code=400,
@@ -1350,15 +1350,20 @@ def bootstrap_me(
     payload: dict = {"status": "ok", "include": sorted(requested)}
 
     try:
-        if "profile" in requested:
+        user_record = None
+        entitlements = None
+        if "profile" in requested or "drift" in requested:
             user_record = _ensure_user(db, uid)
+            entitlements = _entitlements_for(user_record.effective_tier)
+
+        if "profile" in requested:
             payload["profile"] = {
                 "tier": user_record.effective_tier,
                 "credits": user_record.credits,
                 "user_id": user_record.user_id,
                 "ai_remaining": _monthly_remaining(user_record, utcnow().strftime("%Y-%m")),
                 "credits_per_finding": CREDITS_PER_FINDING,
-                "entitlements": _entitlements_for(user_record.effective_tier),
+                "entitlements": entitlements,
                 "aws_accounts_count": _count_connected_aws_accounts(db, uid),
             }
 
@@ -1428,6 +1433,36 @@ def bootstrap_me(
                 }
                 for log in logs
             ]
+
+        if "latest_scan" in requested:
+            latest_log = (
+                db.query(InfrastructureLog)
+                .filter(
+                    InfrastructureLog.user_id == uid,
+                    InfrastructureLog.status.in_(["completed", "partial"]),
+                )
+                .order_by(InfrastructureLog.timestamp.desc(), InfrastructureLog.id.desc())
+                .first()
+            )
+            payload["latest_scan"] = (
+                {
+                    "scan_id": latest_log.scan_id,
+                    "region": latest_log.region,
+                    "findings_count": latest_log.findings_count,
+                    "findings": latest_log.findings,
+                    "status": latest_log.status,
+                    "timestamp": format_datetime(latest_log.timestamp),
+                }
+                if latest_log
+                else None
+            )
+
+        if "drift" in requested:
+            if entitlements and entitlements.get("drift_history"):
+                drift_logs = _workspace_scans(db, uid, _active_connection(db, uid)).limit(2).all()
+                payload["drift"] = _compute_scan_drift(drift_logs)
+            else:
+                payload["drift"] = None
 
         payload["timing_ms"] = round((time.perf_counter() - t0) * 1000, 1)
         return JSONResponse(content=payload)

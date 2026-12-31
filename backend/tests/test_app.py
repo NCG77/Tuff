@@ -2336,3 +2336,222 @@ class TestWave2LaunchFeatures:
         logs = tc.get("/api/action-logs").json()["logs"]
         assert logs[0]["reason"] == "Temporary migration"
         assert logs[0]["expires_at"] == "2027-01-01T00:00:00Z"
+
+
+class TestBootstrapHydration:
+    def test_bootstrap_backwards_compatibility_and_validation(self, isolated_api):
+        tc = isolated_api["client"]
+
+        default_res = tc.get("/api/me/bootstrap")
+        assert default_res.status_code == 200
+        default_body = default_res.json()
+        assert default_body["include"] == ["profile"]
+        assert "profile" in default_body
+        assert "alerts" not in default_body
+        assert "latest_scan" not in default_body
+        assert "drift" not in default_body
+
+        all_res = tc.get("/api/me/bootstrap", params={"include": "all"})
+        assert all_res.status_code == 200
+        all_body = all_res.json()
+        assert all_body["include"] == ["alerts", "logs", "profile"]
+        assert "profile" in all_body and "alerts" in all_body and "logs" in all_body
+        assert "latest_scan" not in all_body
+        assert "drift" not in all_body
+
+        bad_res = tc.get("/api/me/bootstrap", params={"include": "profile,bogus"})
+        assert bad_res.status_code == 400
+
+    def test_bootstrap_free_tier_zero_one_and_two_scans_returns_null_drift(self, isolated_api):
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+
+        # 0 scans: HTTP 200, latest_scan=None, drift=None (no 403)
+        res0 = tc.get(
+            "/api/me/bootstrap",
+            params={"include": "profile,alerts,latest_scan,drift"},
+        )
+        assert res0.status_code == 200
+        body0 = res0.json()
+        assert body0["profile"]["tier"] == "free"
+        assert body0["profile"]["entitlements"]["drift_history"] is False
+        assert body0["alerts"] == {"configs": [], "triggered": []}
+        assert body0["latest_scan"] is None
+        assert body0["drift"] is None
+
+        # Drift-only slice without profile still returns 200 and drift=None for free tier
+        drift_only = tc.get("/api/me/bootstrap", params={"include": "drift"})
+        assert drift_only.status_code == 200
+        assert drift_only.json()["drift"] is None
+        assert "profile" not in drift_only.json()
+
+        # 1 partial scan + 1 newer failed scan -> latest_scan returns partial scan, drift stays None
+        t0 = datetime(2026, 12, 1, 10, 0, 0)
+        with SessionCls() as db:
+            db.add_all([
+                InfrastructureLog(
+                    scan_id="free-scan-1",
+                    user_id=uid,
+                    region="us-east-1",
+                    findings=[{"id": "i-free-1", "res_type": "EC2", "save": 25.0}],
+                    findings_count=1,
+                    timestamp=t0,
+                    status="partial",
+                ),
+                InfrastructureLog(
+                    scan_id="free-scan-failed",
+                    user_id=uid,
+                    region="us-east-1",
+                    findings=[],
+                    findings_count=0,
+                    timestamp=t0 + timedelta(hours=1),
+                    status="failed",
+                ),
+            ])
+            db.commit()
+
+        res1 = tc.get(
+            "/api/me/bootstrap",
+            params={"include": "profile,alerts,latest_scan,drift"},
+        )
+        assert res1.status_code == 200
+        body1 = res1.json()
+        assert body1["latest_scan"]["scan_id"] == "free-scan-1"
+        assert body1["latest_scan"]["status"] == "partial"
+        assert body1["latest_scan"]["findings_count"] == 1
+        assert body1["latest_scan"]["findings"] == [{"id": "i-free-1", "res_type": "EC2", "save": 25.0}]
+        assert body1["drift"] is None
+
+        # 2+ scans on free tier: latest_scan updates, drift still None (no comparison fields leaked)
+        with SessionCls() as db:
+            db.add(
+                InfrastructureLog(
+                    scan_id="free-scan-2",
+                    user_id=uid,
+                    region="us-west-2",
+                    findings=[
+                        {"id": "i-free-1", "res_type": "EC2", "save": 25.0},
+                        {"id": "vol-free-2", "res_type": "EBS_Volume", "save": 10.0},
+                    ],
+                    findings_count=2,
+                    timestamp=t0 + timedelta(hours=2),
+                    status="completed",
+                )
+            )
+            db.commit()
+
+        res2 = tc.get(
+            "/api/me/bootstrap",
+            params={"include": "profile,alerts,latest_scan,drift"},
+        )
+        assert res2.status_code == 200
+        body2 = res2.json()
+        assert body2["latest_scan"]["scan_id"] == "free-scan-2"
+        assert body2["latest_scan"]["region"] == "us-west-2"
+        assert len(body2["latest_scan"]["findings"]) == 2
+        assert body2["drift"] is None
+
+    def test_bootstrap_entitled_tier_zero_one_and_two_scans_matches_legacy_endpoints(self, startup_api):
+        tc = startup_api["client"]
+        uid = startup_api["uid"]
+        SessionCls = startup_api["session_cls"]
+
+        # 0 scans
+        res0 = tc.get(
+            "/api/me/bootstrap",
+            params={"include": "profile,alerts,latest_scan,drift"},
+        )
+        assert res0.status_code == 200
+        body0 = res0.json()
+        assert body0["profile"]["entitlements"]["drift_history"] is True
+        assert body0["latest_scan"] is None
+        assert body0["drift"]["has_comparison"] is False
+        assert body0["drift"]["latest_scan_id"] is None
+        assert body0["drift"]["waste_delta"] == 0.0
+
+        # 1 scan
+        t0 = datetime(2026, 12, 2, 10, 0, 0)
+        with SessionCls() as db:
+            db.add(
+                InfrastructureLog(
+                    scan_id="ent-scan-1",
+                    user_id=uid,
+                    region="us-east-1",
+                    findings=[
+                        {"id": "i-old", "res_type": "EC2", "issue": "Idle Instance", "save": 50.0},
+                        {"id": "vol-kept", "res_type": "EBS_Volume", "issue": "Unattached Volume", "save": 20.0},
+                    ],
+                    findings_count=2,
+                    timestamp=t0,
+                    status="completed",
+                )
+            )
+            db.commit()
+
+        res1 = tc.get(
+            "/api/me/bootstrap",
+            params={"include": "profile,alerts,latest_scan,drift"},
+        )
+        assert res1.status_code == 200
+        body1 = res1.json()
+        assert body1["latest_scan"]["scan_id"] == "ent-scan-1"
+        assert body1["drift"]["has_comparison"] is False
+        assert body1["drift"]["latest_scan_id"] == "ent-scan-1"
+        assert body1["drift"]["previous_scan_id"] is None
+        assert body1["drift"]["latest_monthly_waste"] == 70.0
+
+        # 2+ scans (with interleaved failed scan) + verify exact equivalence with legacy endpoints
+        with SessionCls() as db:
+            db.add_all([
+                InfrastructureLog(
+                    scan_id="ent-scan-failed",
+                    user_id=uid,
+                    region="us-east-1",
+                    findings=[],
+                    findings_count=0,
+                    timestamp=t0 + timedelta(hours=1),
+                    status="failed",
+                ),
+                InfrastructureLog(
+                    scan_id="ent-scan-2",
+                    user_id=uid,
+                    region="us-east-1",
+                    findings=[
+                        {"id": "vol-kept", "res_type": "EBS_Volume", "issue": "Unattached Volume", "save": 20.0},
+                        {"id": "sg-open", "res_type": "security_group", "issue": "Open SG", "save": 0.0},
+                        {"id": "nat-new", "res_type": "nat_gateway", "issue": "Idle NAT", "save": 32.40},
+                    ],
+                    findings_count=3,
+                    timestamp=t0 + timedelta(hours=2),
+                    status="completed",
+                ),
+            ])
+            db.commit()
+
+        res2 = tc.get(
+            "/api/me/bootstrap",
+            params={"include": "profile,alerts,latest_scan,drift"},
+        )
+        assert res2.status_code == 200
+        body2 = res2.json()
+
+        legacy_scan = tc.get("/api/logs/infrastructure/ent-scan-2").json()["scan"]
+        legacy_drift = tc.get("/api/scans/drift").json()
+        legacy_drift.pop("status", None)
+
+        assert body2["latest_scan"] == legacy_scan
+        assert body2["drift"] == legacy_drift
+        assert body2["drift"]["has_comparison"] is True
+        assert body2["drift"]["latest_scan_id"] == "ent-scan-2"
+        assert body2["drift"]["previous_scan_id"] == "ent-scan-1"
+        assert body2["drift"]["new_findings_count"] == 2
+        assert body2["drift"]["resolved_findings_count"] == 1
+        assert body2["drift"]["new_security_drift_count"] == 1
+        assert body2["drift"]["waste_delta"] == -17.6
+
+        # Drift-only slice without profile works for entitled users too
+        drift_only = tc.get("/api/me/bootstrap", params={"include": "drift"})
+        assert drift_only.status_code == 200
+        assert drift_only.json()["drift"] == legacy_drift
+
