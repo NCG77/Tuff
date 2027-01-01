@@ -3,7 +3,7 @@
 import { useState } from "react";
 import AccessibleTabs, { type AccessibleTabItem } from "@/app/components/AccessibleTabs";
 import { useLiveAnnouncer } from "@/app/context/LiveAnnouncerContext";
-import styles from "@/app/src/main_page/page.module.css";
+import styles from "@/app/src/(auth)/main_page/page.module.css";
 import type { Finding } from "@/app/lib/types";
 
 interface CodeDrawerProps {

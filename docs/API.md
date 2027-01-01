@@ -107,18 +107,25 @@ Tier-gated endpoints return HTTP `402` (`TUFF_FEATURE_REQUIRES_UPGRADE`) without
 | `agency` | `25` | `200000` | `true` | `true` | `true` |
 
 ### `GET /api/me/bootstrap`
-Loads dashboard slices in a single authenticated database session. When `profile` is included, `payload.profile` returns `tier`, `credits`, `user_id`, `credits_per_finding`, `entitlements`, and `aws_accounts_count`.
+Loads dashboard slices in a single authenticated database session.
 
 **Query Parameters:**
-- `include` *(string, default: `"profile"`)* — Comma-separated values from `profile`, `alerts`, `logs`, or `all`.
+- `include` *(string, default: `"profile"`)* — Comma-separated values from `profile`, `alerts`, `logs`, `latest_scan`, `drift`, or `all`. Note: `all` expands to `profile`, `alerts`, and `logs` only; pass `latest_scan` and `drift` explicitly when needed.
 - `logs_limit` *(integer, default: `100`, range `1..500`)*
 - `alerts_limit` *(integer, default: `100`, range `1..500`)*
+
+**Slice Payloads:**
+- `profile` — `tier`, `credits`, `user_id`, `ai_remaining`, `credits_per_finding`, `entitlements`, and `aws_accounts_count`.
+- `alerts` — `{ configs: [...], triggered: [...] }`.
+- `logs` — Recent `ActionLog` entries (up to `logs_limit`).
+- `latest_scan` — Latest `completed` or `partial` `InfrastructureLog` (`scan_id`, `region`, `findings_count`, `findings`, `status`, `timestamp`), or `null` if none exist.
+- `drift` — Scan-over-scan drift payload (same shape as `GET /api/scans/drift`) for callers with `drift_history` entitlement (Indie+), or `null` otherwise.
 
 **Errors:** `400` if `include` contains an unknown slice name.
 
 ```bash
 curl -H "Authorization: Bearer $FIREBASE_TOKEN" \
-  "http://localhost:8000/api/me/bootstrap?include=all&logs_limit=50"
+  "http://localhost:8000/api/me/bootstrap?include=profile,alerts,logs,latest_scan,drift&logs_limit=50"
 ```
 
 ---
@@ -267,7 +274,7 @@ curl -X POST http://localhost:8000/api/analyze \
 ### `POST /api/execute/confirm`
 Rate limit: `30` requests per `300s` per user.
 
-Runs read-only preflight checks and issues a single-use, 5-minute SHA-256-hashed `confirmation_token` required by `POST /api/execute` when `dry_run=false`. Destructive actions require Startup+ (`destructive_remediation`) and `TUFF_ALLOW_LIVE_DESTRUCTIVE=true`.
+Runs read-only preflight checks and issues a single-use, 5-minute SHA-256-hashed `confirmation_token` required by `POST /api/execute` when `dry_run=false`. The token is bound to `(user_id, resource_id, region, action_type, target_type, connection_id)` (with `connection_id` matching the resolved AWS connection, or `null` when none). Destructive actions require Startup+ (`destructive_remediation`) and `TUFF_ALLOW_LIVE_DESTRUCTIVE=true`.
 
 **Request Body:**
 ```json
@@ -311,7 +318,7 @@ Validates (`dry_run: true`) or executes (`dry_run: false`) a remediation action 
 **Errors:**
 - `402` — Destructive live action without Startup+ `destructive_remediation` entitlement.
 - `403` — `dry_run=false` on a destructive action while `TUFF_ALLOW_LIVE_DESTRUCTIVE=false` (returns `detail.artifacts`).
-- `400` — Missing/invalid/expired/reused `confirmation_token`, mismatched `confirm_resource_id`, invalid inputs, or missing AWS credentials.
+- `400` — Missing/invalid/expired/reused `confirmation_token` (including tokens bound to a different `connection_id`), mismatched `confirm_resource_id`, invalid inputs, or missing AWS credentials.
 - `502` — AWS API error or pre-flight failure (sanitized plain-English copy).
 
 ### `GET /api/execute/jobs/{job_id}`
@@ -321,27 +328,6 @@ Polls and advances an asynchronous remediation job (e.g., `scale_instance`) owne
 
 ### `GET /api/scans/drift`
 *Requires Indie+ (`drift_history`).* Compares the active IAM role's two most recent `completed` or `partial` `InfrastructureLog` scans to compute scan-over-scan security drift and monthly waste delta. Findings are matched by `(id/resource_id, type/res_type/resource_type)`; security drift counts new findings affecting S3, Security Groups, or IAM.
-
-### `GET /api/portfolio/summary`
-*Requires Agency (`portfolio_rollup`).* Aggregates latest scan findings, monthly cost, monthly savings, and critical count across every connected AWS account owned by the caller.
-
-### `GET /api/schedules`, `POST /api/schedules`, `DELETE /api/schedules/{schedule_id}`
-*Requires Indie+ (`scheduled_scans`).* Manages automated daily or weekly scan schedules (max 25 per user).
-
-**`POST /api/schedules` Request Body:**
-```json
-{
-  "connection_id": 2,
-  "cadence": "daily",
-  "regions": ["us-east-1", "eu-west-1"],
-  "use_ai": false,
-  "send_digest": true,
-  "enabled": true
-}
-```
-
-### `POST /api/internal/scheduled-scans/run`
-Internal cron endpoint authenticated via `X-Tuff-Admin-Secret` (`TUFF_ADMIN_SECRET`); rate limit `10/60s` per IP. Executes all due enabled schedules (invoked daily by `.github/workflows/scheduled-scans.yml`).
 
 **Response (`200 OK`):**
 ```json
@@ -366,6 +352,45 @@ Internal cron endpoint authenticated via `X-Tuff-Admin-Secret` (`TUFF_ADMIN_SECR
 
 ```bash
 curl -H "Authorization: Bearer $FIREBASE_TOKEN" http://localhost:8000/api/scans/drift
+```
+
+### `GET /api/portfolio/summary`
+*Requires Agency (`portfolio_rollup`).* Aggregates latest scan findings, monthly cost, monthly savings, and critical count across every connected AWS account owned by the caller.
+
+### `GET /api/schedules`, `POST /api/schedules`, `DELETE /api/schedules/{schedule_id}`
+*Requires Indie+ (`scheduled_scans`).* Manages automated daily or weekly scan schedules (max 25 per user).
+
+**`POST /api/schedules` Request Body:**
+```json
+{
+  "connection_id": 2,
+  "cadence": "daily",
+  "regions": ["us-east-1", "eu-west-1"],
+  "use_ai": false,
+  "send_digest": true,
+  "enabled": true
+}
+```
+
+### `POST /api/internal/scheduled-scans/run`
+Internal cron endpoint authenticated via `X-Tuff-Admin-Secret` (`TUFF_ADMIN_SECRET`); rate limit `10/60s` per IP. Atomically claims enabled due `scan_schedules` rows with per-row leases (`lease_owner`, `lease_expires_at`; `SELECT ... FOR UPDATE SKIP LOCKED` on PostgreSQL, conditional `UPDATE` elsewhere) and executes them across a bounded worker pool (`SCHEDULED_SCAN_MAX_WORKERS`, default `4`; `SCHEDULED_SCAN_LEASE_SECONDS`, default `900`). Each schedule runs in an isolated tenant-bound session and releases its lease on completion, skip, or failure (invoked daily by `.github/workflows/scheduled-scans.yml`).
+
+**Response (`200 OK`):**
+```json
+{
+  "status": "ok",
+  "succeeded": 2,
+  "failed": 0,
+  "skipped": 1,
+  "results": [
+    {
+      "schedule_id": 1,
+      "user_id": "<firebase-uid>",
+      "status": "completed",
+      "scan_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+    }
+  ]
+}
 ```
 
 ---

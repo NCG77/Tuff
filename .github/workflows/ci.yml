@@ -55,6 +55,9 @@ jobs:
           NEXT_PUBLIC_FIREBASE_APP_ID: 1:000000000000:web:ciplaceholder
         run: npm run build
 
+      - name: Verify public routes exclude Firebase SDK chunks
+        run: npm run check:public-bundles
+
   backend:
     name: Backend (Pytest)
     runs-on: ubuntu-latest

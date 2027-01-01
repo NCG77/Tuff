@@ -1,5 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
-import styles from "@/app/src/main_page/page.module.css";
+import { useEffect, useId, useMemo, useState } from "react";
+import styles from "@/app/src/(auth)/main_page/page.module.css";
+import CheckboxGroup from "@/app/components/CheckboxGroup";
+import FormField from "@/app/components/FormField";
+import DataTable from "@/app/components/DataTable";
 import { useAuth } from "@/app/context/AuthContext";
 import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
 import { formatTimestamp } from "@/app/lib/format";
@@ -58,6 +61,9 @@ export default function AlertsPanel({
   onUpgradeClick,
 }: AlertsPanelProps) {
   const { user } = useAuth();
+  const digestErrorId = useId();
+  const scheduleErrorId = useId();
+  const alertFormErrorId = useId();
   const [showAlertForm, setShowAlertForm] = useState(false);
 
   // Entitlement gates (default open only while profile entitlements haven't loaded yet)
@@ -394,7 +400,7 @@ export default function AlertsPanel({
       <div className={`${styles.largeCard} ${styles.digestCard}`}>
         <div className={styles.cardHeader}>
           <div>
-            <h3>Slack, Discord &amp; Email Drift Digest</h3>
+            <h2>Slack, Discord &amp; Email Drift Digest</h2>
             <p className={styles.digestSubtitle}>
               Deliver weekly FinOps savings summaries and security drift alerts to Slack,
               Discord webhooks, or email addresses.
@@ -429,7 +435,7 @@ export default function AlertsPanel({
         ) : (
           <>
             {digestError && (
-              <p role="alert" className={styles.awsError}>
+              <p id={digestErrorId} role="alert" className={styles.awsError}>
                 {digestError}
               </p>
             )}
@@ -440,44 +446,50 @@ export default function AlertsPanel({
             )}
 
             <form onSubmit={handleAddChannel} className={styles.digestForm}>
-              <div className={styles.formGroup}>
-                <label htmlFor="digest-channel-type">Channel</label>
-                <select
-                  id="digest-channel-type"
-                  value={channelType}
-                  onChange={(e) => {
-                    setChannelType(e.target.value as "slack" | "discord" | "email");
-                    setWebhookUrl("");
-                    setDigestError(null);
-                  }}
-                  className={styles.formInput}
-                >
-                  <option value="slack">Slack Webhook</option>
-                  <option value="discord">Discord Webhook</option>
-                  <option value="email">Email Digest</option>
-                </select>
-              </div>
+              <FormField label="Channel" className={styles.formGroup}>
+                {(fieldProps) => (
+                  <select
+                    {...fieldProps}
+                    value={channelType}
+                    onChange={(e) => {
+                      setChannelType(e.target.value as "slack" | "discord" | "email");
+                      setWebhookUrl("");
+                      setDigestError(null);
+                    }}
+                    className={styles.formInput}
+                  >
+                    <option value="slack">Slack Webhook</option>
+                    <option value="discord">Discord Webhook</option>
+                    <option value="email">Email Digest</option>
+                  </select>
+                )}
+              </FormField>
 
-              <div className={styles.formGroup}>
-                <label htmlFor="digest-webhook-url">
-                  {channelType === "email" ? "Email Address" : "Webhook URL"}
-                </label>
-                <input
-                  id="digest-webhook-url"
-                  type={channelType === "email" ? "email" : "url"}
-                  placeholder={
-                    channelType === "email"
-                      ? "finops@company.com"
-                      : channelType === "discord"
-                        ? "https://discord.com/api/webhooks/..."
-                        : "https://hooks.slack.com/services/..."
-                  }
-                  value={webhookUrl}
-                  onChange={(e) => setWebhookUrl(e.target.value)}
-                  required
-                  className={styles.formInput}
-                />
-              </div>
+              <FormField
+                label={channelType === "email" ? "Email Address" : "Webhook URL"}
+                className={styles.formGroup}
+                invalid={Boolean(digestError)}
+                externalErrorId={digestError ? digestErrorId : undefined}
+              >
+                {(fieldProps) => (
+                  <input
+                    {...fieldProps}
+                    type={channelType === "email" ? "email" : "url"}
+                    autoComplete={channelType === "email" ? "email" : "url"}
+                    placeholder={
+                      channelType === "email"
+                        ? "finops@company.com"
+                        : channelType === "discord"
+                          ? "https://discord.com/api/webhooks/..."
+                          : "https://hooks.slack.com/services/..."
+                    }
+                    value={webhookUrl}
+                    onChange={(e) => setWebhookUrl(e.target.value)}
+                    required
+                    className={styles.formInput}
+                  />
+                )}
+              </FormField>
 
               <button
                 type="submit"
@@ -526,7 +538,7 @@ export default function AlertsPanel({
       <div className={`${styles.largeCard} ${styles.digestCard}`}>
         <div className={styles.cardHeader}>
           <div>
-            <h3>Self-Serve Scheduled Scans</h3>
+            <h2>Self-Serve Scheduled Scans</h2>
             <p className={styles.digestSubtitle}>
               Run automated daily or weekly scans across selected AWS regions and optionally
               dispatch drift digests.
@@ -554,7 +566,7 @@ export default function AlertsPanel({
         ) : (
           <>
             {scheduleError && (
-              <p role="alert" className={styles.awsError}>
+              <p id={scheduleErrorId} role="alert" className={styles.awsError}>
                 {scheduleError}
               </p>
             )}
@@ -592,29 +604,34 @@ export default function AlertsPanel({
                 </div>
               </div>
 
-              <div className={styles.formGroup}>
-                <span className={styles.awsLabel}>Regions</span>
-                <div style={{ display: "flex", flexWrap: "wrap", gap: "0.5rem" }}>
-                  {SCHEDULE_REGION_OPTIONS.map((r) => {
-                    const checked = scheduleRegions.includes(r);
-                    return (
-                      <label
-                        key={r}
-                        className={styles.checkboxRow}
-                        style={{ margin: 0, paddingRight: "0.5rem" }}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => toggleScheduleRegion(r)}
-                          className={styles.checkboxInput}
-                        />
-                        <span>{r}</span>
-                      </label>
-                    );
-                  })}
-                </div>
-              </div>
+              <CheckboxGroup
+                legend="Regions"
+                className={styles.formGroup}
+                legendClassName={styles.awsLabel}
+                legendStyle={{ marginBottom: "8px" }}
+                optionsStyle={{ display: "flex", flexWrap: "wrap", gap: "0.5rem" }}
+                invalid={Boolean(scheduleError && scheduleRegions.length === 0)}
+                externalErrorId={scheduleError ? scheduleErrorId : undefined}
+              >
+                {SCHEDULE_REGION_OPTIONS.map((r) => {
+                  const checked = scheduleRegions.includes(r);
+                  return (
+                    <label
+                      key={r}
+                      className={styles.checkboxRow}
+                      style={{ margin: 0, paddingRight: "0.5rem" }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleScheduleRegion(r)}
+                        className={styles.checkboxInput}
+                      />
+                      <span>{r}</span>
+                    </label>
+                  );
+                })}
+              </CheckboxGroup>
 
               <label className={styles.checkboxRow}>
                 <input
@@ -678,7 +695,7 @@ export default function AlertsPanel({
 
       <div className={`${styles.largeCard} ${styles.alertConfigCard}`}>
         <div className={styles.cardHeader}>
-          <h3>Configure Alerts</h3>
+          <h2>Configure Alerts</h2>
           {!alertsLocked && (
             <button
               type="button"
@@ -710,76 +727,104 @@ export default function AlertsPanel({
           <>
             {showAlertForm && (
           <div className={styles.alertForm}>
-            <div className={styles.formGroup}>
-              <label>Resource Type</label>
-              <select
-                value={newAlert.resourceType}
-                onChange={(e) =>
-                  setNewAlert({
-                    ...newAlert,
-                    resourceType: e.target.value,
-                  })
-                }
-                className={styles.formInput}
-              >
-                {ALERT_RESOURCE_TYPES.map((rt) => (
-                  <option key={rt.value} value={rt.value}>
-                    {rt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
+            <FormField
+              label="Resource Type"
+              className={styles.formGroup}
+              invalid={Boolean(formError)}
+              externalErrorId={formError ? alertFormErrorId : undefined}
+            >
+              {(fieldProps) => (
+                <select
+                  {...fieldProps}
+                  value={newAlert.resourceType}
+                  onChange={(e) =>
+                    setNewAlert({
+                      ...newAlert,
+                      resourceType: e.target.value,
+                    })
+                  }
+                  className={styles.formInput}
+                >
+                  {ALERT_RESOURCE_TYPES.map((rt) => (
+                    <option key={rt.value} value={rt.value}>
+                      {rt.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </FormField>
 
-            <div className={styles.formGroup}>
-              <label>Metric</label>
-              <select
-                value={newAlert.metric}
-                onChange={(e) =>
-                  setNewAlert({ ...newAlert, metric: e.target.value })
-                }
-                className={styles.formInput}
-              >
-                <option value="cpu">CPU Utilization (%)</option>
-                <option value="save">Monthly Savings ($)</option>
-                <option value="cur">Current Cost ($)</option>
-              </select>
-            </div>
+            <FormField
+              label="Metric"
+              className={styles.formGroup}
+              invalid={Boolean(formError)}
+              externalErrorId={formError ? alertFormErrorId : undefined}
+            >
+              {(fieldProps) => (
+                <select
+                  {...fieldProps}
+                  value={newAlert.metric}
+                  onChange={(e) =>
+                    setNewAlert({ ...newAlert, metric: e.target.value })
+                  }
+                  className={styles.formInput}
+                >
+                  <option value="cpu">CPU Utilization (%)</option>
+                  <option value="save">Monthly Savings ($)</option>
+                  <option value="cur">Current Cost ($)</option>
+                </select>
+              )}
+            </FormField>
 
-            <div className={styles.formGroup}>
-              <label>Condition</label>
-              <select
-                value={newAlert.thresholdType}
-                onChange={(e) =>
-                  setNewAlert({
-                    ...newAlert,
-                    thresholdType: e.target.value,
-                  })
-                }
-                className={styles.formInput}
-              >
-                <option value="below">Below</option>
-                <option value="above">Above</option>
-              </select>
-            </div>
+            <FormField
+              label="Condition"
+              className={styles.formGroup}
+              invalid={Boolean(formError)}
+              externalErrorId={formError ? alertFormErrorId : undefined}
+            >
+              {(fieldProps) => (
+                <select
+                  {...fieldProps}
+                  value={newAlert.thresholdType}
+                  onChange={(e) =>
+                    setNewAlert({
+                      ...newAlert,
+                      thresholdType: e.target.value,
+                    })
+                  }
+                  className={styles.formInput}
+                >
+                  <option value="below">Below</option>
+                  <option value="above">Above</option>
+                </select>
+              )}
+            </FormField>
 
-            <div className={styles.formGroup}>
-              <label>Threshold Value</label>
-              <input
-                type="number"
-                value={newAlert.threshold}
-                onChange={(e) =>
-                  setNewAlert({
-                    ...newAlert,
-                    threshold: parseFloat(e.target.value) || 0,
-                  })
-                }
-                className={styles.formInput}
-                placeholder="Enter threshold value"
-              />
-            </div>
+            <FormField
+              label="Threshold Value"
+              className={styles.formGroup}
+              invalid={Boolean(formError)}
+              externalErrorId={formError ? alertFormErrorId : undefined}
+            >
+              {(fieldProps) => (
+                <input
+                  {...fieldProps}
+                  type="number"
+                  value={newAlert.threshold}
+                  onChange={(e) =>
+                    setNewAlert({
+                      ...newAlert,
+                      threshold: parseFloat(e.target.value) || 0,
+                    })
+                  }
+                  className={styles.formInput}
+                  placeholder="Enter threshold value"
+                />
+              )}
+            </FormField>
 
             {formError && (
-              <p role="alert" className={styles.formErrorText}>
+              <p id={alertFormErrorId} role="alert" className={styles.formErrorText}>
                 {formError}
               </p>
             )}
@@ -797,31 +842,50 @@ export default function AlertsPanel({
         )}
 
         <div className={styles.alertConfigList}>
-          {alertConfigs.length === 0 ? (
-            <div className={styles.emptyState}>
-              No alerts configured yet. Create one to get started.
-            </div>
-          ) : (
-            <>
-              <div className={styles.alertConfigHeader}>
-                <span className={styles.configCol}>Resource Type</span>
-                <span className={styles.configCol}>Metric</span>
-                <span className={styles.configCol}>Condition</span>
-                <span className={styles.configCol}>Threshold</span>
-                <span className={styles.configCol}>Action</span>
+          <DataTable
+            caption="Configured alerts"
+            rows={alertConfigs}
+            getRowKey={(config) => config.id}
+            emptyState={
+              <div className={styles.emptyState}>
+                No alerts configured yet. Create one to get started.
               </div>
-              {alertConfigs.map((config) => (
-                <div key={config.id} className={styles.alertConfigRow}>
-                  <span className={styles.configCell} data-label="Resource">
-                    {config.resourceType}
-                  </span>
-                  <span className={styles.configCell} data-label="Metric">
-                    {METRIC_LABELS[config.metric] ?? config.metric}
-                  </span>
-                  <span className={styles.configCell} data-label="Condition">
-                    {config.thresholdType}
-                  </span>
-                  <span className={styles.configCell} data-label="Threshold">{config.threshold}</span>
+            }
+            classNames={{
+              region: styles.tableRegion,
+              table: `${styles.dataTable} ${styles.alertConfigTable}`,
+              thead: styles.tableHead,
+              th: styles.configCol,
+              row: styles.alertConfigRow,
+              cell: styles.configCell,
+            }}
+            columns={[
+              {
+                id: "resource-type",
+                header: "Resource Type",
+                isRowHeader: true,
+                renderCell: (config) => config.resourceType,
+              },
+              {
+                id: "metric",
+                header: "Metric",
+                renderCell: (config) => METRIC_LABELS[config.metric] ?? config.metric,
+              },
+              {
+                id: "condition",
+                header: "Condition",
+                renderCell: (config) => config.thresholdType,
+              },
+              {
+                id: "threshold",
+                header: "Threshold",
+                renderCell: (config) => config.threshold,
+              },
+              {
+                id: "action",
+                header: "Action",
+                align: "right",
+                renderCell: (config) => (
                   <button
                     type="button"
                     className={styles.removeAlertBtn}
@@ -830,66 +894,83 @@ export default function AlertsPanel({
                   >
                     Remove
                   </button>
-                </div>
-              ))}
-            </>
-          )}
+                ),
+              },
+            ]}
+          />
         </div>
       </div>
 
       <div className={`${styles.largeCard} ${styles.alertHistoryCard}`}>
         <div className={styles.cardHeader}>
-          <h3>Triggered Alerts ({triggeredAlerts.length})</h3>
+          <h2>Triggered Alerts ({triggeredAlerts.length})</h2>
           {triggeredAlerts.length > 0 && (
             <span className={styles.headerMetaText}>newest first</span>
           )}
         </div>
 
-        {triggeredAlerts.length === 0 ? (
-          <div className={styles.emptyState}>
-            No alerts triggered. All resources within configured thresholds.
-          </div>
-        ) : (
-          <>
-            <div className={styles.alertHistoryHeader}>
-              <span className={styles.historyCol}>Timestamp</span>
-              <span className={styles.historyCol}>Resource ID</span>
-              <span className={styles.historyCol}>Type</span>
-              <span className={styles.historyCol}>Metric</span>
-              <span className={styles.historyCol}>Value</span>
-              <span className={styles.historyCol}>Threshold</span>
-              <span className={styles.historyCol}>Condition</span>
+        <DataTable
+          caption="Triggered alerts"
+          rows={orderedAlerts}
+          getRowKey={(alert) => `${alert.configId}-${alert.resourceId}-${alert.timestamp}`}
+          stickyHeader
+          emptyState={
+            <div className={styles.emptyState}>
+              No alerts triggered. All resources within configured thresholds.
             </div>
-            <div
-              className={styles.alertHistoryContainer}
-              style={{ overflowY: "auto", maxHeight: "400px" }}
-            >
-              {orderedAlerts.map((alert) => (
-                <div
-                  key={`${alert.configId}-${alert.resourceId}-${alert.timestamp}`}
-                  className={styles.alertHistoryRow}
-                >
-                  <span className={styles.historyCell} data-label="Timestamp">{formatTimestamp(alert.timestamp)}</span>
-                  <span className={styles.historyCell} data-label="Resource ID">{alert.resourceId}</span>
-                  <span className={styles.historyCell} data-label="Type">{alert.resourceType}</span>
-                  <span className={styles.historyCell} data-label="Metric">
-                    {METRIC_LABELS[alert.metric] ?? alert.metric}
-                  </span>
-                  <span className={styles.historyCell} data-label="Value">
-                    {Number.isFinite(alert.value) ? Number(alert.value).toFixed(2) : "—"}
-                  </span>
-                  <span className={styles.historyCell} data-label="Threshold">{alert.threshold}</span>
-                  <span
-                    className={`${styles.historyCell} ${styles[`alertCondition${alert.condition}`]}`}
-                    data-label="Condition"
-                  >
-                    {alert.condition}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </>
-        )}
+          }
+          classNames={{
+            region: `${styles.tableRegion} ${styles.alertHistoryContainer}`,
+            table: `${styles.dataTable} ${styles.alertHistoryTable}`,
+            thead: styles.tableHead,
+            th: styles.historyCol,
+            row: styles.alertHistoryRow,
+            cell: styles.historyCell,
+          }}
+          columns={[
+            {
+              id: "timestamp",
+              header: "Timestamp",
+              renderCell: (alert) => formatTimestamp(alert.timestamp),
+            },
+            {
+              id: "resource-id",
+              header: "Resource ID",
+              isRowHeader: true,
+              renderCell: (alert) => alert.resourceId,
+            },
+            {
+              id: "type",
+              header: "Type",
+              renderCell: (alert) => alert.resourceType,
+            },
+            {
+              id: "metric",
+              header: "Metric",
+              renderCell: (alert) => METRIC_LABELS[alert.metric] ?? alert.metric,
+            },
+            {
+              id: "value",
+              header: "Value",
+              renderCell: (alert) =>
+                Number.isFinite(alert.value) ? Number(alert.value).toFixed(2) : "—",
+            },
+            {
+              id: "threshold",
+              header: "Threshold",
+              renderCell: (alert) => alert.threshold,
+            },
+            {
+              id: "condition",
+              header: "Condition",
+              renderCell: (alert) => (
+                <span className={styles[`alertCondition${alert.condition}`]}>
+                  {alert.condition}
+                </span>
+              ),
+            },
+          ]}
+        />
       </div>
     </>
   );

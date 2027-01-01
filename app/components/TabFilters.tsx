@@ -1,7 +1,7 @@
 "use client";
 
 import AccessibleTabs, { type AccessibleTabItem } from "@/app/components/AccessibleTabs";
-import styles from "@/app/src/main_page/page.module.css";
+import styles from "@/app/src/(auth)/main_page/page.module.css";
 import type { DashboardTab } from "@/app/lib/types";
 
 type FilterTabId = "all" | "cost" | "security";
