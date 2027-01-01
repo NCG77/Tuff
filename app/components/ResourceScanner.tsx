@@ -12,10 +12,11 @@ interface ResourceScannerProps {
     regionOverride?: string,
     useAiOverride?: boolean,
   ) => void;
+  embedded?: boolean;
 }
 
 /** Canonical scanner keys match `backend/aws_engine.py` `SCANNER_GROUPS`. */
-const RESOURCE_TYPES = [
+export const RESOURCE_TYPES = [
   { id: "ec2", title: "EC2 Instances", desc: "Find idle or underutilized instances" },
   { id: "ebs", title: "EBS Volumes", desc: "Detect unattached volumes & gp2→gp3 upgrades" },
   { id: "s3", title: "S3 Buckets", desc: "Identify public, unencrypted, or unversioned buckets" },
@@ -36,6 +37,7 @@ export default function ResourceScanner({
   useAi = true,
   onToggleUseAi,
   onScanResourceType,
+  embedded = false,
 }: ResourceScannerProps) {
   const { announce } = useLiveAnnouncer();
   const [selectedRegion, setSelectedRegion] = useState(getPreferredRegion);
@@ -68,10 +70,14 @@ export default function ResourceScanner({
   };
 
   return (
-    <div className={styles.resourceCardsPanel}>
+    <div className={embedded ? styles.resourceCardsEmbedded : styles.resourceCardsPanel}>
       <div className={styles.scannerHeaderRow}>
         <div>
-          <h2 className={styles.scannerTitle}>Select Resource Type to Analyze</h2>
+          {embedded ? (
+            <h3 className={styles.scannerTitle}>Select Resource Type to Analyze</h3>
+          ) : (
+            <h2 className={styles.scannerTitle}>Select Resource Type to Analyze</h2>
+          )}
           <label className={styles.checkboxRow} style={{ marginTop: "0.35rem" }}>
             <input
               type="checkbox"

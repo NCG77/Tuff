@@ -600,16 +600,8 @@ export default function FindingsPanel({
     }
   };
 
-  const [localFilterOverride, setLocalFilterOverride] = useState<{
-    tab: DashboardTab;
-    filter: "all" | "cost" | "security";
-  } | null>(null);
   const effectiveTableFilter: "all" | "cost" | "security" =
-    localFilterOverride && localFilterOverride.tab === activeTab
-      ? localFilterOverride.filter
-      : activeTab === "cost" || activeTab === "security"
-        ? activeTab
-        : "all";
+    activeTab === "cost" || activeTab === "security" ? activeTab : "all";
 
   const visibleFindings = useMemo(
     () => findings.filter((f) => !dismissed.has(f.uid)),
@@ -704,7 +696,8 @@ export default function FindingsPanel({
             >
               Export Audit Report{!canExportAudit ? " (Startup+)" : ""}
             </button>
-            {activeTab === "cost" && onScanAgain && (
+            {(activeTab === "all" || activeTab === "cost" || activeTab === "security") &&
+              onScanAgain && (
               <button
                 type="button"
                 onClick={onScanAgain}
@@ -775,13 +768,7 @@ export default function FindingsPanel({
         )}
         <TabFilters
           activeTab={effectiveTableFilter}
-          setActiveTab={(next) => {
-            if (next === "all" || next === "cost" || next === "security") {
-              setLocalFilterOverride({ tab: activeTab, filter: next });
-            } else {
-              setActiveTab(next);
-            }
-          }}
+          setActiveTab={setActiveTab}
           allCount={allCount}
           costCount={costCount}
           securityCount={securityCount}

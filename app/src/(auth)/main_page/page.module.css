@@ -1363,6 +1363,22 @@
   box-shadow: var(--shadow-sm);
 }
 
+.resourceCardsEmbedded {
+  padding: 0;
+  background: transparent;
+}
+
+.scannerStatusBanner {
+  padding: 12px 14px;
+  margin-bottom: 16px;
+  border-radius: 8px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
 .scannerHeaderRow {
   display: flex;
   justify-content: space-between;
