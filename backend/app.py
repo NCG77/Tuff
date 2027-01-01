@@ -12,7 +12,7 @@ import uuid
 from contextlib import asynccontextmanager
 from calendar import monthrange
 from datetime import datetime, timedelta, timezone
-from typing import Literal, Optional, Union
+from typing import Annotated, Literal, Optional, Union
 from urllib.parse import quote, urlencode, urlparse
 
 import httpx
@@ -819,13 +819,19 @@ class SubscriptionUpgradeRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+CurrentUser = Annotated[dict, Depends(get_current_user)]
+
+
 def get_tenant_db(
-    current_user: dict = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current_user: CurrentUser,
+    db: Annotated[Session, Depends(get_db)],
 ) -> Session:
     """Bind PostgreSQL RLS tenant context for the authenticated caller."""
     bind_rls_user(db, current_user["uid"])
     return db
+
+
+TenantDb = Annotated[Session, Depends(get_tenant_db)]
 
 
 def _is_postgres(db: Session) -> bool:
@@ -1294,7 +1300,7 @@ def _parse_metric(raw) -> Optional[float]:
 
 
 @app.post("/api/user/sync")
-def sync_user_tier(current_user: dict = Depends(get_current_user), db: Session = Depends(get_tenant_db)):
+def sync_user_tier(current_user: CurrentUser, db: TenantDb):
     """
     Called by the frontend immediately after a successful Firebase login.
     Checks if the user exists. If not, provisions a free-tier profile.
@@ -1319,14 +1325,16 @@ def sync_user_tier(current_user: dict = Depends(get_current_user), db: Session =
 
 @app.get("/api/me/bootstrap")
 def bootstrap_me(
-    include: str = Query(
-        "profile",
-        description="Comma-separated slices: profile, alerts, logs, latest_scan, drift (or all)",
-    ),
-    logs_limit: int = Query(100, ge=1, le=500),
-    alerts_limit: int = Query(100, ge=1, le=500),
-    current_user: dict = Depends(get_current_user),
-    db: Session = Depends(get_tenant_db),
+    current_user: CurrentUser,
+    db: TenantDb,
+    include: Annotated[
+        str,
+        Query(
+            description="Comma-separated slices: profile, alerts, logs, latest_scan, drift (or all)",
+        ),
+    ] = "profile",
+    logs_limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    alerts_limit: Annotated[int, Query(ge=1, le=500)] = 100,
 ):
     """Single auth + single DB session for dashboard slices.
 
@@ -1682,8 +1690,10 @@ def _billing_info(user):
 
 
 @app.get("/api/subscriptions")
-def subscription_status(current_user: dict = Depends(rate_limit(30, 60, "billing-status")),
-                        db: Session = Depends(get_tenant_db)):
+def subscription_status(
+    current_user: Annotated[dict, Depends(rate_limit(30, 60, "billing-status"))],
+    db: TenantDb,
+):
     user = db.get(UserSubscription, current_user["uid"])
     if not user or not user.billing_plan_id:
         return {"status": None}
@@ -1697,9 +1707,12 @@ def subscription_status(current_user: dict = Depends(rate_limit(30, 60, "billing
 
 
 @app.post("/api/subscriptions")
-def create_subscription(req: SubscriptionRequest, request: Request,
-                        current_user: dict = Depends(rate_limit(10, 300, "buy")),
-                        db: Session = Depends(get_tenant_db)):
+def create_subscription(
+    req: SubscriptionRequest,
+    request: Request,
+    current_user: Annotated[dict, Depends(rate_limit(10, 300, "buy"))],
+    db: TenantDb,
+):
     if req.currency == "INR" and not razorpay_client:
         raise HTTPException(503, "Configure Razorpay keys and the webhook secret before checkout.")
     uid = current_user["uid"]
@@ -1795,8 +1808,8 @@ def create_subscription(req: SubscriptionRequest, request: Request,
 def upgrade_subscription(
     req: SubscriptionUpgradeRequest,
     request: Request,
-    current_user: dict = Depends(rate_limit(10, 300, "upgrade")),
-    db: Session = Depends(get_tenant_db),
+    current_user: Annotated[dict, Depends(rate_limit(10, 300, "upgrade"))],
+    db: TenantDb,
 ):
     """Start an Indie -> Startup -> Agency upgrade without revoking active access until paid."""
     if req.currency == "INR" and not razorpay_client:
@@ -1976,9 +1989,11 @@ def _verify_legacy_order(req: LegacyOrderVerifyRequest, current_user: dict, db: 
 
 
 @app.post("/api/user/verify-payment")
-def verify_payment(req: PaymentVerifyRequest | LegacyOrderVerifyRequest,
-                   current_user: dict = Depends(rate_limit(15, 300, "verify")),
-                   db: Session = Depends(get_tenant_db)):
+def verify_payment(
+    req: PaymentVerifyRequest | LegacyOrderVerifyRequest,
+    current_user: Annotated[dict, Depends(rate_limit(15, 300, "verify"))],
+    db: TenantDb,
+):
     if isinstance(req, LegacyOrderVerifyRequest):
         return _verify_legacy_order(req, current_user, db)
     if not razorpay_client:
@@ -2006,8 +2021,10 @@ def verify_payment(req: PaymentVerifyRequest | LegacyOrderVerifyRequest,
 
 
 @app.post("/api/subscriptions/cancel")
-def cancel_subscription(current_user: dict = Depends(rate_limit(10, 300, "cancel")),
-                        db: Session = Depends(get_tenant_db)):
+def cancel_subscription(
+    current_user: Annotated[dict, Depends(rate_limit(10, 300, "cancel"))],
+    db: TenantDb,
+):
     uid = current_user["uid"]
     user = db.query(UserSubscription).filter_by(user_id=uid).first()
     if not user or not user.billing_plan_id:
@@ -2056,8 +2073,8 @@ def cancel_subscription(current_user: dict = Depends(rate_limit(10, 300, "cancel
 
 @app.get("/api/admin/billing/health")
 def admin_billing_health(
-    _: None = Depends(_verify_admin_secret),
-    __: None = Depends(_ip_rate_limit(30, 60, "admin-billing-health")),
+    _: Annotated[None, Depends(_verify_admin_secret)],
+    __: Annotated[None, Depends(_ip_rate_limit(30, 60, "admin-billing-health"))],
 ):
     """Admin-only billing configuration readiness probe."""
     pp_id = os.getenv("PAYPAL_CLIENT_ID", "").strip()
@@ -2117,9 +2134,9 @@ def _grant_paypal_payment(db, user, sale):
 @app.post("/api/webhooks/paypal")
 def paypal_webhook(
     request: Request,
-    _: None = Depends(_ip_rate_limit(120, 60, "webhook-paypal")),
-    db: Session = Depends(get_db),
-    raw_body: bytes = Depends(_webhook_body),
+    _: Annotated[None, Depends(_ip_rate_limit(120, 60, "webhook-paypal"))],
+    db: Annotated[Session, Depends(get_db)],
+    raw_body: Annotated[bytes, Depends(_webhook_body)],
 ):
     try:
         event = json.loads(raw_body)
@@ -2164,9 +2181,9 @@ def paypal_webhook(
 @app.post("/api/webhooks/razorpay")
 def razorpay_webhook(
     request: Request,
-    _: None = Depends(_ip_rate_limit(120, 60, "webhook-razorpay")),
-    db: Session = Depends(get_db),
-    raw_body: bytes = Depends(_webhook_body),
+    _: Annotated[None, Depends(_ip_rate_limit(120, 60, "webhook-razorpay"))],
+    db: Annotated[Session, Depends(get_db)],
+    raw_body: Annotated[bytes, Depends(_webhook_body)],
 ):
     """Handle Razorpay server-to-server webhooks with HMAC-SHA256 verification."""
     secret = os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip()
@@ -2335,9 +2352,9 @@ def razorpay_webhook(
 @app.post("/api/webhooks/aws")
 def aws_eventbridge_webhook(
     request: Request,
-    _: None = Depends(_ip_rate_limit(120, 60, "webhook-aws")),
-    raw_body: bytes = Depends(_webhook_body),
-    db: Session = Depends(get_db),
+    _: Annotated[None, Depends(_ip_rate_limit(120, 60, "webhook-aws"))],
+    raw_body: Annotated[bytes, Depends(_webhook_body)],
+    db: Annotated[Session, Depends(get_db)],
 ):
     """Receive signed SNS/EventBridge deletion events authenticated via per-tenant token."""
     raw_token = request.headers.get("x-tuff-webhook-token", "").strip()
@@ -2488,8 +2505,8 @@ def aws_eventbridge_webhook(
 
 @app.get("/api/aws/onboarding")
 def get_aws_onboarding(
-    current_user: dict = Depends(rate_limit(30, 60, "aws-onboarding")),
-    db: Session = Depends(get_tenant_db),
+    current_user: Annotated[dict, Depends(rate_limit(30, 60, "aws-onboarding"))],
+    db: TenantDb,
 ):
     """Return the user's server-generated ExternalId, CloudFormation & Terraform templates, Quick-Create URL, and saved IAM connections."""
     uid = current_user["uid"]
@@ -2565,8 +2582,8 @@ def get_aws_onboarding(
 @app.post("/api/aws/connection")
 def save_aws_connection(
     request: AwsConnectionRequest,
-    current_user: dict = Depends(rate_limit(20, 300, "aws-connection")),
-    db: Session = Depends(get_tenant_db),
+    current_user: Annotated[dict, Depends(rate_limit(20, 300, "aws-connection"))],
+    db: TenantDb,
 ):
     """Save (and optionally STS-verify) a cross-account IAM Role ARN as the user's default AWS connection."""
     uid = current_user["uid"]
@@ -2675,8 +2692,8 @@ def save_aws_connection(
 @app.delete("/api/aws/connection/{connection_id}")
 def delete_aws_connection(
     connection_id: int,
-    current_user: dict = Depends(get_current_user),
-    db: Session = Depends(get_tenant_db),
+    current_user: CurrentUser,
+    db: TenantDb,
 ):
     """Delete a saved AWS IAM connection owned by the caller and promote a fallback default if needed."""
     uid = current_user["uid"]
@@ -2720,8 +2737,8 @@ def delete_aws_connection(
 @app.post("/api/aws/connection/{connection_id}/default")
 def set_default_aws_connection(
     connection_id: int,
-    current_user: dict = Depends(get_current_user),
-    db: Session = Depends(get_tenant_db),
+    current_user: CurrentUser,
+    db: TenantDb,
 ):
     """Promote an existing configured AWS connection owned by the caller to be the default."""
     uid = current_user["uid"]
@@ -2759,8 +2776,8 @@ def set_default_aws_connection(
 @app.post("/api/aws/connection/{connection_id}/webhook-token")
 def rotate_aws_webhook_token(
     connection_id: int,
-    current_user: dict = Depends(rate_limit(10, 300, "aws-webhook-token")),
-    db: Session = Depends(get_tenant_db),
+    current_user: Annotated[dict, Depends(rate_limit(10, 300, "aws-webhook-token"))],
+    db: TenantDb,
 ):
     """Generate (or rotate) a per-connection SNS webhook token; returns the raw token once."""
     uid = current_user["uid"]
@@ -2896,8 +2913,8 @@ def _notify_critical_security_drift(db: Session, uid: str, role_arn: Optional[st
 @app.post("/api/analyze")
 def analyze_infrastructure(
     request: ScanRequest,
-    current_user: dict = Depends(rate_limit(6, 300, "analyze")),
-    db: Session = Depends(get_tenant_db),
+    current_user: Annotated[dict, Depends(rate_limit(6, 300, "analyze"))],
+    db: TenantDb,
 ):
     user_id = current_user["uid"]
     creds = _resolve_aws_credentials(db, user_id, request)
@@ -3035,8 +3052,8 @@ def _run_preflight_check(aws_engine: AWSEngine, action_type: str, resource_id: s
 @app.post("/api/execute/confirm")
 def confirm_remediation(
     request: ExecuteConfirmRequest,
-    current_user: dict = Depends(rate_limit(30, 300, "execute-confirm")),
-    db: Session = Depends(get_tenant_db),
+    current_user: Annotated[dict, Depends(rate_limit(30, 300, "execute-confirm"))],
+    db: TenantDb,
 ):
     """Run read-only preflight checks and issue a single-use 5-minute confirmation token."""
     user_id = current_user["uid"]
@@ -3086,8 +3103,8 @@ def confirm_remediation(
 @app.post("/api/execute")
 def execute_remediation(
     request: ExecuteRequest,
-    current_user: dict = Depends(rate_limit(30, 300, "execute")),
-    db: Session = Depends(get_tenant_db),
+    current_user: Annotated[dict, Depends(rate_limit(30, 300, "execute"))],
+    db: TenantDb,
 ):
     user_id = current_user["uid"]
     creds = _resolve_aws_credentials(db, user_id, request)
@@ -3336,8 +3353,8 @@ def execute_remediation(
 @app.get("/api/execute/jobs/{job_id}")
 def get_remediation_job(
     job_id: str,
-    current_user: dict = Depends(rate_limit(60, 60, "execute-job")),
-    db: Session = Depends(get_tenant_db),
+    current_user: Annotated[dict, Depends(rate_limit(60, 60, "execute-job"))],
+    db: TenantDb,
 ):
     """Poll and advance an asynchronous remediation job (e.g. EC2 resize)."""
     uid = current_user["uid"]
@@ -3437,8 +3454,8 @@ def get_remediation_job(
 @app.post("/api/iam/least-privilege")
 def generate_least_privilege_iam_policy(
     request: LeastPrivilegeRequest,
-    current_user: dict = Depends(rate_limit(10, 300, "iam")),
-    db: Session = Depends(get_tenant_db),
+    current_user: Annotated[dict, Depends(rate_limit(10, 300, "iam"))],
+    db: TenantDb,
 ):
     """Synthesize a CloudTrail-derived least-privilege IAM policy and validate it with AWS Access Analyzer."""
     _require_feature(db, current_user["uid"], "cloudtrail_iam")
@@ -3467,9 +3484,9 @@ def generate_least_privilege_iam_policy(
 
 @app.get("/api/logs/infrastructure")
 def get_infrastructure_logs(
-    limit: int = Query(50, ge=1, le=200),
-    current_user: dict = Depends(get_current_user),
-    db: Session = Depends(get_tenant_db),
+    current_user: CurrentUser,
+    db: TenantDb,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ):
     try:
         logs = (
@@ -3508,8 +3525,8 @@ def get_infrastructure_logs(
 @app.get("/api/logs/infrastructure/{scan_id}")
 def get_scan_details(
     scan_id: str,
-    current_user: dict = Depends(get_current_user),
-    db: Session = Depends(get_tenant_db),
+    current_user: CurrentUser,
+    db: TenantDb,
 ):
     try:
         log = (
@@ -3668,8 +3685,8 @@ def _compute_scan_drift(logs: list[InfrastructureLog]) -> dict:
 
 @app.get("/api/scans/drift")
 def get_scan_drift(
-    current_user: dict = Depends(get_current_user),
-    db: Session = Depends(get_tenant_db),
+    current_user: CurrentUser,
+    db: TenantDb,
 ):
     """Compare the caller's two most recent completed/partial scans for drift and waste delta."""
     uid = current_user["uid"]
@@ -3855,8 +3872,8 @@ def _latest_portfolio_rollups(db: Session, uid: str, role_arns: list[str]) -> di
 
 @app.get("/api/portfolio/summary")
 def get_portfolio_summary(
-    current_user: dict = Depends(get_current_user),
-    db: Session = Depends(get_tenant_db),
+    current_user: CurrentUser,
+    db: TenantDb,
 ):
     """Aggregate latest findings and savings across every connected AWS account (Agency)."""
     uid = current_user["uid"]
@@ -3937,8 +3954,8 @@ def _serialize_schedule(schedule: ScanSchedule) -> dict:
 
 @app.get("/api/schedules")
 def list_scan_schedules(
-    current_user: dict = Depends(get_current_user),
-    db: Session = Depends(get_tenant_db),
+    current_user: CurrentUser,
+    db: TenantDb,
 ):
     uid = current_user["uid"]
     _require_feature(db, uid, "scheduled_scans")
@@ -3954,8 +3971,8 @@ def list_scan_schedules(
 @app.post("/api/schedules")
 def create_scan_schedule(
     request: ScanScheduleRequest,
-    current_user: dict = Depends(rate_limit(20, 300, "schedules")),
-    db: Session = Depends(get_tenant_db),
+    current_user: Annotated[dict, Depends(rate_limit(20, 300, "schedules"))],
+    db: TenantDb,
 ):
     uid = current_user["uid"]
     _require_feature(db, uid, "scheduled_scans")
@@ -3989,8 +4006,8 @@ def create_scan_schedule(
 @app.delete("/api/schedules/{schedule_id}")
 def delete_scan_schedule(
     schedule_id: str,
-    current_user: dict = Depends(get_current_user),
-    db: Session = Depends(get_tenant_db),
+    current_user: CurrentUser,
+    db: TenantDb,
 ):
     uid = current_user["uid"]
     _require_feature(db, uid, "scheduled_scans")
@@ -4008,8 +4025,8 @@ def delete_scan_schedule(
 
 @app.post("/api/internal/scheduled-scans/run")
 def run_internal_scheduled_scans(
-    _: None = Depends(_verify_admin_secret),
-    __: None = Depends(_ip_rate_limit(10, 60, "internal-scheduled-scans")),
+    _: Annotated[None, Depends(_verify_admin_secret)],
+    __: Annotated[None, Depends(_ip_rate_limit(10, 60, "internal-scheduled-scans"))],
 ):
     """Trigger batch execution of all due scheduled scans (admin/cron secret required)."""
     from scheduled_scan import run_all_eligible_scans
@@ -4019,10 +4036,10 @@ def run_internal_scheduled_scans(
 
 @app.get("/api/logs/execution")
 def get_execution_logs(
-    limit: int = Query(50, ge=1, le=200),
-    connection_id: Optional[int] = Query(None),
-    current_user: dict = Depends(get_current_user),
-    db: Session = Depends(get_tenant_db),
+    current_user: CurrentUser,
+    db: TenantDb,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    connection_id: Annotated[Optional[int], Query()] = None,
 ):
     try:
         query = db.query(ExecutionLog).filter(ExecutionLog.user_id == current_user["uid"])
@@ -4056,7 +4073,7 @@ def get_execution_logs(
 
 
 @app.post("/api/generate-iam-policy")
-def generate_iam_policy(current_user: dict = Depends(get_current_user)):
+def generate_iam_policy(current_user: CurrentUser):
     logger.info("Serving IAM policy to %s", current_user["uid"])
     static_policy = {
         "Version": "2012-10-17",
@@ -4170,8 +4187,8 @@ def generate_iam_policy(current_user: dict = Depends(get_current_user)):
 @app.post("/api/alerts/config")
 def create_alert_config(
     request: AlertConfigRequest,
-    current_user: dict = Depends(get_current_user),
-    db: Session = Depends(get_tenant_db),
+    current_user: CurrentUser,
+    db: TenantDb,
 ):
     user_id = current_user["uid"]
     _require_feature(db, user_id, "alerts")
@@ -4223,9 +4240,9 @@ def create_alert_config(
 
 @app.get("/api/alerts/config")
 def get_alert_configs(
-    connection_id: Optional[int] = Query(None),
-    current_user: dict = Depends(get_current_user),
-    db: Session = Depends(get_tenant_db),
+    current_user: CurrentUser,
+    db: TenantDb,
+    connection_id: Annotated[Optional[int], Query()] = None,
 ):
     uid = current_user["uid"]
     _require_feature(db, uid, "alerts")
@@ -4262,8 +4279,8 @@ def get_alert_configs(
 @app.delete("/api/alerts/config/{config_id}")
 def delete_alert_config(
     config_id: str,
-    current_user: dict = Depends(get_current_user),
-    db: Session = Depends(get_tenant_db),
+    current_user: CurrentUser,
+    db: TenantDb,
 ):
     uid = current_user["uid"]
     _require_feature(db, uid, "alerts")
@@ -4333,8 +4350,8 @@ def _notify_alert_breaches(db: Session, uid: str, triggered: list[TriggeredAlert
 @app.post("/api/alerts/evaluate")
 def evaluate_alerts(
     request: AlertEvaluateRequest,
-    current_user: dict = Depends(rate_limit(30, 300, "alerts-evaluate")),
-    db: Session = Depends(get_tenant_db),
+    current_user: Annotated[dict, Depends(rate_limit(30, 300, "alerts-evaluate"))],
+    db: TenantDb,
 ):
     user_id = current_user["uid"]
     _require_feature(db, user_id, "alerts")
@@ -4432,10 +4449,10 @@ def evaluate_alerts(
 
 @app.get("/api/alerts/triggered")
 def get_triggered_alerts(
-    limit: int = Query(100, ge=1, le=500),
-    connection_id: Optional[int] = Query(None),
-    current_user: dict = Depends(get_current_user),
-    db: Session = Depends(get_tenant_db),
+    current_user: CurrentUser,
+    db: TenantDb,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    connection_id: Annotated[Optional[int], Query()] = None,
 ):
     uid = current_user["uid"]
     _require_feature(db, uid, "alerts")
@@ -4482,8 +4499,8 @@ def _deterministic_humanize(explanation: str, business_impact: str, recommended_
 @app.post("/api/humanize")
 def humanize(
     request: HumanizeRequest,
-    current_user: dict = Depends(rate_limit(30, 300, "humanize")),
-    db: Session = Depends(get_tenant_db),
+    current_user: Annotated[dict, Depends(rate_limit(30, 300, "humanize"))],
+    db: TenantDb,
 ):
     uid = current_user["uid"]
     _ensure_user(db, uid)
@@ -4529,8 +4546,8 @@ def humanize(
 @app.post("/api/action-logs")
 def save_action_log(
     request: ActionLogRequest,
-    current_user: dict = Depends(rate_limit(60, 300, "action-logs")),
-    db: Session = Depends(get_tenant_db),
+    current_user: Annotated[dict, Depends(rate_limit(60, 300, "action-logs"))],
+    db: TenantDb,
 ):
     user_id = current_user["uid"]
     conn = _resolve_owned_connection(db, user_id, request.connection_id)
@@ -4575,10 +4592,10 @@ def save_action_log(
 
 @app.get("/api/action-logs")
 def get_action_logs(
-    limit: int = Query(100, ge=1, le=500),
-    connection_id: Optional[int] = Query(None),
-    current_user: dict = Depends(get_current_user),
-    db: Session = Depends(get_tenant_db),
+    current_user: CurrentUser,
+    db: TenantDb,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    connection_id: Annotated[Optional[int], Query()] = None,
 ):
     try:
         query = db.query(ActionLog).filter(ActionLog.user_id == current_user["uid"])
@@ -4819,9 +4836,9 @@ def _build_digest_payload(
 
 @app.get("/api/integrations/notifications")
 def list_notification_channels(
-    connection_id: Optional[int] = Query(None),
-    current_user: dict = Depends(get_current_user),
-    db: Session = Depends(get_tenant_db),
+    current_user: CurrentUser,
+    db: TenantDb,
+    connection_id: Annotated[Optional[int], Query()] = None,
 ):
     """List outbound Slack, Discord, and email notification channels configured by the user."""
     uid = current_user["uid"]
@@ -4839,8 +4856,8 @@ def list_notification_channels(
 @app.post("/api/integrations/notifications")
 def create_notification_channel(
     request: NotificationChannelRequest,
-    current_user: dict = Depends(rate_limit(20, 300, "notifications")),
-    db: Session = Depends(get_tenant_db),
+    current_user: Annotated[dict, Depends(rate_limit(20, 300, "notifications"))],
+    db: TenantDb,
 ):
     """Register a validated Slack, Discord, or email channel encrypted at rest."""
     uid = current_user["uid"]
@@ -4914,8 +4931,8 @@ def create_notification_channel(
 @app.delete("/api/integrations/notifications/{channel_id}")
 def delete_notification_channel(
     channel_id: int,
-    current_user: dict = Depends(get_current_user),
-    db: Session = Depends(get_tenant_db),
+    current_user: CurrentUser,
+    db: TenantDb,
 ):
     """Delete a notification channel owned by the authenticated user."""
     uid = current_user["uid"]
@@ -4941,8 +4958,8 @@ def delete_notification_channel(
 
 @app.post("/api/integrations/notifications/digest")
 def send_notification_digest(
-    current_user: dict = Depends(rate_limit(10, 300, "notifications-digest")),
-    db: Session = Depends(get_tenant_db),
+    current_user: Annotated[dict, Depends(rate_limit(10, 300, "notifications-digest"))],
+    db: TenantDb,
 ):
     uid = current_user["uid"]
     _require_feature(db, uid, "notifications")
@@ -5009,8 +5026,8 @@ def _markdown_fence(content: str) -> str:
 @app.post("/api/integrations/github/pr")
 def create_github_remediation_pr(
     request: GitHubPRRequest,
-    current_user: dict = Depends(rate_limit(10, 300, "github_pr")),
-    db: Session = Depends(get_tenant_db),
+    current_user: Annotated[dict, Depends(rate_limit(10, 300, "github_pr"))],
+    db: TenantDb,
 ):
     """Open a GitHub PR with a safe remediation proposal under ``.tuff/remediations/*.md``."""
     _require_feature(db, current_user["uid"], "github_pr")
@@ -5193,12 +5210,12 @@ def _md_cell(val: object) -> str:
 
 @app.get("/api/reports/audit")
 def export_audit_report(
-    format: str = Query("json"),
-    brand_name: str = Query("Tuff FinOps", min_length=1, max_length=100),
-    logo_url: Optional[str] = Query(None, max_length=512),
-    account_alias: Optional[str] = Query(None, max_length=100),
-    current_user: dict = Depends(get_current_user),
-    db: Session = Depends(get_tenant_db),
+    current_user: CurrentUser,
+    db: TenantDb,
+    format: Annotated[str, Query()] = "json",
+    brand_name: Annotated[str, Query(min_length=1, max_length=100)] = "Tuff FinOps",
+    logo_url: Annotated[Optional[str], Query(max_length=512)] = None,
+    account_alias: Annotated[Optional[str], Query(max_length=100)] = None,
 ):
     """Export the caller's latest infrastructure scan as JSON, Markdown, or white-label HTML."""
     fmt = (format or "json").strip().lower()
@@ -5394,8 +5411,8 @@ def health_check():
 
 @app.get("/api/health/timing")
 def health_timing(
-    current_user: dict = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    current_user: CurrentUser,
+    db: Annotated[Session, Depends(get_db)],
 ):
     """Split auth vs DB latency so slow reloads are diagnosable.
 
