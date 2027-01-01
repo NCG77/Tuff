@@ -6,8 +6,8 @@ import base64
 import logging
 import re
 import threading
-from datetime import datetime, timezone
-from typing import Callable, Dict, Optional
+from collections.abc import Callable
+from datetime import UTC, datetime
 from urllib.parse import urlparse
 
 import httpx
@@ -24,11 +24,18 @@ _STRICT_SNS_CERT_URL_RE = re.compile(
 _STRICT_SNS_HOST_RE = re.compile(r"^sns\.[a-z0-9-]+\.amazonaws\.com(\.cn)?$")
 
 _CERT_CACHE_MAX = 64
-_cert_cache: Dict[str, x509.Certificate] = {}
+_cert_cache: dict[str, x509.Certificate] = {}
 _cert_cache_lock = threading.Lock()
 
 _NOTIFICATION_KEYS_REQUIRED = ("Message", "MessageId", "Timestamp", "TopicArn", "Type")
-_NOTIFICATION_KEYS_ORDER = ("Message", "MessageId", "Subject", "Timestamp", "TopicArn", "Type")
+_NOTIFICATION_KEYS_ORDER = (
+    "Message",
+    "MessageId",
+    "Subject",
+    "Timestamp",
+    "TopicArn",
+    "Type",
+)
 _CONFIRMATION_KEYS_ORDER = (
     "Message",
     "MessageId",
@@ -57,11 +64,17 @@ def is_strict_sns_url(url: str) -> bool:
         return False
     if parsed.port not in (None, 443):
         return False
-    if not parsed.hostname or not _STRICT_SNS_HOST_RE.fullmatch(parsed.hostname.lower()):
+    if not parsed.hostname or not _STRICT_SNS_HOST_RE.fullmatch(
+        parsed.hostname.lower()
+    ):
         return False
     if parsed.query or parsed.fragment:
         return False
-    if not parsed.path or not parsed.path.startswith("/") or not parsed.path.endswith(".pem"):
+    if (
+        not parsed.path
+        or not parsed.path.startswith("/")
+        or not parsed.path.endswith(".pem")
+    ):
         return False
     if ".." in parsed.path:
         return False
@@ -84,7 +97,7 @@ def fetch_signing_cert(cert_url: str, timeout: float = 5.0) -> x509.Certificate:
         pem_bytes = response.content
 
     cert = x509.load_pem_x509_certificate(pem_bytes)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     if cert.not_valid_before_utc > now or cert.not_valid_after_utc < now:
         raise ValueError("SNS signing certificate is not currently valid")
 
@@ -96,7 +109,7 @@ def fetch_signing_cert(cert_url: str, timeout: float = 5.0) -> x509.Certificate:
     return cert
 
 
-def _build_canonical_string(payload: dict) -> Optional[str]:
+def _build_canonical_string(payload: dict) -> str | None:
     msg_type = payload.get("Type")
     if msg_type == "Notification":
         required = _NOTIFICATION_KEYS_REQUIRED
@@ -124,7 +137,7 @@ def _build_canonical_string(payload: dict) -> Optional[str]:
 def verify_sns_message(
     payload: dict,
     *,
-    cert_fetcher: Optional[Callable[[str], x509.Certificate]] = None,
+    cert_fetcher: Callable[[str], x509.Certificate] | None = None,
 ) -> bool:
     """Cryptographically verify an AWS SNS HTTP/HTTPS notification payload.
 

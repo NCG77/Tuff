@@ -6,9 +6,9 @@ Runs against a real PostgreSQL instance when ``TEST_POSTGRES_URL`` is set
 
 from __future__ import annotations
 
-from datetime import timedelta
 import os
 import sys
+from datetime import timedelta
 
 import pytest
 from sqlalchemy import create_engine, text
@@ -42,14 +42,16 @@ def pg_owner_engine():
 def pg_app_session_factory(pg_owner_engine):
     """Ensure schema + roles exist and yield sessions running under ``tuff_app``."""
     roles_sql_path = os.path.join(_BACKEND_DIR, "scripts", "provision_db_roles.sql")
-    with open(roles_sql_path, "r", encoding="utf-8") as fh:
+    with open(roles_sql_path, encoding="utf-8") as fh:
         roles_sql = fh.read()
     with pg_owner_engine.begin() as conn:
         conn.execute(text(roles_sql))
 
     app_url = os.getenv("TEST_POSTGRES_APP_URL", "").strip()
     if app_url:
-        app_engine = create_engine(db_module.normalize_database_url(app_url), pool_pre_ping=True)
+        app_engine = create_engine(
+            db_module.normalize_database_url(app_url), pool_pre_ping=True
+        )
         factory = sessionmaker(autocommit=False, autoflush=False, bind=app_engine)
         try:
             yield factory, False
@@ -182,14 +184,42 @@ def seeded_tenants(pg_owner_engine):
     finally:
         db.rollback()
         for model, filter_expr in (
-            (db_module.ActionLog, db_module.ActionLog.user_id.in_(["rls-tenant-a", "rls-tenant-b"])),
-            (db_module.ScanSchedule, db_module.ScanSchedule.user_id.in_(["rls-tenant-a", "rls-tenant-b"])),
-            (db_module.RemediationJob, db_module.RemediationJob.user_id.in_(["rls-tenant-a", "rls-tenant-b"])),
-            (db_module.ActionConfirmation, db_module.ActionConfirmation.user_id.in_(["rls-tenant-a", "rls-tenant-b"])),
-            (db_module.AwsWebhookEvent, db_module.AwsWebhookEvent.user_id.in_(["rls-tenant-a", "rls-tenant-b"])),
-            (db_module.AwsConnection, db_module.AwsConnection.user_id.in_(["rls-tenant-a", "rls-tenant-b"])),
-            (db_module.PaymentOrder, db_module.PaymentOrder.user_id.in_(["rls-tenant-a", "rls-tenant-b"])),
-            (db_module.UserSubscription, db_module.UserSubscription.user_id.in_(["rls-tenant-a", "rls-tenant-b"])),
+            (
+                db_module.ActionLog,
+                db_module.ActionLog.user_id.in_(["rls-tenant-a", "rls-tenant-b"]),
+            ),
+            (
+                db_module.ScanSchedule,
+                db_module.ScanSchedule.user_id.in_(["rls-tenant-a", "rls-tenant-b"]),
+            ),
+            (
+                db_module.RemediationJob,
+                db_module.RemediationJob.user_id.in_(["rls-tenant-a", "rls-tenant-b"]),
+            ),
+            (
+                db_module.ActionConfirmation,
+                db_module.ActionConfirmation.user_id.in_(
+                    ["rls-tenant-a", "rls-tenant-b"]
+                ),
+            ),
+            (
+                db_module.AwsWebhookEvent,
+                db_module.AwsWebhookEvent.user_id.in_(["rls-tenant-a", "rls-tenant-b"]),
+            ),
+            (
+                db_module.AwsConnection,
+                db_module.AwsConnection.user_id.in_(["rls-tenant-a", "rls-tenant-b"]),
+            ),
+            (
+                db_module.PaymentOrder,
+                db_module.PaymentOrder.user_id.in_(["rls-tenant-a", "rls-tenant-b"]),
+            ),
+            (
+                db_module.UserSubscription,
+                db_module.UserSubscription.user_id.in_(
+                    ["rls-tenant-a", "rls-tenant-b"]
+                ),
+            ),
         ):
             db.query(model).filter(filter_expr).delete(synchronize_session=False)
         db.query(db_module.AwsPriceCache).filter_by(
@@ -255,7 +285,9 @@ def test_unset_tenant_sees_no_rows_but_reads_global_price_cache(
         db.close()
 
 
-def test_rls_isolates_tenants_across_commit_and_rollback(pg_app_session_factory, seeded_tenants):
+def test_rls_isolates_tenants_across_commit_and_rollback(
+    pg_app_session_factory, seeded_tenants
+):
     SessionCls, use_set_role = pg_app_session_factory
     db = SessionCls()
     try:
@@ -263,10 +295,14 @@ def test_rls_isolates_tenants_across_commit_and_rollback(pg_app_session_factory,
         _enter_app_role(db, use_set_role)
 
         assert [r.id for r in db.query(db_module.ActionLog).all()] == ["act-rls-a"]
-        assert [r.token_hash for r in db.query(db_module.ActionConfirmation).all()] == ["conf-rls-a"]
+        assert [r.token_hash for r in db.query(db_module.ActionConfirmation).all()] == [
+            "conf-rls-a"
+        ]
         assert [r.id for r in db.query(db_module.RemediationJob).all()] == ["job-rls-a"]
         assert [r.id for r in db.query(db_module.ScanSchedule).all()] == ["sched-rls-a"]
-        assert [r.message_id for r in db.query(db_module.AwsWebhookEvent).all()] == ["msg-rls-a"]
+        assert [r.message_id for r in db.query(db_module.AwsWebhookEvent).all()] == [
+            "msg-rls-a"
+        ]
 
         # Persist across commit()
         db.commit()
@@ -278,7 +314,9 @@ def test_rls_isolates_tenants_across_commit_and_rollback(pg_app_session_factory,
         db.rollback()
         _enter_app_role(db, use_set_role)
         assert [r.id for r in db.query(db_module.ActionLog).all()] == ["act-rls-a"]
-        assert [r.message_id for r in db.query(db_module.AwsWebhookEvent).all()] == ["msg-rls-a"]
+        assert [r.message_id for r in db.query(db_module.AwsWebhookEvent).all()] == [
+            "msg-rls-a"
+        ]
 
         # Clearing context revokes visibility again
         db_module.clear_rls_user_context(db)
@@ -316,7 +354,9 @@ def test_security_definer_lookup_functions(pg_app_session_factory, seeded_tenant
         _enter_app_role(db, use_set_role)
         webhook_row = (
             db.execute(
-                text("SELECT user_id, connection_id, topic_arn FROM public.lookup_webhook_token(:h)"),
+                text(
+                    "SELECT user_id, connection_id, topic_arn FROM public.lookup_webhook_token(:h)"
+                ),
                 {"h": "wh-hash-b"},
             )
             .mappings()
@@ -327,13 +367,15 @@ def test_security_definer_lookup_functions(pg_app_session_factory, seeded_tenant
 
         assert (
             db.execute(
-                text("SELECT public.lookup_subscription_owner(:sid)"), {"sid": "sub_rls_a"}
+                text("SELECT public.lookup_subscription_owner(:sid)"),
+                {"sid": "sub_rls_a"},
             ).scalar_one()
             == "rls-tenant-a"
         )
         assert (
             db.execute(
-                text("SELECT public.lookup_paypal_subscription_owner(:sid)"), {"sid": "I-RLS-B"}
+                text("SELECT public.lookup_paypal_subscription_owner(:sid)"),
+                {"sid": "I-RLS-B"},
             ).scalar_one()
             == "rls-tenant-b"
         )

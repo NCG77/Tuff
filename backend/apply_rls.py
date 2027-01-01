@@ -193,18 +193,24 @@ def verify_rls_status() -> int:
         return 1
 
     failures = 0
-    logger.info("Verifying row-level security on %d tenant tables\n", len(TENANT_TABLES))
+    logger.info(
+        "Verifying row-level security on %d tenant tables\n", len(TENANT_TABLES)
+    )
 
     with engine.connect() as conn:
-        role_row = conn.execute(
-            text(
-                """
+        role_row = (
+            conn.execute(
+                text(
+                    """
                 SELECT r.rolname, r.rolsuper, r.rolbypassrls
                 FROM pg_roles r
                 WHERE r.rolname = current_user
                 """
+                )
             )
-        ).mappings().one()
+            .mappings()
+            .one()
+        )
         role_name = role_row["rolname"]
 
         if role_row["rolsuper"]:
@@ -214,23 +220,29 @@ def verify_rls_status() -> int:
             logger.info("  ok      role '%s' is not SUPERUSER", role_name)
 
         if role_row["rolbypassrls"]:
-            logger.error("  FAILED  role '%s' has BYPASSRLS (rolbypassrls = true)", role_name)
+            logger.error(
+                "  FAILED  role '%s' has BYPASSRLS (rolbypassrls = true)", role_name
+            )
             failures += 1
         else:
             logger.info("  ok      role '%s' has rolbypassrls = false", role_name)
 
         for table in TENANT_TABLES:
-            row = conn.execute(
-                text(
-                    """
+            row = (
+                conn.execute(
+                    text(
+                        """
                     SELECT c.relrowsecurity, pg_get_userbyid(c.relowner) AS owner_name
                     FROM pg_class c
                     JOIN pg_namespace n ON n.oid = c.relnamespace
                     WHERE n.nspname = 'public' AND c.relname = :table_name
                     """
-                ),
-                {"table_name": table},
-            ).mappings().first()
+                    ),
+                    {"table_name": table},
+                )
+                .mappings()
+                .first()
+            )
 
             if row is None:
                 logger.error("  FAILED  table public.%s does not exist", table)
@@ -257,7 +269,9 @@ def verify_rls_status() -> int:
                 {"table_name": table, "policy_name": policy_name},
             ).first()
             if not policy_exists:
-                logger.error("  FAILED  public.%s is missing policy '%s'", table, policy_name)
+                logger.error(
+                    "  FAILED  public.%s is missing policy '%s'", table, policy_name
+                )
                 failures += 1
             else:
                 logger.info("  ok      public.%s has policy '%s'", table, policy_name)
@@ -281,7 +295,9 @@ def verify_rls_status() -> int:
     if failures:
         logger.error("RLS verification failed with %d issue(s).", failures)
         return 1
-    logger.info("RLS verification passed: all tenant tables and role checks are enforced.")
+    logger.info(
+        "RLS verification passed: all tenant tables and role checks are enforced."
+    )
     return 0
 
 

@@ -1,6 +1,5 @@
 """Unit tests for backend FastAPI application endpoints, models, and utility functions."""
 
-from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
@@ -9,7 +8,8 @@ import socket
 import sys
 import time
 import uuid
-from unittest.mock import AsyncMock, MagicMock, patch
+from datetime import UTC, datetime, timedelta
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -26,9 +26,9 @@ import app as app_module
 from app import (
     ActionLogRequest,
     AlertConfigRequest,
-    SubscriptionRequest,
     ExecuteRequest,
     ScanRequest,
+    SubscriptionRequest,
     _validate_region,
     app,
     finding_uid,
@@ -40,7 +40,6 @@ from db import (
     InfrastructureLog,
     NotificationChannel,
     PaymentOrder,
-    PaymentWebhookEvent,
     UserSubscription,
     get_db,
 )
@@ -61,7 +60,7 @@ class TestAppHelpers:
         assert formatted == "2026-11-12T12:00:00Z"
 
     def test_format_datetime_aware(self):
-        dt = datetime(2026, 11, 12, 12, 0, 0, tzinfo=timezone.utc)
+        dt = datetime(2026, 11, 12, 12, 0, 0, tzinfo=UTC)
         formatted = format_datetime(dt)
         assert formatted == "2026-11-12T12:00:00Z"
 
@@ -265,7 +264,9 @@ class TestAppEndpoints:
         with pytest.raises(RuntimeError, match="Wildcard"):
             app_module._validate_cors_origins(["*"], is_production=True)
         with pytest.raises(RuntimeError, match="Wildcard"):
-            app_module._validate_cors_origins(["https://tuff.example", "*"], is_production=True)
+            app_module._validate_cors_origins(
+                ["https://tuff.example", "*"], is_production=True
+            )
 
     def test_protected_routes_require_auth(self):
         # Without authorization header, protected endpoints should return 401
@@ -321,7 +322,9 @@ def isolated_api(request):
 @pytest.fixture
 def startup_api(isolated_api):
     with isolated_api["session_cls"]() as db:
-        db.add(UserSubscription(user_id=isolated_api["uid"], subscription_tier="startup"))
+        db.add(
+            UserSubscription(user_id=isolated_api["uid"], subscription_tier="startup")
+        )
         db.commit()
     return isolated_api
 
@@ -342,8 +345,15 @@ def test_restricted_features_require_upgrade(isolated_api, tier):
 
 
 def test_monthly_allowance_resets_and_includes_paid_plans():
-    for tier, limit in (("free", 15), ("indie", 10000), ("pro", 50000), ("agency", 200000)):
-        user = UserSubscription(subscription_tier=tier, ai_used=limit, ai_month="2026-12")
+    for tier, limit in (
+        ("free", 15),
+        ("indie", 10000),
+        ("pro", 50000),
+        ("agency", 200000),
+    ):
+        user = UserSubscription(
+            subscription_tier=tier, ai_used=limit, ai_month="2026-12"
+        )
         assert app_module._monthly_remaining(user, "2026-12") == 0
         assert app_module._monthly_remaining(user, "2027-01") == limit
 
@@ -353,45 +363,81 @@ def test_scan_budget_counts_only_ai_and_preserves_deferred_findings(isolated_api
     client = isolated_api["client"]
     role = "arn:aws:iam::123456789012:role/Audit"
     with isolated_api["session_cls"]() as db:
-        db.add(UserSubscription(user_id=uid, subscription_tier="free", credits=0,
-                                ai_month=app_module.utcnow().strftime("%Y-%m"), ai_used=14))
-        db.add(AwsConnection(user_id=uid, role_arn=role, external_id="test", is_default=True))
+        db.add(
+            UserSubscription(
+                user_id=uid,
+                subscription_tier="free",
+                credits=0,
+                ai_month=app_module.utcnow().strftime("%Y-%m"),
+                ai_used=14,
+            )
+        )
+        db.add(
+            AwsConnection(
+                user_id=uid, role_arn=role, external_id="test", is_default=True
+            )
+        )
         db.commit()
     findings = [
-        {"resource_id": name, "resource_type": "EBS_Volume", "issue": "Unattached Volume",
-         "estimated_monthly_cost": 12, "region": "us-east-1", "metrics": {}}
+        {
+            "resource_id": name,
+            "resource_type": "EBS_Volume",
+            "issue": "Unattached Volume",
+            "estimated_monthly_cost": 12,
+            "region": "us-east-1",
+            "metrics": {},
+        }
         for name in ("vol-aaa", "vol-bbb")
     ]
     with (
         patch("app._scan_region", return_value=findings),
         patch("app._scan_global_resources", return_value=[]),
         patch("app.ai_configured", return_value=True),
-        patch("app.explain_finding", return_value=({"priority": "high"}, 100)) as explain,
+        patch(
+            "app.explain_finding", return_value=({"priority": "high"}, 100)
+        ) as explain,
     ):
         request = {"role_arn": role, "region": "us-east-1"}
         result = client.post("/api/analyze", json=request)
         assert result.status_code == 200, result.text
         assert result.json()["deferred_count"] == 1
         assert client.post("/api/analyze", json=request).status_code == 402
-        assert client.post("/api/analyze", json={**request, "use_ai": False}).status_code == 200
+        assert (
+            client.post("/api/analyze", json={**request, "use_ai": False}).status_code
+            == 200
+        )
         explain.assert_called_once()
     with isolated_api["session_cls"]() as db:
         assert db.query(UserSubscription).one().ai_used == 15
-        assert db.query(InfrastructureLog).filter_by(role_arn=role, findings_count=2).count() == 2
+        assert (
+            db.query(InfrastructureLog)
+            .filter_by(role_arn=role, findings_count=2)
+            .count()
+            == 2
+        )
 
 
 def test_production_rejects_browser_keys_and_unsaved_roles(isolated_api):
     client = isolated_api["client"]
     with patch("app.IS_PRODUCTION", True):
-        response = client.post("/api/analyze", json={
-            "aws_access_key": "example", "aws_secret_key": "example",
-            "use_ai": False, "region": "us-east-1",
-        })
+        response = client.post(
+            "/api/analyze",
+            json={
+                "aws_access_key": "example",
+                "aws_secret_key": "example",
+                "use_ai": False,
+                "region": "us-east-1",
+            },
+        )
         assert response.status_code == 400
-        response = client.post("/api/analyze", json={
-            "role_arn": "arn:aws:iam::123456789012:role/Unregistered",
-            "use_ai": False, "region": "us-east-1",
-        })
+        response = client.post(
+            "/api/analyze",
+            json={
+                "role_arn": "arn:aws:iam::123456789012:role/Unregistered",
+                "use_ai": False,
+                "region": "us-east-1",
+            },
+        )
         assert response.status_code == 403
 
 
@@ -399,24 +445,42 @@ def test_workspace_reports_and_drift_ignore_other_roles_and_failed_scans(startup
     uid = startup_api["uid"]
     role = "arn:aws:iam::123456789012:role/RoleA"
     with startup_api["session_cls"]() as db:
-        db.add(AwsConnection(user_id=uid, role_arn=role, external_id="test", is_default=True))
+        db.add(
+            AwsConnection(
+                user_id=uid, role_arn=role, external_id="test", is_default=True
+            )
+        )
         for scan_id, arn, status in (
-            ("a", role, "completed"), ("b", role + "B", "completed"),
-            ("unknown", None, "completed"), ("failed", role, "failed"),
+            ("a", role, "completed"),
+            ("b", role + "B", "completed"),
+            ("unknown", None, "completed"),
+            ("failed", role, "failed"),
         ):
-            db.add(InfrastructureLog(user_id=uid, role_arn=arn, scan_id=scan_id,
-                                     region="us-east-1", findings=[], status=status))
+            db.add(
+                InfrastructureLog(
+                    user_id=uid,
+                    role_arn=arn,
+                    scan_id=scan_id,
+                    region="us-east-1",
+                    findings=[],
+                    status=status,
+                )
+            )
         db.commit()
     client = startup_api["client"]
     assert client.get("/api/reports/audit").json()["scan_id"] == "a"
     assert client.get("/api/scans/drift").json()["has_comparison"] is False
-    assert client.post("/api/integrations/notifications/digest").json()["scan_id"] == "a"
+    assert (
+        client.post("/api/integrations/notifications/digest").json()["scan_id"] == "a"
+    )
 
 
 class TestAwsOnboardingAndConnections:
     """Test /api/aws/onboarding and /api/aws/connection endpoints."""
 
-    def test_unconfigured_onboarding_skips_invalid_stack(self, isolated_api, monkeypatch):
+    def test_unconfigured_onboarding_skips_invalid_stack(
+        self, isolated_api, monkeypatch
+    ):
         monkeypatch.setenv("TUFF_AWS_ACCOUNT_ID", "000000000000")
         data = isolated_api["client"].get("/api/aws/onboarding").json()
         assert data["external_id"]
@@ -426,13 +490,20 @@ class TestAwsOnboardingAndConnections:
     def test_missing_identity_does_not_save_connection(self, isolated_api):
         tc = isolated_api["client"]
         arn = "arn:aws:iam::123456789012:role/VerifyRole"
-        with patch("app.AWSEngine", side_effect=app_module.NoCredentialsError()) as engine:
-            res = tc.post("/api/aws/connection", json={"role_arn": arn, "region": "all", "verify": True})
+        with patch(
+            "app.AWSEngine", side_effect=app_module.NoCredentialsError()
+        ) as engine:
+            res = tc.post(
+                "/api/aws/connection",
+                json={"role_arn": arn, "region": "all", "verify": True},
+            )
         assert engine.call_args.kwargs["region"] == "us-east-1"
         assert res.status_code == 503
         assert tc.get("/api/aws/onboarding").json()["connections"] == []
 
-    def test_aws_onboarding_generates_and_reuses_external_id(self, isolated_api, monkeypatch):
+    def test_aws_onboarding_generates_and_reuses_external_id(
+        self, isolated_api, monkeypatch
+    ):
         monkeypatch.setenv("TUFF_AWS_ACCOUNT_ID", "123456789012")
         monkeypatch.setenv("TUFF_CFN_TEMPLATE_URL", "https://example.org/template.yaml")
         tc = isolated_api["client"]
@@ -443,7 +514,10 @@ class TestAwsOnboardingAndConnections:
         assert data1["external_id"]
         assert "sts:ExternalId" in data1["cloudformation_template"]
         assert data1["external_id"] in data1["cloudformation_template"]
-        assert data1["onboarding_configured"] and "templateURL=" in data1["quick_create_url"]
+        assert (
+            data1["onboarding_configured"]
+            and "templateURL=" in data1["quick_create_url"]
+        )
         assert data1["connections"] == []
 
         # Second call reuses the placeholder external_id
@@ -489,7 +563,9 @@ class TestAwsOnboardingAndConnections:
         role_arn = "arn:aws:iam::123456789012:role/VerifyRole"
 
         with patch("app.AWSEngine") as mock_engine_cls:
-            mock_engine_cls.side_effect = RuntimeError("AccessDenied on AssumeRole arn:aws:iam::999888777666:user/secret")
+            mock_engine_cls.side_effect = RuntimeError(
+                "AccessDenied on AssumeRole arn:aws:iam::999888777666:user/secret"
+            )
             res = tc.post(
                 "/api/aws/connection",
                 json={"role_arn": role_arn, "region": "us-east-1", "verify": True},
@@ -501,10 +577,15 @@ class TestAwsOnboardingAndConnections:
         assert "AssumeRole" not in detail
         assert "AccessDenied" not in detail
 
-    def test_aws_onboarding_hides_placeholder_account_and_broken_quick_create_url(self, isolated_api):
+    def test_aws_onboarding_hides_placeholder_account_and_broken_quick_create_url(
+        self, isolated_api
+    ):
         tc = isolated_api["client"]
 
-        with patch.dict(os.environ, {"TUFF_CFN_TEMPLATE_URL": "", "TUFF_AWS_ACCOUNT_ID": "000000000000"}):
+        with patch.dict(
+            os.environ,
+            {"TUFF_CFN_TEMPLATE_URL": "", "TUFF_AWS_ACCOUNT_ID": "000000000000"},
+        ):
             res = tc.get("/api/aws/onboarding")
         assert res.status_code == 200
         body = res.json()
@@ -542,7 +623,9 @@ class TestAwsOnboardingAndConnections:
         assert "[REDACTED" in redacted
 
         # Verify NoCredentialsError produces friendly setup copy without botocore class name
-        no_creds_msg = app_module._humanize_aws_error(NoCredentialsError(), action="verify")
+        no_creds_msg = app_module._humanize_aws_error(
+            NoCredentialsError(), action="verify"
+        )
         assert "NoCredentialsError" not in no_creds_msg
         assert "isn't finished being set up" in no_creds_msg
 
@@ -561,7 +644,9 @@ class TestAwsOnboardingAndConnections:
 
         with patch("app._build_aws_engine") as mock_build:
             mock_build.side_effect = NoCredentialsError()
-            res_analyze = tc.post("/api/analyze", json={"region": "all", "use_ai": False})
+            res_analyze = tc.post(
+                "/api/analyze", json={"region": "all", "use_ai": False}
+            )
         assert res_analyze.status_code == 400
         assert "NoCredentialsError" not in res_analyze.json()["detail"]
         assert "isn't finished being set up" in res_analyze.json()["detail"]
@@ -578,11 +663,17 @@ class TestAwsOnboardingAndConnections:
         )
         with patch("app._build_aws_engine") as mock_build:
             mock_engine = MagicMock()
-            mock_engine.generate_least_privilege_policy_from_cloudtrail.side_effect = client_err
+            mock_engine.generate_least_privilege_policy_from_cloudtrail.side_effect = (
+                client_err
+            )
             mock_build.return_value = mock_engine
             res_iam = tc.post(
                 "/api/iam/least-privilege",
-                json={"principal_name": "deploy-bot", "lookback_days": 7, "region": "us-east-1"},
+                json={
+                    "principal_name": "deploy-bot",
+                    "lookback_days": 7,
+                    "region": "us-east-1",
+                },
             )
         assert res_iam.status_code == 502
         iam_detail = res_iam.json()["detail"]
@@ -631,7 +722,9 @@ class TestAwsOnboardingAndConnections:
         assert res_422.status_code == 422
         assert "AKIAIOSFODNN7EXAMPLE" not in res_422.text
 
-    def test_user_sync_and_bootstrap_include_entitlements_and_aws_accounts_count(self, isolated_api):
+    def test_user_sync_and_bootstrap_include_entitlements_and_aws_accounts_count(
+        self, isolated_api
+    ):
         tc = isolated_api["client"]
         uid = isolated_api["uid"]
         SessionCls = isolated_api["session_cls"]
@@ -664,7 +757,14 @@ class TestAwsOnboardingAndConnections:
 
         # Add 1 placeholder (role_arn=None) and 1 connected role, plus upgrade tier to startup
         with SessionCls() as db:
-            db.add(AwsConnection(user_id=uid, external_id="ext-placeholder", role_arn=None, region="us-east-1"))
+            db.add(
+                AwsConnection(
+                    user_id=uid,
+                    external_id="ext-placeholder",
+                    role_arn=None,
+                    region="us-east-1",
+                )
+            )
             db.add(
                 AwsConnection(
                     user_id=uid,
@@ -683,12 +783,16 @@ class TestAwsOnboardingAndConnections:
         assert sync2["entitlements"]["max_aws_accounts"] == 10
         assert sync2["entitlements"]["github_pr"] is True
 
-        boot2 = tc.get("/api/me/bootstrap", params={"include": "profile"}).json()["profile"]
+        boot2 = tc.get("/api/me/bootstrap", params={"include": "profile"}).json()[
+            "profile"
+        ]
         assert boot2["aws_accounts_count"] == 1
         assert boot2["entitlements"]["max_aws_accounts"] == 10
         assert boot2["entitlements"]["audit_reports"] is True
 
-    def test_aws_connection_enforces_tier_account_limit_and_allows_update(self, isolated_api):
+    def test_aws_connection_enforces_tier_account_limit_and_allows_update(
+        self, isolated_api
+    ):
         tc = isolated_api["client"]
         uid = isolated_api["uid"]
         SessionCls = isolated_api["session_cls"]
@@ -699,14 +803,24 @@ class TestAwsOnboardingAndConnections:
         # 1st role succeeds on free tier
         r1 = tc.post(
             "/api/aws/connection",
-            json={"role_arn": role_1, "region": "us-east-1", "account_alias": "acct-1", "verify": False},
+            json={
+                "role_arn": role_1,
+                "region": "us-east-1",
+                "account_alias": "acct-1",
+                "verify": False,
+            },
         )
         assert r1.status_code == 200
 
         # 2nd distinct role blocked with 402 TUFF_ACCOUNT_LIMIT_REACHED on free tier
         r2 = tc.post(
             "/api/aws/connection",
-            json={"role_arn": role_2, "region": "us-west-2", "account_alias": "acct-2", "verify": False},
+            json={
+                "role_arn": role_2,
+                "region": "us-west-2",
+                "account_alias": "acct-2",
+                "verify": False,
+            },
         )
         assert r2.status_code == 402
         assert r2.json()["detail"]["code"] == "TUFF_ACCOUNT_LIMIT_REACHED"
@@ -714,7 +828,12 @@ class TestAwsOnboardingAndConnections:
         # Updating the existing role_arn is still permitted at the limit
         r1_update = tc.post(
             "/api/aws/connection",
-            json={"role_arn": role_1, "region": "eu-west-1", "account_alias": "acct-1-renamed", "verify": False},
+            json={
+                "role_arn": role_1,
+                "region": "eu-west-1",
+                "account_alias": "acct-1-renamed",
+                "verify": False,
+            },
         )
         assert r1_update.status_code == 200
         updated_conn = r1_update.json()["connection"]
@@ -729,12 +848,19 @@ class TestAwsOnboardingAndConnections:
 
         r2_ok = tc.post(
             "/api/aws/connection",
-            json={"role_arn": role_2, "region": "us-west-2", "account_alias": "acct-2", "verify": False},
+            json={
+                "role_arn": role_2,
+                "region": "us-west-2",
+                "account_alias": "acct-2",
+                "verify": False,
+            },
         )
         assert r2_ok.status_code == 200
         assert tc.post("/api/user/sync").json()["aws_accounts_count"] == 2
 
-    def test_aws_connection_set_default_switches_default_and_rejects_other_users(self, isolated_api):
+    def test_aws_connection_set_default_switches_default_and_rejects_other_users(
+        self, isolated_api
+    ):
         tc = isolated_api["client"]
         uid = isolated_api["uid"]
         SessionCls = isolated_api["session_cls"]
@@ -790,7 +916,9 @@ class TestAwsOnboardingAndConnections:
 class TestAnalyzeExecuteAndIamRoutes:
     """Test /api/analyze, /api/execute, and /api/iam/least-privilege."""
 
-    def test_analyze_no_ai_mode_with_role_arn_and_server_external_id(self, isolated_api):
+    def test_analyze_no_ai_mode_with_role_arn_and_server_external_id(
+        self, isolated_api
+    ):
         tc = isolated_api["client"]
         uid = isolated_api["uid"]
         SessionCls = isolated_api["session_cls"]
@@ -824,8 +952,10 @@ class TestAnalyzeExecuteAndIamRoutes:
         mock_engine.scan_public_s3.return_value = []
 
         # Works even when ai_configured() is False because use_ai=False
-        with patch("app.ai_configured", return_value=False), \
-             patch("app.AWSEngine", return_value=mock_engine) as mock_engine_cls:
+        with (
+            patch("app.ai_configured", return_value=False),
+            patch("app.AWSEngine", return_value=mock_engine) as mock_engine_cls,
+        ):
             res = tc.post(
                 "/api/analyze",
                 json={
@@ -870,8 +1000,12 @@ class TestAnalyzeExecuteAndIamRoutes:
             db.commit()
 
         # Destructive action with dry_run=False and live destructive disabled -> 403 with artifacts
-        with patch.object(app_module, "ALLOW_LIVE_DESTRUCTIVE", False), \
-             patch.dict(os.environ, {"TUFF_ALLOW_LIVE_DESTRUCTIVE": "false"}, clear=False):
+        with (
+            patch.object(app_module, "ALLOW_LIVE_DESTRUCTIVE", False),
+            patch.dict(
+                os.environ, {"TUFF_ALLOW_LIVE_DESTRUCTIVE": "false"}, clear=False
+            ),
+        ):
             blocked_res = tc.post(
                 "/api/execute",
                 json={
@@ -886,15 +1020,20 @@ class TestAnalyzeExecuteAndIamRoutes:
         assert blocked_res.status_code == 403
         detail = blocked_res.json()["detail"]
         assert "Live destructive remediation is disabled" in detail["message"]
-        assert "aws ec2 delete-volume --volume-id vol-123456" in detail["artifacts"]["cli_command"]
+        assert (
+            "aws ec2 delete-volume --volume-id vol-123456"
+            in detail["artifacts"]["cli_command"]
+        )
 
         # release_eip is also in DESTRUCTIVE_ACTIONS
         assert "release_eip" in app_module.DESTRUCTIVE_ACTIONS
 
         # dry_run=True succeeds with preflight check and returns deterministic artifacts
         mock_engine = MagicMock(spec=app_module.AWSEngine)
-        with patch.object(app_module, "ALLOW_LIVE_DESTRUCTIVE", False), \
-             patch("app.AWSEngine", return_value=mock_engine):
+        with (
+            patch.object(app_module, "ALLOW_LIVE_DESTRUCTIVE", False),
+            patch("app.AWSEngine", return_value=mock_engine),
+        ):
             dry_res = tc.post(
                 "/api/execute",
                 json={
@@ -980,9 +1119,7 @@ class TestAnalyzeExecuteAndIamRoutes:
             db.commit()
 
         mock_engine = MagicMock(spec=app_module.AWSEngine)
-        mock_engine.revoke_security_group_ingress.return_value = (
-            "Revoked 1 exposed public ingress rule(s) from security group sg-0123456789abcdef0."
-        )
+        mock_engine.revoke_security_group_ingress.return_value = "Revoked 1 exposed public ingress rule(s) from security group sg-0123456789abcdef0."
 
         # Dry run returns deterministic artifacts without mutating AWS
         with patch("app.AWSEngine", return_value=mock_engine):
@@ -998,7 +1135,10 @@ class TestAnalyzeExecuteAndIamRoutes:
             )
         assert dry_res.status_code == 200
         assert dry_res.json()["status"] == "dry_run"
-        assert "revoke-security-group-ingress" in dry_res.json()["artifacts"]["cli_command"]
+        assert (
+            "revoke-security-group-ingress"
+            in dry_res.json()["artifacts"]["cli_command"]
+        )
         mock_engine.revoke_security_group_ingress.assert_not_called()
 
         # Live execution without confirmation_token is rejected with 400
@@ -1046,7 +1186,9 @@ class TestAnalyzeExecuteAndIamRoutes:
         assert live_body["status"] == "success"
         assert "sg-0123456789abcdef0" in live_body["message"]
         assert "revoke-security-group-ingress" in live_body["artifacts"]["cli_command"]
-        mock_engine.revoke_security_group_ingress.assert_called_once_with("sg-0123456789abcdef0")
+        mock_engine.revoke_security_group_ingress.assert_called_once_with(
+            "sg-0123456789abcdef0"
+        )
 
         # Replaying the same single-use token is rejected with 400
         replay_res = tc.post(
@@ -1062,7 +1204,9 @@ class TestAnalyzeExecuteAndIamRoutes:
         )
         assert replay_res.status_code == 400
 
-    def test_execute_rejects_cross_connection_and_switched_default_token_replay(self, isolated_api):
+    def test_execute_rejects_cross_connection_and_switched_default_token_replay(
+        self, isolated_api
+    ):
         tc = isolated_api["client"]
         uid = isolated_api["uid"]
         SessionCls = isolated_api["session_cls"]
@@ -1090,7 +1234,9 @@ class TestAnalyzeExecuteAndIamRoutes:
             prod_id = prod_conn.id
 
         mock_engine = MagicMock(spec=app_module.AWSEngine)
-        mock_engine.set_log_group_retention.return_value = "Updated log retention to 30 days."
+        mock_engine.set_log_group_retention.return_value = (
+            "Updated log retention to 30 days."
+        )
 
         # 1. Confirm against staging role, attempt replay against prod role -> 400, no AWS mutation.
         with patch("app.AWSEngine", return_value=mock_engine):
@@ -1151,7 +1297,9 @@ class TestAnalyzeExecuteAndIamRoutes:
         default_token = default_confirm.json()["confirmation_token"]
 
         with SessionCls() as db:
-            db.query(AwsConnection).filter_by(id=staging_id).update({"is_default": False})
+            db.query(AwsConnection).filter_by(id=staging_id).update(
+                {"is_default": False}
+            )
             db.query(AwsConnection).filter_by(id=prod_id).update({"is_default": True})
             db.commit()
 
@@ -1178,18 +1326,27 @@ def gateway(monkeypatch):
     monkeypatch.setenv("RAZORPAY_WEBHOOK_SECRET", "test_webhook")
     client.plan.create = MagicMock(return_value={"id": "plan_1"})
     client.subscription.create = MagicMock(return_value={"id": "sub_1"})
-    client.subscription.fetch = MagicMock(return_value={
-        "id": "sub_1", "plan_id": "plan_1", "quantity": 1, "status": "created", "paid_count": 0,
-    })
+    client.subscription.fetch = MagicMock(
+        return_value={
+            "id": "sub_1",
+            "plan_id": "plan_1",
+            "quantity": 1,
+            "status": "created",
+            "paid_count": 0,
+        }
+    )
     client.subscription.cancel = MagicMock(return_value={"status": "active"})
     return client
 
 
-@pytest.mark.parametrize("tier,inr", [
-    ("indie", (99900, 999900)),
-    ("startup", (299900, 2999900)),
-    ("agency", (799900, 7999900)),
-])
+@pytest.mark.parametrize(
+    "tier,inr",
+    [
+        ("indie", (99900, 999900)),
+        ("startup", (299900, 2999900)),
+        ("agency", (799900, 7999900)),
+    ],
+)
 @pytest.mark.parametrize("cycle", ["monthly", "yearly"])
 def test_checkout_prices(isolated_api, gateway, tier, inr, cycle):
     tc = isolated_api["client"]
@@ -1202,39 +1359,68 @@ def test_checkout_prices(isolated_api, gateway, tier, inr, cycle):
     assert plan["period"] == cycle and plan["interval"] == 1
     assert plan["item"]["currency"] == "INR"
     assert plan["item"]["amount"] == inr[cycle == "yearly"]
-    assert gateway.subscription.create.call_args.args[0]["total_count"] == (120 if cycle == "monthly" else 10)
+    assert gateway.subscription.create.call_args.args[0]["total_count"] == (
+        120 if cycle == "monthly" else 10
+    )
 
 
 @pytest.mark.parametrize("stage", ["plan", "subscription"])
-def test_rejected_checkout_currency_is_not_retried_or_converted(isolated_api, gateway, stage):
-    getattr(gateway, stage).create.side_effect = app_module.razorpay.errors.BadRequestError(
+def test_rejected_checkout_currency_is_not_retried_or_converted(
+    isolated_api, gateway, stage
+):
+    getattr(
+        gateway, stage
+    ).create.side_effect = app_module.razorpay.errors.BadRequestError(
         "Currency provided is not supported"
     )
     tc = isolated_api["client"]
-    res = tc.post("/api/subscriptions", json={"tier": "indie", "plan": "monthly", "currency": "INR"})
+    res = tc.post(
+        "/api/subscriptions",
+        json={"tier": "indie", "plan": "monthly", "currency": "INR"},
+    )
     assert res.status_code == 422
     assert res.json()["detail"]["code"] == "TUFF_SUBSCRIPTION_CURRENCY_UNAVAILABLE"
     assert res.json()["detail"]["currency"] == "INR"
     gateway.plan.create.assert_called_once()
-    assert gateway.subscription.create.call_count == (1 if stage == "subscription" else 0)
+    assert gateway.subscription.create.call_count == (
+        1 if stage == "subscription" else 0
+    )
     assert tc.get("/api/subscriptions").json()["status"] is None
 
 
-@pytest.mark.parametrize("cycle,unit,price,grant", [
-    ("monthly", "MONTH", "19.00", 25000), ("yearly", "YEAR", "190.00", 300000),
-])
-def test_paypal_checkout_renewals_and_cancellation(isolated_api, gateway, monkeypatch, cycle, unit, price, grant):
+@pytest.mark.parametrize(
+    "cycle,unit,price,grant",
+    [
+        ("monthly", "MONTH", "19.00", 25000),
+        ("yearly", "YEAR", "190.00", 300000),
+    ],
+)
+def test_paypal_checkout_renewals_and_cancellation(
+    isolated_api, gateway, monkeypatch, cycle, unit, price, grant
+):
     monkeypatch.setenv("PAYPAL_MODE", "sandbox")
     monkeypatch.setenv("PAYPAL_WEBHOOK_ID", "WH-TEST-123456")
     monkeypatch.delenv("PAYPAL_PRODUCT_ID", raising=False)
     monkeypatch.setenv(f"PAYPAL_PLAN_INDIE_{cycle.upper()}", "P-INDIE")
     monkeypatch.setattr(app_module, "_configured_origins", ["https://tuff.example"])
-    approval = "https://www.sandbox.paypal.com/webapps/billing/subscriptions?ba_token=example"
+    approval = (
+        "https://www.sandbox.paypal.com/webapps/billing/subscriptions?ba_token=example"
+    )
     sub = {"id": "I-DEMO", "plan_id": "P-INDIE", "status": "APPROVAL_PENDING"}
-    plan = {"id": "P-INDIE", "status": "ACTIVE", "billing_cycles": [
-        {"tenure_type": "REGULAR", "total_cycles": 0, "frequency": {"interval_unit": unit, "interval_count": 1},
-         "pricing_scheme": {"fixed_price": {"currency_code": "USD", "value": price}}},
-    ]}
+    plan = {
+        "id": "P-INDIE",
+        "status": "ACTIVE",
+        "billing_cycles": [
+            {
+                "tenure_type": "REGULAR",
+                "total_cycles": 0,
+                "frequency": {"interval_unit": unit, "interval_count": 1},
+                "pricing_scheme": {
+                    "fixed_price": {"currency_code": "USD", "value": price}
+                },
+            },
+        ],
+    }
     verified = False
 
     def request(paypal, method, path, *, body=None, request_id=None):
@@ -1244,7 +1430,9 @@ def test_paypal_checkout_renewals_and_cancellation(isolated_api, gateway, monkey
             return plan
         if path == "/v1/billing/subscriptions":
             assert method == "POST" and request_id and body["plan_id"] == "P-INDIE"
-            assert body["application_context"]["return_url"].startswith("https://tuff.example/")
+            assert body["application_context"]["return_url"].startswith(
+                "https://tuff.example/"
+            )
             return {**sub, "links": [{"rel": "approve", "href": approval}]}
         if path.endswith("/cancel"):
             sub["status"] = "CANCELLED"
@@ -1264,25 +1452,47 @@ def test_paypal_checkout_renewals_and_cancellation(isolated_api, gateway, monkey
         assert response.json() == {"provider": "paypal", "approval_url": approval}
     assert tc.post("/api/subscriptions", json={"currency": "INR"}).status_code == 409
     gateway.subscription.create.assert_not_called()
-    headers = {f"paypal-{field}": "test" for field in
-               ("auth-algo", "cert-url", "transmission-id", "transmission-sig", "transmission-time")}
+    headers = {
+        f"paypal-{field}": "test"
+        for field in (
+            "auth-algo",
+            "cert-url",
+            "transmission-id",
+            "transmission-sig",
+            "transmission-time",
+        )
+    }
     sub["status"] = "ACTIVE"
-    event = {"event_type": "PAYMENT.SALE.COMPLETED", "resource": {
-        "id": "sale-1", "billing_agreement_id": "I-DEMO",
-        "amount": {"total": price, "currency": "USD"}, "create_time": datetime.now(timezone.utc).isoformat(),
-    }}
-    assert tc.post("/api/webhooks/paypal", json=event, headers=headers).status_code == 401
+    event = {
+        "event_type": "PAYMENT.SALE.COMPLETED",
+        "resource": {
+            "id": "sale-1",
+            "billing_agreement_id": "I-DEMO",
+            "amount": {"total": price, "currency": "USD"},
+            "create_time": datetime.now(UTC).isoformat(),
+        },
+    }
+    assert (
+        tc.post("/api/webhooks/paypal", json=event, headers=headers).status_code == 401
+    )
     assert not tc.get("/api/subscriptions").json()["has_access"]
     verified = True
     event["resource"]["amount"]["currency"] = "EUR"
-    assert tc.post("/api/webhooks/paypal", json=event, headers=headers).status_code == 422
+    assert (
+        tc.post("/api/webhooks/paypal", json=event, headers=headers).status_code == 422
+    )
     assert not tc.get("/api/subscriptions").json()["has_access"]
     event["resource"]["amount"]["currency"] = "USD"
     for _ in range(2):
-        assert tc.post("/api/webhooks/paypal", json=event, headers=headers).status_code == 200
+        assert (
+            tc.post("/api/webhooks/paypal", json=event, headers=headers).status_code
+            == 200
+        )
     assert tc.post("/api/user/sync").json()["credits"] == 1000 + grant
     event["resource"]["id"] = "sale-2"
-    assert tc.post("/api/webhooks/paypal", json=event, headers=headers).status_code == 200
+    assert (
+        tc.post("/api/webhooks/paypal", json=event, headers=headers).status_code == 200
+    )
     assert tc.post("/api/user/sync").json()["credits"] == 1000 + 2 * grant
     cancelled = tc.post("/api/subscriptions/cancel").json()
     assert cancelled["status"] == "cancelled"
@@ -1290,7 +1500,9 @@ def test_paypal_checkout_renewals_and_cancellation(isolated_api, gateway, monkey
 
 
 @pytest.mark.parametrize("existing", [False, True])
-def test_paypal_provisions_expected_plan_and_reuses_it(isolated_api, monkeypatch, existing):
+def test_paypal_provisions_expected_plan_and_reuses_it(
+    isolated_api, monkeypatch, existing
+):
     monkeypatch.setenv("PAYPAL_PRODUCT_ID", "tuff-cloud")
     monkeypatch.setenv("PAYPAL_MODE", "sandbox")
     monkeypatch.setattr(app_module, "_configured_origins", ["https://tuff.example"])
@@ -1298,12 +1510,20 @@ def test_paypal_provisions_expected_plan_and_reuses_it(isolated_api, monkeypatch
     created = []
     if existing:
         plans["P-EXISTING"] = {
-            "id": "P-EXISTING", "product_id": "tuff-cloud", "name": "Tuff Startup Yearly", "status": "ACTIVE",
-            "billing_cycles": [{
-                "tenure_type": "REGULAR", "total_cycles": 0,
-                "frequency": {"interval_unit": "YEAR", "interval_count": 1},
-                "pricing_scheme": {"fixed_price": {"currency_code": "USD", "value": "490.00"}},
-            }],
+            "id": "P-EXISTING",
+            "product_id": "tuff-cloud",
+            "name": "Tuff Startup Yearly",
+            "status": "ACTIVE",
+            "billing_cycles": [
+                {
+                    "tenure_type": "REGULAR",
+                    "total_cycles": 0,
+                    "frequency": {"interval_unit": "YEAR", "interval_count": 1},
+                    "pricing_scheme": {
+                        "fixed_price": {"currency_code": "USD", "value": "490.00"}
+                    },
+                }
+            ],
         }
     listed = []
 
@@ -1317,11 +1537,17 @@ def test_paypal_provisions_expected_plan_and_reuses_it(isolated_api, monkeypatch
         if method == "POST" and path == "/v1/billing/plans":
             assert body["product_id"] == "tuff-cloud" and body["status"] == "ACTIVE"
             assert body["payment_preferences"]["auto_bill_outstanding"] is False
-            assert body["billing_cycles"] == [{
-                "tenure_type": "REGULAR", "total_cycles": 0, "sequence": 1,
-                "frequency": {"interval_unit": "YEAR", "interval_count": 1},
-                "pricing_scheme": {"fixed_price": {"currency_code": "USD", "value": "490.00"}},
-            }]
+            assert body["billing_cycles"] == [
+                {
+                    "tenure_type": "REGULAR",
+                    "total_cycles": 0,
+                    "sequence": 1,
+                    "frequency": {"interval_unit": "YEAR", "interval_count": 1},
+                    "pricing_scheme": {
+                        "fixed_price": {"currency_code": "USD", "value": "490.00"}
+                    },
+                }
+            ]
             assert request_id and request_id not in created
             created.append(request_id)
             plan_id = f"P-NEW{len(created)}"
@@ -1329,14 +1555,22 @@ def test_paypal_provisions_expected_plan_and_reuses_it(isolated_api, monkeypatch
             return {"id": plan_id}
         assert method == "POST" and path == "/v1/billing/subscriptions"
         assert body["plan_id"] == ("P-EXISTING" if existing else "P-NEW1")
-        return {"id": "I-STARTUP", "links": [
-            {"rel": "approve", "href": "https://www.sandbox.paypal.com/checkout"},
-        ]}
+        return {
+            "id": "I-STARTUP",
+            "links": [
+                {"rel": "approve", "href": "https://www.sandbox.paypal.com/checkout"},
+            ],
+        }
 
     monkeypatch.setattr(app_module.PayPalBilling, "request", request)
-    response = isolated_api["client"].post("/api/subscriptions", json={
-        "currency": "USD", "tier": "startup", "plan": "yearly",
-    })
+    response = isolated_api["client"].post(
+        "/api/subscriptions",
+        json={
+            "currency": "USD",
+            "tier": "startup",
+            "plan": "yearly",
+        },
+    )
     assert response.status_code == 200 and response.json()["provider"] == "paypal"
     assert len(created) == (0 if existing else 1)
     paypal = app_module.PayPalBilling()
@@ -1355,12 +1589,17 @@ def test_recurring_subscription(isolated_api, gateway):
     tc = isolated_api["client"]
     assert tc.post("/api/subscriptions", json={"currency": "INR"}).status_code == 200
     verify = "/api/user/verify-payment"
-    payload = {"razorpay_subscription_id": "sub_other", "razorpay_payment_id": "pay_1",
-               "razorpay_signature": "invalid"}
+    payload = {
+        "razorpay_subscription_id": "sub_other",
+        "razorpay_payment_id": "pay_1",
+        "razorpay_signature": "invalid",
+    }
     assert tc.post(verify, json=payload).status_code == 404
     payload["razorpay_subscription_id"] = "sub_1"
     assert tc.post(verify, json=payload).status_code == 400
-    payload["razorpay_signature"] = hmac.new(b"test_secret", b"pay_1|sub_1", hashlib.sha256).hexdigest()
+    payload["razorpay_signature"] = hmac.new(
+        b"test_secret", b"pay_1|sub_1", hashlib.sha256
+    ).hexdigest()
     assert tc.post(verify, json=payload).status_code == 202
     sub = gateway.subscription.fetch.return_value
     sub.update(status="active", paid_count=1, current_end=int(time.time()) + 86400)
@@ -1368,33 +1607,52 @@ def test_recurring_subscription(isolated_api, gateway):
         assert tc.post(verify, json=payload).json()["credits"] == 26000
     assert tc.post("/api/subscriptions", json={}).status_code == 409
     sub.update(paid_count=2, current_end=int(time.time()) + 2 * 86400)
-    body = json.dumps({"event": "subscription.charged", "payload": {
-        "subscription": {"entity": {"id": "sub_1"}}}}).encode()
+    body = json.dumps(
+        {
+            "event": "subscription.charged",
+            "payload": {"subscription": {"entity": {"id": "sub_1"}}},
+        }
+    ).encode()
     sig = hmac.new(b"test_webhook", body, hashlib.sha256).hexdigest()
-    for event, expected in [("evt1", "processed"), ("evt1", "duplicate"), ("evt2", "processed")]:
-        result = tc.post("/api/webhooks/razorpay", content=body, headers={
-            "x-razorpay-signature": sig, "x-razorpay-event-id": event})
+    for event, expected in [
+        ("evt1", "processed"),
+        ("evt1", "duplicate"),
+        ("evt2", "processed"),
+    ]:
+        result = tc.post(
+            "/api/webhooks/razorpay",
+            content=body,
+            headers={"x-razorpay-signature": sig, "x-razorpay-event-id": event},
+        )
         assert result.json()["status"] == expected
     assert tc.post("/api/user/sync").json()["credits"] == 51000
     assert tc.post("/api/subscriptions/cancel").json()["cancel_requested"]
-    gateway.subscription.cancel.assert_called_once_with("sub_1", {"cancel_at_cycle_end": True}, timeout=10)
+    gateway.subscription.cancel.assert_called_once_with(
+        "sub_1", {"cancel_at_cycle_end": True}, timeout=10
+    )
     sub.update(status="cancelled")
     assert tc.get("/api/subscriptions").json()["status"] == "cancelled"
     assert tc.post("/api/user/sync").json()["tier"] == "indie"
     with isolated_api["session_cls"]() as db:
-        db.get(UserSubscription, isolated_api["uid"]).paid_until = datetime.now(timezone.utc) - timedelta(days=1)
+        db.get(UserSubscription, isolated_api["uid"]).paid_until = datetime.now(
+            UTC
+        ) - timedelta(days=1)
         db.commit()
     assert tc.post("/api/user/sync").json()["tier"] == "free"
 
 
 class TestPaymentWebhooksIdempotency:
-    def test_razorpay_webhook_processes_once_and_deduplicates_replay(self, isolated_api):
+    def test_razorpay_webhook_processes_once_and_deduplicates_replay(
+        self, isolated_api
+    ):
         tc = isolated_api["client"]
         uid = isolated_api["uid"]
         SessionCls = isolated_api["session_cls"]
 
         with SessionCls() as db:
-            db.add(UserSubscription(user_id=uid, subscription_tier="free", credits=1000))
+            db.add(
+                UserSubscription(user_id=uid, subscription_tier="free", credits=1000)
+            )
             db.add(
                 PaymentOrder(
                     order_id="order_rzp_123",
@@ -1409,22 +1667,26 @@ class TestPaymentWebhooksIdempotency:
 
         secret = "rzp_webhook_secret_test"
         event_id = "evt_rzp_unique_001"
-        payload_bytes = json.dumps({
-            "event": "payment.captured",
-            "payload": {
-                "payment": {
-                    "entity": {
-                        "id": "pay_rzp_999",
-                        "amount": 99900,
-                        "currency": "INR",
-                        "order_id": "order_rzp_123",
-                        "notes": {"user_id": uid, "tier": "indie"},
+        payload_bytes = json.dumps(
+            {
+                "event": "payment.captured",
+                "payload": {
+                    "payment": {
+                        "entity": {
+                            "id": "pay_rzp_999",
+                            "amount": 99900,
+                            "currency": "INR",
+                            "order_id": "order_rzp_123",
+                            "notes": {"user_id": uid, "tier": "indie"},
+                        }
                     }
-                }
-            },
-        }).encode("utf-8")
+                },
+            }
+        ).encode("utf-8")
 
-        sig = hmac.new(secret.encode("utf-8"), payload_bytes, hashlib.sha256).hexdigest()
+        sig = hmac.new(
+            secret.encode("utf-8"), payload_bytes, hashlib.sha256
+        ).hexdigest()
         headers = {
             "x-razorpay-signature": sig,
             "x-razorpay-event-id": event_id,
@@ -1439,11 +1701,15 @@ class TestPaymentWebhooksIdempotency:
             )
             assert bad_res.status_code == 401
 
-            res1 = tc.post("/api/webhooks/razorpay", content=payload_bytes, headers=headers)
+            res1 = tc.post(
+                "/api/webhooks/razorpay", content=payload_bytes, headers=headers
+            )
             assert res1.status_code == 200
             assert res1.json()["status"] == "processed"
 
-            res2 = tc.post("/api/webhooks/razorpay", content=payload_bytes, headers=headers)
+            res2 = tc.post(
+                "/api/webhooks/razorpay", content=payload_bytes, headers=headers
+            )
             assert res2.status_code == 200
             assert res2.json()["status"] == "duplicate"
 
@@ -1455,13 +1721,17 @@ class TestPaymentWebhooksIdempotency:
             # Granted exactly once: 1000 + 25,000 indie monthly
             assert sub.credits == 26_000
 
-    def test_razorpay_webhook_rejects_placeholder_secret_and_amount_mismatch(self, isolated_api):
+    def test_razorpay_webhook_rejects_placeholder_secret_and_amount_mismatch(
+        self, isolated_api
+    ):
         tc = isolated_api["client"]
         uid = isolated_api["uid"]
         SessionCls = isolated_api["session_cls"]
 
         with SessionCls() as db:
-            db.add(UserSubscription(user_id=uid, subscription_tier="free", credits=1000))
+            db.add(
+                UserSubscription(user_id=uid, subscription_tier="free", credits=1000)
+            )
             db.add(
                 PaymentOrder(
                     order_id="order_rzp_underpaid",
@@ -1474,28 +1744,34 @@ class TestPaymentWebhooksIdempotency:
             )
             db.commit()
 
-        payload_bytes = json.dumps({
-            "event": "payment.captured",
-            "payload": {
-                "payment": {
-                    "entity": {
-                        "id": "pay_rzp_low",
-                        "order_id": "order_rzp_underpaid",
-                        "amount": 100,
-                        "currency": "INR",
-                        "notes": {"user_id": uid, "tier": "indie"},
+        payload_bytes = json.dumps(
+            {
+                "event": "payment.captured",
+                "payload": {
+                    "payment": {
+                        "entity": {
+                            "id": "pay_rzp_low",
+                            "order_id": "order_rzp_underpaid",
+                            "amount": 100,
+                            "currency": "INR",
+                            "notes": {"user_id": uid, "tier": "indie"},
+                        }
                     }
-                }
-            },
-        }).encode("utf-8")
+                },
+            }
+        ).encode("utf-8")
 
         # Placeholder webhook secret must fail closed with 503.
-        with patch.dict(os.environ, {"RAZORPAY_WEBHOOK_SECRET": "your_razorpay_webhook_secret"}):
+        with patch.dict(
+            os.environ, {"RAZORPAY_WEBHOOK_SECRET": "your_razorpay_webhook_secret"}
+        ):
             res_placeholder = tc.post("/api/webhooks/razorpay", content=payload_bytes)
         assert res_placeholder.status_code == 503
 
         secret = "rzp_live_wh_secret_real"
-        sig = hmac.new(secret.encode("utf-8"), payload_bytes, hashlib.sha256).hexdigest()
+        sig = hmac.new(
+            secret.encode("utf-8"), payload_bytes, hashlib.sha256
+        ).hexdigest()
         with patch.dict(os.environ, {"RAZORPAY_WEBHOOK_SECRET": secret}):
             res_low = tc.post(
                 "/api/webhooks/razorpay",
@@ -1511,7 +1787,9 @@ class TestPaymentWebhooksIdempotency:
 
         with SessionCls() as db:
             sub = db.query(UserSubscription).filter_by(user_id=uid).first()
-            order = db.query(PaymentOrder).filter_by(order_id="order_rzp_underpaid").first()
+            order = (
+                db.query(PaymentOrder).filter_by(order_id="order_rzp_underpaid").first()
+            )
             assert order.status == "created"
             assert sub.subscription_tier == "free"
             assert sub.credits == 1000
@@ -1522,7 +1800,9 @@ class TestPaymentWebhooksIdempotency:
         SessionCls = isolated_api["session_cls"]
 
         with SessionCls() as db:
-            db.add(UserSubscription(user_id=uid, subscription_tier="free", credits=1000))
+            db.add(
+                UserSubscription(user_id=uid, subscription_tier="free", credits=1000)
+            )
             db.add(
                 PaymentOrder(
                     order_id="order_rzp_verify_1",
@@ -1542,8 +1822,10 @@ class TestPaymentWebhooksIdempotency:
             "currency": "USD",
             "status": "captured",
         }
-        with patch.object(app_module, "PAYMENTS_ENABLED", True), \
-             patch.object(app_module, "razorpay_client", mock_rzp):
+        with (
+            patch.object(app_module, "PAYMENTS_ENABLED", True),
+            patch.object(app_module, "razorpay_client", mock_rzp),
+        ):
             res_currency = tc.post(
                 "/api/user/verify-payment",
                 json={
@@ -1560,8 +1842,10 @@ class TestPaymentWebhooksIdempotency:
             "currency": "INR",
             "status": "failed",
         }
-        with patch.object(app_module, "PAYMENTS_ENABLED", True), \
-             patch.object(app_module, "razorpay_client", mock_rzp):
+        with (
+            patch.object(app_module, "PAYMENTS_ENABLED", True),
+            patch.object(app_module, "razorpay_client", mock_rzp),
+        ):
             res_status = tc.post(
                 "/api/user/verify-payment",
                 json={
@@ -1573,12 +1857,18 @@ class TestPaymentWebhooksIdempotency:
         assert res_status.status_code == 400
 
         mock_rzp.payment.fetch.side_effect = TimeoutError()
-        with patch.object(app_module, "PAYMENTS_ENABLED", True), patch.object(app_module, "razorpay_client", mock_rzp):
-            unavailable = tc.post("/api/user/verify-payment", json={
-                "razorpay_order_id": "order_rzp_verify_1",
-                "razorpay_payment_id": "pay_123",
-                "razorpay_signature": "sig_123",
-            })
+        with (
+            patch.object(app_module, "PAYMENTS_ENABLED", True),
+            patch.object(app_module, "razorpay_client", mock_rzp),
+        ):
+            unavailable = tc.post(
+                "/api/user/verify-payment",
+                json={
+                    "razorpay_order_id": "order_rzp_verify_1",
+                    "razorpay_payment_id": "pay_123",
+                    "razorpay_signature": "sig_123",
+                },
+            )
         assert unavailable.status_code == 502
         with SessionCls() as db:
             assert db.get(PaymentOrder, "order_rzp_verify_1").status == "created"
@@ -1665,7 +1955,9 @@ class TestNotificationsGitHubAndAuditReports:
         assert "SECRET9999" not in channel_data["webhook_url_preview"]
         assert "9999" in channel_data["webhook_url_preview"]
 
-        with patch("app.safe_post_json", return_value=MagicMock(status_code=200)) as mock_post:
+        with patch(
+            "app.safe_post_json", return_value=MagicMock(status_code=200)
+        ) as mock_post:
             digest_res = tc.post("/api/integrations/notifications/digest")
 
         assert digest_res.status_code == 200
@@ -1705,33 +1997,42 @@ class TestNotificationsGitHubAndAuditReports:
         assert r2.status_code == 400
 
         # Non-.tf/.hcl and URL-encoded query chars rejected
-        assert tc.post(
-            "/api/integrations/github/pr",
-            json={
-                "repo": "acme/infra",
-                "file_path": "infra/main.py",
-                "terraform_diff": "resource {}",
-                "github_token": "ghp_test",
-            },
-        ).status_code == 400
-        assert tc.post(
-            "/api/integrations/github/pr",
-            json={
-                "repo": "acme/infra",
-                "file_path": "infra/main%2e.tf",
-                "terraform_diff": "resource {}",
-                "github_token": "ghp_test",
-            },
-        ).status_code == 400
-        assert tc.post(
-            "/api/integrations/github/pr",
-            json={
-                "repo": "acme/..",
-                "file_path": "infra/main.tf",
-                "terraform_diff": "resource {}",
-                "github_token": "ghp_test",
-            },
-        ).status_code == 400
+        assert (
+            tc.post(
+                "/api/integrations/github/pr",
+                json={
+                    "repo": "acme/infra",
+                    "file_path": "infra/main.py",
+                    "terraform_diff": "resource {}",
+                    "github_token": "ghp_test",
+                },
+            ).status_code
+            == 400
+        )
+        assert (
+            tc.post(
+                "/api/integrations/github/pr",
+                json={
+                    "repo": "acme/infra",
+                    "file_path": "infra/main%2e.tf",
+                    "terraform_diff": "resource {}",
+                    "github_token": "ghp_test",
+                },
+            ).status_code
+            == 400
+        )
+        assert (
+            tc.post(
+                "/api/integrations/github/pr",
+                json={
+                    "repo": "acme/..",
+                    "file_path": "infra/main.tf",
+                    "terraform_diff": "resource {}",
+                    "github_token": "ghp_test",
+                },
+            ).status_code
+            == 400
+        )
 
         # Empty diff rejected
         r3 = tc.post(
@@ -1760,7 +2061,9 @@ class TestNotificationsGitHubAndAuditReports:
         # Happy path writes proposal under .tuff/remediations/<slug>.md (never mutates .tf directly)
         mock_gh = MagicMock()
         mock_gh.get.side_effect = [
-            MagicMock(status_code=200, json=lambda: {"object": {"sha": "base_sha_123"}}),
+            MagicMock(
+                status_code=200, json=lambda: {"object": {"sha": "base_sha_123"}}
+            ),
             MagicMock(status_code=404),
             MagicMock(status_code=404),
         ]
@@ -1805,7 +2108,10 @@ class TestNotificationsGitHubAndAuditReports:
         assert "cleanup.tf" not in put_url
         # Dynamic backtick fence is longer than the embedded ``` sequence
         import base64 as _b64
-        decoded_md = _b64.b64decode(mock_gh.put.call_args.kwargs["json"]["content"]).decode("utf-8")
+
+        decoded_md = _b64.b64decode(
+            mock_gh.put.call_args.kwargs["json"]["content"]
+        ).decode("utf-8")
         assert "````diff" in decoded_md
 
     def test_audit_report_html_escapes_untrusted_fields(self, isolated_api):
@@ -1823,7 +2129,7 @@ class TestNotificationsGitHubAndAuditReports:
                     findings=[
                         {
                             "id": '<script>alert("id")</script>',
-                            "res_type": '<img src=x onerror=alert(1)>',
+                            "res_type": "<img src=x onerror=alert(1)>",
                             "issue": "Public <B>Bucket</b> | pipe\nnewline",
                             "severity": "critical",
                             "cost": 0.0,
@@ -1843,7 +2149,10 @@ class TestNotificationsGitHubAndAuditReports:
         )
         assert res.status_code == 200
         assert "text/html" in res.headers["content-type"]
-        assert res.headers["content-security-policy"] == "default-src 'none'; style-src 'unsafe-inline'"
+        assert (
+            res.headers["content-security-policy"]
+            == "default-src 'none'; style-src 'unsafe-inline'"
+        )
         assert "attachment" in res.headers["content-disposition"]
         body = res.text
 
@@ -1885,8 +2194,18 @@ class TestNotificationsGitHubAndAuditReports:
                     user_id=uid,
                     region="us-east-1",
                     findings=[
-                        {"id": "i-old", "res_type": "EC2", "issue": "Idle Instance", "save": 50.0},
-                        {"id": "vol-kept", "res_type": "EBS_Volume", "issue": "Unattached Volume", "save": 20.0},
+                        {
+                            "id": "i-old",
+                            "res_type": "EC2",
+                            "issue": "Idle Instance",
+                            "save": 50.0,
+                        },
+                        {
+                            "id": "vol-kept",
+                            "res_type": "EBS_Volume",
+                            "issue": "Unattached Volume",
+                            "save": 20.0,
+                        },
                     ],
                     findings_count=2,
                     timestamp=t0,
@@ -1923,9 +2242,24 @@ class TestNotificationsGitHubAndAuditReports:
                     user_id=uid,
                     region="us-east-1",
                     findings=[
-                        {"id": "vol-kept", "res_type": "EBS_Volume", "issue": "Unattached Volume", "save": 20.0},
-                        {"id": "sg-open", "res_type": "security_group", "issue": "Open Security Group Ingress", "save": 0.0},
-                        {"id": "nat-new", "res_type": "nat_gateway", "issue": "Idle NAT Gateway", "save": 32.40},
+                        {
+                            "id": "vol-kept",
+                            "res_type": "EBS_Volume",
+                            "issue": "Unattached Volume",
+                            "save": 20.0,
+                        },
+                        {
+                            "id": "sg-open",
+                            "res_type": "security_group",
+                            "issue": "Open Security Group Ingress",
+                            "save": 0.0,
+                        },
+                        {
+                            "id": "nat-new",
+                            "res_type": "nat_gateway",
+                            "issue": "Idle NAT Gateway",
+                            "save": 32.40,
+                        },
                     ],
                     findings_count=3,
                     timestamp=t0 + timedelta(hours=2),
@@ -1949,7 +2283,9 @@ class TestNotificationsGitHubAndAuditReports:
         assert {f["id"] for f in drift["new_findings"]} == {"sg-open", "nat-new"}
         assert [f["id"] for f in drift["resolved_findings"]] == ["i-old"]
 
-    def test_notification_digest_includes_drift_summary_when_has_comparison_true(self, startup_api):
+    def test_notification_digest_includes_drift_summary_when_has_comparison_true(
+        self, startup_api
+    ):
         isolated_api = startup_api
         tc = isolated_api["client"]
         uid = isolated_api["uid"]
@@ -1957,39 +2293,55 @@ class TestNotificationsGitHubAndAuditReports:
 
         t0 = datetime(2026, 12, 1, 10, 0, 0)
         with SessionCls() as db:
-            db.add_all([
-                InfrastructureLog(
-                    scan_id="scan-digest-prev",
-                    user_id=uid,
-                    region="us-east-1",
-                    findings=[
-                        {"id": "i-resolved", "res_type": "EC2", "issue": "Idle Instance", "severity": "medium", "save": 40.0}
-                    ],
-                    findings_count=1,
-                    timestamp=t0,
-                    status="completed",
-                ),
-                InfrastructureLog(
-                    scan_id="scan-digest-curr",
-                    user_id=uid,
-                    region="us-east-1",
-                    findings=[
-                        {"id": "sg-new", "res_type": "security_group", "issue": "Open Security Group Ingress", "severity": "critical", "save": 0.0},
-                    ],
-                    findings_count=1,
-                    timestamp=t0 + timedelta(hours=1),
-                    status="completed",
-                ),
-                NotificationChannel(
-                    user_id=uid,
-                    channel_type="slack",
-                    webhook_url="https://hooks.slack.com/services/T00/B00/DRIFT",
-                    enabled=True,
-                ),
-            ])
+            db.add_all(
+                [
+                    InfrastructureLog(
+                        scan_id="scan-digest-prev",
+                        user_id=uid,
+                        region="us-east-1",
+                        findings=[
+                            {
+                                "id": "i-resolved",
+                                "res_type": "EC2",
+                                "issue": "Idle Instance",
+                                "severity": "medium",
+                                "save": 40.0,
+                            }
+                        ],
+                        findings_count=1,
+                        timestamp=t0,
+                        status="completed",
+                    ),
+                    InfrastructureLog(
+                        scan_id="scan-digest-curr",
+                        user_id=uid,
+                        region="us-east-1",
+                        findings=[
+                            {
+                                "id": "sg-new",
+                                "res_type": "security_group",
+                                "issue": "Open Security Group Ingress",
+                                "severity": "critical",
+                                "save": 0.0,
+                            },
+                        ],
+                        findings_count=1,
+                        timestamp=t0 + timedelta(hours=1),
+                        status="completed",
+                    ),
+                    NotificationChannel(
+                        user_id=uid,
+                        channel_type="slack",
+                        webhook_url="https://hooks.slack.com/services/T00/B00/DRIFT",
+                        enabled=True,
+                    ),
+                ]
+            )
             db.commit()
 
-        with patch("app.safe_post_json", return_value=MagicMock(status_code=200)) as mock_post:
+        with patch(
+            "app.safe_post_json", return_value=MagicMock(status_code=200)
+        ) as mock_post:
             res = tc.post("/api/integrations/notifications/digest")
 
         assert res.status_code == 200
@@ -2063,7 +2415,10 @@ class TestNotificationsGitHubAndAuditReports:
 
         html_res = tc.get(
             "/api/reports/audit",
-            params={"format": "html", "account_alias": '<script>alert("alias")</script>'},
+            params={
+                "format": "html",
+                "account_alias": '<script>alert("alias")</script>',
+            },
         )
         assert html_res.status_code == 200
         assert "<script>" not in html_res.text
@@ -2085,7 +2440,11 @@ def test_scheduled_scan_requires_paid_role_and_uses_no_ai(isolated_api):
         with pytest.raises(ValueError, match="default AWS role"):
             run_scheduled_scan(db, uid)
         role = "arn:aws:iam::123456789012:role/Scheduled"
-        db.add(AwsConnection(user_id=uid, role_arn=role, external_id="timer", is_default=True))
+        db.add(
+            AwsConnection(
+                user_id=uid, role_arn=role, external_id="timer", is_default=True
+            )
+        )
         db.commit()
         mock_engine = MagicMock()
         mock_engine.execute_full_scan.return_value = []
@@ -2093,7 +2452,10 @@ def test_scheduled_scan_requires_paid_role_and_uses_no_ai(isolated_api):
         mock_engine.scan_s3_hardening.return_value = []
         with patch("scan_runner.AWSEngine", return_value=mock_engine):
             scan_id = run_scheduled_scan(db, uid, send_digest=True)
-        assert db.query(InfrastructureLog).filter_by(scan_id=scan_id).one().role_arn == role
+        assert (
+            db.query(InfrastructureLog).filter_by(scan_id=scan_id).one().role_arn
+            == role
+        )
         assert not user.ai_used
 
 
@@ -2107,20 +2469,32 @@ class TestWave2LaunchFeatures:
         role = "arn:aws:iam::123456789012:role/WebhookRole"
 
         with SessionCls() as db:
-            conn = AwsConnection(user_id=uid, role_arn=role, external_id="ext-wh", is_default=True)
+            conn = AwsConnection(
+                user_id=uid, role_arn=role, external_id="ext-wh", is_default=True
+            )
             db.add(conn)
-            db.add(InfrastructureLog(
-                scan_id="scan-wh-1",
-                user_id=uid,
-                role_arn=role,
-                region="us-east-1",
-                findings=[
-                    {"id": "nat-999", "res_type": "nat_gateway", "issue": "Idle NAT Gateway"},
-                    {"id": "eipalloc-111", "res_type": "elastic_ip", "issue": "Unattached EIP"},
-                ],
-                findings_count=2,
-                status="completed",
-            ))
+            db.add(
+                InfrastructureLog(
+                    scan_id="scan-wh-1",
+                    user_id=uid,
+                    role_arn=role,
+                    region="us-east-1",
+                    findings=[
+                        {
+                            "id": "nat-999",
+                            "res_type": "nat_gateway",
+                            "issue": "Idle NAT Gateway",
+                        },
+                        {
+                            "id": "eipalloc-111",
+                            "res_type": "elastic_ip",
+                            "issue": "Unattached EIP",
+                        },
+                    ],
+                    findings_count=2,
+                    status="completed",
+                )
+            )
             db.commit()
             conn_id = conn.id
 
@@ -2132,27 +2506,37 @@ class TestWave2LaunchFeatures:
 
         # Missing / invalid token rejected
         assert tc.post("/api/webhooks/aws", json={}).status_code == 401
-        assert tc.post("/api/webhooks/aws", json={}, headers={"X-Tuff-Webhook-Token": "wrong"}).status_code == 401
+        assert (
+            tc.post(
+                "/api/webhooks/aws", json={}, headers={"X-Tuff-Webhook-Token": "wrong"}
+            ).status_code
+            == 401
+        )
 
         evt_payload = {
             "Type": "Notification",
             "MessageId": "sns-msg-001",
             "TopicArn": "arn:aws:sns:us-east-1:123456789012:tuff-events",
-            "Message": json.dumps({
-                "detail": {
-                    "eventName": "DeleteNatGateway",
-                    "requestParameters": {"natGatewayId": "nat-999"},
+            "Message": json.dumps(
+                {
+                    "detail": {
+                        "eventName": "DeleteNatGateway",
+                        "requestParameters": {"natGatewayId": "nat-999"},
+                    }
                 }
-            }),
+            ),
         }
 
         # Bad SNS signature rejected
         with patch("app.verify_sns_message", return_value=False):
-            assert tc.post(
-                "/api/webhooks/aws",
-                json=evt_payload,
-                headers={"X-Tuff-Webhook-Token": raw_token},
-            ).status_code == 401
+            assert (
+                tc.post(
+                    "/api/webhooks/aws",
+                    json=evt_payload,
+                    headers={"X-Tuff-Webhook-Token": raw_token},
+                ).status_code
+                == 401
+            )
 
         # Valid signed notification pins TopicArn and prunes DeleteNatGateway
         with patch("app.verify_sns_message", return_value=True):
@@ -2176,7 +2560,11 @@ class TestWave2LaunchFeatures:
             # Different TopicArn rejected with 403
             r_bad_topic = tc.post(
                 "/api/webhooks/aws",
-                json={**evt_payload, "MessageId": "sns-msg-002", "TopicArn": "arn:aws:sns:us-east-1:999999999999:evil"},
+                json={
+                    **evt_payload,
+                    "MessageId": "sns-msg-002",
+                    "TopicArn": "arn:aws:sns:us-east-1:999999999999:evil",
+                },
                 headers={"X-Tuff-Webhook-Token": raw_token},
             )
             assert r_bad_topic.status_code == 403
@@ -2188,12 +2576,14 @@ class TestWave2LaunchFeatures:
                     "Type": "Notification",
                     "MessageId": "sns-msg-003",
                     "TopicArn": "arn:aws:sns:us-east-1:123456789012:tuff-events",
-                    "Message": json.dumps({
-                        "detail": {
-                            "eventName": "ReleaseAddress",
-                            "requestParameters": {"allocationId": "eipalloc-111"},
+                    "Message": json.dumps(
+                        {
+                            "detail": {
+                                "eventName": "ReleaseAddress",
+                                "requestParameters": {"allocationId": "eipalloc-111"},
+                            }
                         }
-                    }),
+                    ),
                 },
                 headers={"X-Tuff-Webhook-Token": raw_token},
             )
@@ -2214,40 +2604,65 @@ class TestWave2LaunchFeatures:
         with pytest.raises(ValueError, match="Unknown billing cycle"):
             app_module._parse_order_plan("indie:decade")
 
-    def test_legacy_order_bad_sig_does_not_mutate_and_clears_paid_until(self, isolated_api, gateway):
+    def test_legacy_order_bad_sig_does_not_mutate_and_clears_paid_until(
+        self, isolated_api, gateway
+    ):
         tc = isolated_api["client"]
         uid = isolated_api["uid"]
         SessionCls = isolated_api["session_cls"]
         with SessionCls() as db:
-            db.add(UserSubscription(
-                user_id=uid, subscription_tier="free",
-                paid_until=datetime(2020, 1, 1), credits=1000,
-            ))
-            db.add(PaymentOrder(
-                order_id="order_legacy_1", user_id=uid, plan="indie:monthly",
-                amount=99900, currency="INR", status="created",
-            ))
+            db.add(
+                UserSubscription(
+                    user_id=uid,
+                    subscription_tier="free",
+                    paid_until=datetime(2020, 1, 1),
+                    credits=1000,
+                )
+            )
+            db.add(
+                PaymentOrder(
+                    order_id="order_legacy_1",
+                    user_id=uid,
+                    plan="indie:monthly",
+                    amount=99900,
+                    currency="INR",
+                    status="created",
+                )
+            )
             db.commit()
 
         with patch.object(app_module, "PAYMENTS_ENABLED", True):
-            bad = tc.post("/api/user/verify-payment", json={
-                "razorpay_order_id": "order_legacy_1",
-                "razorpay_payment_id": "pay_bad",
-                "razorpay_signature": "bad_sig",
-            })
+            bad = tc.post(
+                "/api/user/verify-payment",
+                json={
+                    "razorpay_order_id": "order_legacy_1",
+                    "razorpay_payment_id": "pay_bad",
+                    "razorpay_signature": "bad_sig",
+                },
+            )
             assert bad.status_code == 400
             with SessionCls() as db:
                 assert db.get(PaymentOrder, "order_legacy_1").status == "created"
 
-            valid_sig = hmac.new(b"test_secret", b"order_legacy_1|pay_ok", hashlib.sha256).hexdigest()
-            gateway.payment.fetch = MagicMock(return_value={
-                "amount": 99900, "order_id": "order_legacy_1", "currency": "INR", "status": "captured",
-            })
-            ok = tc.post("/api/user/verify-payment", json={
-                "razorpay_order_id": "order_legacy_1",
-                "razorpay_payment_id": "pay_ok",
-                "razorpay_signature": valid_sig,
-            })
+            valid_sig = hmac.new(
+                b"test_secret", b"order_legacy_1|pay_ok", hashlib.sha256
+            ).hexdigest()
+            gateway.payment.fetch = MagicMock(
+                return_value={
+                    "amount": 99900,
+                    "order_id": "order_legacy_1",
+                    "currency": "INR",
+                    "status": "captured",
+                }
+            )
+            ok = tc.post(
+                "/api/user/verify-payment",
+                json={
+                    "razorpay_order_id": "order_legacy_1",
+                    "razorpay_payment_id": "pay_ok",
+                    "razorpay_signature": valid_sig,
+                },
+            )
             assert ok.status_code == 200
             assert ok.json()["tier"] == "indie"
             with SessionCls() as db:
@@ -2261,7 +2676,11 @@ class TestWave2LaunchFeatures:
         SessionCls = startup_api["session_cls"]
         role = "arn:aws:iam::123456789012:role/ScaleRole"
         with SessionCls() as db:
-            db.add(AwsConnection(user_id=uid, role_arn=role, external_id="ext-sc", is_default=True))
+            db.add(
+                AwsConnection(
+                    user_id=uid, role_arn=role, external_id="ext-sc", is_default=True
+                )
+            )
             db.commit()
 
         mock_engine = MagicMock(spec=app_module.AWSEngine)
@@ -2269,18 +2688,31 @@ class TestWave2LaunchFeatures:
         mock_engine.client.return_value = mock_ec2
 
         with patch("app.AWSEngine", return_value=mock_engine):
-            conf = tc.post("/api/execute/confirm", json={
-                "role_arn": role, "region": "us-east-1", "resource_id": "i-scale1",
-                "action_type": "scale_instance", "target_type": "t3.micro",
-            })
+            conf = tc.post(
+                "/api/execute/confirm",
+                json={
+                    "role_arn": role,
+                    "region": "us-east-1",
+                    "resource_id": "i-scale1",
+                    "action_type": "scale_instance",
+                    "target_type": "t3.micro",
+                },
+            )
             assert conf.status_code == 200
             tok = conf.json()["confirmation_token"]
 
-            start_res = tc.post("/api/execute", json={
-                "role_arn": role, "region": "us-east-1", "resource_id": "i-scale1",
-                "action_type": "scale_instance", "target_type": "t3.micro",
-                "dry_run": False, "confirmation_token": tok,
-            })
+            start_res = tc.post(
+                "/api/execute",
+                json={
+                    "role_arn": role,
+                    "region": "us-east-1",
+                    "resource_id": "i-scale1",
+                    "action_type": "scale_instance",
+                    "target_type": "t3.micro",
+                    "dry_run": False,
+                    "confirmation_token": tok,
+                },
+            )
             assert start_res.status_code == 202
             job_id = start_res.json()["job_id"]
             assert start_res.json()["status"] == "stopping"
@@ -2306,16 +2738,30 @@ class TestWave2LaunchFeatures:
         uid = isolated_api["uid"]
         SessionCls = isolated_api["session_cls"]
         with SessionCls() as db:
-            db.add(UserSubscription(
-                user_id=uid, subscription_tier="indie", billing_tier="indie",
-                billing_status="active", paid_until=app_module.utcnow() + timedelta(days=20),
-            ))
+            db.add(
+                UserSubscription(
+                    user_id=uid,
+                    subscription_tier="indie",
+                    billing_tier="indie",
+                    billing_status="active",
+                    paid_until=app_module.utcnow() + timedelta(days=20),
+                )
+            )
             db.commit()
 
         # Downgrade/same tier rejected
-        assert tc.post("/api/subscriptions/upgrade", json={"tier": "indie", "plan": "monthly", "currency": "INR"}).status_code == 400
+        assert (
+            tc.post(
+                "/api/subscriptions/upgrade",
+                json={"tier": "indie", "plan": "monthly", "currency": "INR"},
+            ).status_code
+            == 400
+        )
 
-        up = tc.post("/api/subscriptions/upgrade", json={"tier": "startup", "plan": "monthly", "currency": "INR"})
+        up = tc.post(
+            "/api/subscriptions/upgrade",
+            json={"tier": "startup", "plan": "monthly", "currency": "INR"},
+        )
         assert up.status_code == 200
         body = up.json()
         assert body["requires_confirmation"] is True
@@ -2326,14 +2772,21 @@ class TestWave2LaunchFeatures:
             sub = db.get(UserSubscription, uid)
             assert sub.effective_tier == "indie"  # Unchanged until paid!
 
-    def test_notifications_email_encrypted_and_alert_validation(self, startup_api, monkeypatch):
+    def test_notifications_email_encrypted_and_alert_validation(
+        self, startup_api, monkeypatch
+    ):
         tc = startup_api["client"]
-        monkeypatch.setenv("TUFF_SECRET_ENCRYPTION_KEY", "a-super-strong-test-key-32-chars!!")
-        res = tc.post("/api/integrations/notifications", json={
-            "channel_type": "email",
-            "webhook_url": "alerts@example.com",
-            "enabled": True,
-        })
+        monkeypatch.setenv(
+            "TUFF_SECRET_ENCRYPTION_KEY", "a-super-strong-test-key-32-chars!!"
+        )
+        res = tc.post(
+            "/api/integrations/notifications",
+            json={
+                "channel_type": "email",
+                "webhook_url": "alerts@example.com",
+                "enabled": True,
+            },
+        )
         assert res.status_code == 200
         ch = res.json()["channel"]
         assert "webhook_url" not in ch
@@ -2356,24 +2809,55 @@ class TestWave2LaunchFeatures:
             db.commit()
 
         assert tc.get("/api/portfolio/summary").status_code == 402
-        assert tc.get("/api/reports/audit", params={"brand_name": "Acme Corp"}).status_code == 402
+        assert (
+            tc.get("/api/reports/audit", params={"brand_name": "Acme Corp"}).status_code
+            == 402
+        )
 
         with SessionCls() as db:
             db.get(UserSubscription, uid).subscription_tier = "agency"
             role1 = "arn:aws:iam::111111111111:role/A1"
             role2 = "arn:aws:iam::222222222222:role/A2"
-            db.add_all([
-                AwsConnection(user_id=uid, role_arn=role1, external_id="ea1", account_alias="prod", is_default=True),
-                AwsConnection(user_id=uid, role_arn=role2, external_id="ea2", account_alias="staging", is_default=False),
-                InfrastructureLog(
-                    scan_id="ps1", user_id=uid, role_arn=role1, region="us-east-1", status="completed",
-                    findings=[{"id": "sg-1", "severity": "critical", "cost": 0, "save": 0}], findings_count=1,
-                ),
-                InfrastructureLog(
-                    scan_id="ps2", user_id=uid, role_arn=role2, region="us-west-2", status="completed",
-                    findings=[{"id": "vol-1", "severity": "high", "cost": 20, "save": 20}], findings_count=1,
-                ),
-            ])
+            db.add_all(
+                [
+                    AwsConnection(
+                        user_id=uid,
+                        role_arn=role1,
+                        external_id="ea1",
+                        account_alias="prod",
+                        is_default=True,
+                    ),
+                    AwsConnection(
+                        user_id=uid,
+                        role_arn=role2,
+                        external_id="ea2",
+                        account_alias="staging",
+                        is_default=False,
+                    ),
+                    InfrastructureLog(
+                        scan_id="ps1",
+                        user_id=uid,
+                        role_arn=role1,
+                        region="us-east-1",
+                        status="completed",
+                        findings=[
+                            {"id": "sg-1", "severity": "critical", "cost": 0, "save": 0}
+                        ],
+                        findings_count=1,
+                    ),
+                    InfrastructureLog(
+                        scan_id="ps2",
+                        user_id=uid,
+                        role_arn=role2,
+                        region="us-west-2",
+                        status="completed",
+                        findings=[
+                            {"id": "vol-1", "severity": "high", "cost": 20, "save": 20}
+                        ],
+                        findings_count=1,
+                    ),
+                ]
+            )
             db.commit()
 
         summary = tc.get("/api/portfolio/summary").json()
@@ -2383,13 +2867,27 @@ class TestWave2LaunchFeatures:
         assert summary["total_monthly_savings"] == 20.0
 
         # Non-HTTPS logo_url rejected
-        assert tc.get("/api/reports/audit", params={"logo_url": "http://evil.example/logo.png"}).status_code == 400
+        assert (
+            tc.get(
+                "/api/reports/audit",
+                params={"logo_url": "http://evil.example/logo.png"},
+            ).status_code
+            == 400
+        )
         # Valid agency white-label succeeds
-        wl = tc.get("/api/reports/audit", params={"brand_name": "Acme FinOps", "logo_url": "https://cdn.acme.example/logo.png"})
+        wl = tc.get(
+            "/api/reports/audit",
+            params={
+                "brand_name": "Acme FinOps",
+                "logo_url": "https://cdn.acme.example/logo.png",
+            },
+        )
         assert wl.status_code == 200
         assert wl.json()["brand_name"] == "Acme FinOps"
 
-    def test_schedules_and_internal_trigger_and_onboarding_terraform(self, isolated_api, monkeypatch):
+    def test_schedules_and_internal_trigger_and_onboarding_terraform(
+        self, isolated_api, monkeypatch
+    ):
         tc = isolated_api["client"]
         uid = isolated_api["uid"]
         SessionCls = isolated_api["session_cls"]
@@ -2406,14 +2904,25 @@ class TestWave2LaunchFeatures:
 
         with SessionCls() as db:
             db.get(UserSubscription, uid).subscription_tier = "indie"
-            conn = AwsConnection(user_id=uid, role_arn="arn:aws:iam::123456789012:role/Sched", external_id="es", is_default=True)
+            conn = AwsConnection(
+                user_id=uid,
+                role_arn="arn:aws:iam::123456789012:role/Sched",
+                external_id="es",
+                is_default=True,
+            )
             db.add(conn)
             db.commit()
             conn_id = conn.id
 
-        created = tc.post("/api/schedules", json={
-            "connection_id": conn_id, "cadence": "daily", "regions": ["us-east-1"], "send_digest": True,
-        })
+        created = tc.post(
+            "/api/schedules",
+            json={
+                "connection_id": conn_id,
+                "cadence": "daily",
+                "regions": ["us-east-1"],
+                "send_digest": True,
+            },
+        )
         assert created.status_code == 200
         sched_id = created.json()["schedule"]["id"]
         assert len(tc.get("/api/schedules").json()["schedules"]) == 1
@@ -2421,24 +2930,41 @@ class TestWave2LaunchFeatures:
 
         # Internal cron trigger requires admin secret
         assert tc.post("/api/internal/scheduled-scans/run").status_code == 401
-        with patch("scheduled_scan.run_all_eligible_scans", return_value={"status": "ok", "succeeded": 0, "failed": 0, "skipped": 0}):
-            ok = tc.post("/api/internal/scheduled-scans/run", headers={"X-Tuff-Admin-Secret": "super-admin-secret-value"})
+        with patch(
+            "scheduled_scan.run_all_eligible_scans",
+            return_value={"status": "ok", "succeeded": 0, "failed": 0, "skipped": 0},
+        ):
+            ok = tc.post(
+                "/api/internal/scheduled-scans/run",
+                headers={"X-Tuff-Admin-Secret": "super-admin-secret-value"},
+            )
             assert ok.status_code == 200
 
     def test_humanize_quota_fallback_and_action_log_snooze(self, isolated_api):
         tc = isolated_api["client"]
         with patch("app.ai_configured", return_value=False):
-            res = tc.post("/api/humanize", json={
-                "explanation": "Idle EC2.", "business_impact": "Wastes $30/mo.", "recommended_action": "Stop it.",
-            })
+            res = tc.post(
+                "/api/humanize",
+                json={
+                    "explanation": "Idle EC2.",
+                    "business_impact": "Wastes $30/mo.",
+                    "recommended_action": "Stop it.",
+                },
+            )
             assert res.status_code == 200
             assert res.json()["fallback"] is True
             assert "Idle EC2." in res.json()["humanized_text"]
 
-        snooze = tc.post("/api/action-logs", json={
-            "resource_id": "vol-snooze", "action": "Dismissed", "resource_type": "EBS_Volume",
-            "reason": "Temporary migration", "expires_at": "2027-01-01T00:00:00Z",
-        })
+        snooze = tc.post(
+            "/api/action-logs",
+            json={
+                "resource_id": "vol-snooze",
+                "action": "Dismissed",
+                "resource_type": "EBS_Volume",
+                "reason": "Temporary migration",
+                "expires_at": "2027-01-01T00:00:00Z",
+            },
+        )
         assert snooze.status_code == 200
         logs = tc.get("/api/action-logs").json()["logs"]
         assert logs[0]["reason"] == "Temporary migration"
@@ -2446,46 +2972,49 @@ class TestWave2LaunchFeatures:
 
     def test_infrastructure_logs_omits_findings_column_from_sql(self, isolated_api):
         import re
+
         from sqlalchemy import event
 
         tc = isolated_api["client"]
         uid = isolated_api["uid"]
         SessionCls = isolated_api["session_cls"]
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        now = datetime.now(UTC).replace(tzinfo=None)
 
         with SessionCls() as db:
             eng = db.get_bind()
-            db.add_all([
-                InfrastructureLog(
-                    scan_id="hist-old",
-                    user_id=uid,
-                    region="us-east-1",
-                    status="completed",
-                    findings=[{"id": "i-1", "explanation": "x" * 1000}],
-                    findings_count=1,
-                    timestamp=now - timedelta(hours=2),
-                    error_message=None,
-                ),
-                InfrastructureLog(
-                    scan_id="hist-new",
-                    user_id=uid,
-                    region="us-west-2",
-                    status="partial",
-                    findings=[{"id": "i-2", "explanation": "y" * 1000}],
-                    findings_count=2,
-                    timestamp=now - timedelta(hours=1),
-                    error_message="partial timeout",
-                ),
-                InfrastructureLog(
-                    scan_id="hist-other-user",
-                    user_id="someone-else",
-                    region="eu-west-1",
-                    status="completed",
-                    findings=[{"id": "i-3"}],
-                    findings_count=1,
-                    timestamp=now,
-                ),
-            ])
+            db.add_all(
+                [
+                    InfrastructureLog(
+                        scan_id="hist-old",
+                        user_id=uid,
+                        region="us-east-1",
+                        status="completed",
+                        findings=[{"id": "i-1", "explanation": "x" * 1000}],
+                        findings_count=1,
+                        timestamp=now - timedelta(hours=2),
+                        error_message=None,
+                    ),
+                    InfrastructureLog(
+                        scan_id="hist-new",
+                        user_id=uid,
+                        region="us-west-2",
+                        status="partial",
+                        findings=[{"id": "i-2", "explanation": "y" * 1000}],
+                        findings_count=2,
+                        timestamp=now - timedelta(hours=1),
+                        error_message="partial timeout",
+                    ),
+                    InfrastructureLog(
+                        scan_id="hist-other-user",
+                        user_id="someone-else",
+                        region="eu-west-1",
+                        status="completed",
+                        findings=[{"id": "i-3"}],
+                        findings_count=1,
+                        timestamp=now,
+                    ),
+                ]
+            )
             db.commit()
 
         executed_sql = []
@@ -2520,7 +3049,7 @@ class TestWave2LaunchFeatures:
         tc = isolated_api["client"]
         uid = isolated_api["uid"]
         SessionCls = isolated_api["session_cls"]
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        now = datetime.now(UTC).replace(tzinfo=None)
 
         roles = [f"arn:aws:iam::11111111110{i}:role/Role{i}" for i in range(1, 6)]
         with SessionCls() as db:
@@ -2538,88 +3067,125 @@ class TestWave2LaunchFeatures:
                     )
                 )
             # Account 1: older completed, newer partial with edge-case findings, newest failed (ignored)
-            db.add_all([
-                InfrastructureLog(
-                    scan_id="a1-old",
-                    user_id=uid,
-                    role_arn=roles[0],
-                    region="us-east-1",
-                    status="completed",
-                    findings=[{"id": "old", "severity": "critical", "cost": 999, "save": 999}],
-                    findings_count=1,
-                    timestamp=now - timedelta(hours=3),
-                ),
-                InfrastructureLog(
-                    scan_id="a1-win",
-                    user_id=uid,
-                    role_arn=roles[0],
-                    region="us-east-1",
-                    status="partial",
-                    findings=[
-                        {"id": "f1", "severity": "  CrItIcAl ", "cost": 10.556, "save": None},
-                        {"id": "f2", "severity": None, "cost": None, "save": "4.25"},
-                        "non-object-string",
-                        123,
-                        None,
-                    ],
-                    findings_count=5,
-                    timestamp=now - timedelta(hours=2),
-                ),
-                InfrastructureLog(
-                    scan_id="a1-failed",
-                    user_id=uid,
-                    role_arn=roles[0],
-                    region="us-east-1",
-                    status="failed",
-                    findings=[{"id": "bad", "severity": "critical", "cost": 500, "save": 500}],
-                    findings_count=1,
-                    timestamp=now - timedelta(hours=1),
-                ),
-                # Account 2: same timestamp tie-breaker should pick higher id
-                InfrastructureLog(
-                    scan_id="a2-first",
-                    user_id=uid,
-                    role_arn=roles[1],
-                    region="us-east-1",
-                    status="completed",
-                    findings=[{"id": "t1", "severity": "low", "cost": 1, "save": 1}],
-                    findings_count=1,
-                    timestamp=now - timedelta(hours=1),
-                ),
-                InfrastructureLog(
-                    scan_id="a2-second",
-                    user_id=uid,
-                    role_arn=roles[1],
-                    region="us-east-1",
-                    status="completed",
-                    findings=[{"id": "t2", "severity": "CRITICAL", "cost": 30, "save": 15}],
-                    findings_count=1,
-                    timestamp=now - timedelta(hours=1),
-                ),
-                # Account 3: empty findings array preserves scan metadata with zero totals
-                InfrastructureLog(
-                    scan_id="a3-empty",
-                    user_id=uid,
-                    role_arn=roles[2],
-                    region="us-east-1",
-                    status="completed",
-                    findings=[],
-                    findings_count=0,
-                    timestamp=now - timedelta(hours=1),
-                ),
-                # Account 4: only failed scan -> None metadata and zero totals
-                InfrastructureLog(
-                    scan_id="a4-failed",
-                    user_id=uid,
-                    role_arn=roles[3],
-                    region="us-east-1",
-                    status="failed",
-                    findings=[{"id": "x", "severity": "critical", "cost": 100, "save": 100}],
-                    findings_count=1,
-                    timestamp=now - timedelta(hours=1),
-                ),
-                # Account 5: no scans at all
-            ])
+            db.add_all(
+                [
+                    InfrastructureLog(
+                        scan_id="a1-old",
+                        user_id=uid,
+                        role_arn=roles[0],
+                        region="us-east-1",
+                        status="completed",
+                        findings=[
+                            {
+                                "id": "old",
+                                "severity": "critical",
+                                "cost": 999,
+                                "save": 999,
+                            }
+                        ],
+                        findings_count=1,
+                        timestamp=now - timedelta(hours=3),
+                    ),
+                    InfrastructureLog(
+                        scan_id="a1-win",
+                        user_id=uid,
+                        role_arn=roles[0],
+                        region="us-east-1",
+                        status="partial",
+                        findings=[
+                            {
+                                "id": "f1",
+                                "severity": "  CrItIcAl ",
+                                "cost": 10.556,
+                                "save": None,
+                            },
+                            {
+                                "id": "f2",
+                                "severity": None,
+                                "cost": None,
+                                "save": "4.25",
+                            },
+                            "non-object-string",
+                            123,
+                            None,
+                        ],
+                        findings_count=5,
+                        timestamp=now - timedelta(hours=2),
+                    ),
+                    InfrastructureLog(
+                        scan_id="a1-failed",
+                        user_id=uid,
+                        role_arn=roles[0],
+                        region="us-east-1",
+                        status="failed",
+                        findings=[
+                            {
+                                "id": "bad",
+                                "severity": "critical",
+                                "cost": 500,
+                                "save": 500,
+                            }
+                        ],
+                        findings_count=1,
+                        timestamp=now - timedelta(hours=1),
+                    ),
+                    # Account 2: same timestamp tie-breaker should pick higher id
+                    InfrastructureLog(
+                        scan_id="a2-first",
+                        user_id=uid,
+                        role_arn=roles[1],
+                        region="us-east-1",
+                        status="completed",
+                        findings=[
+                            {"id": "t1", "severity": "low", "cost": 1, "save": 1}
+                        ],
+                        findings_count=1,
+                        timestamp=now - timedelta(hours=1),
+                    ),
+                    InfrastructureLog(
+                        scan_id="a2-second",
+                        user_id=uid,
+                        role_arn=roles[1],
+                        region="us-east-1",
+                        status="completed",
+                        findings=[
+                            {"id": "t2", "severity": "CRITICAL", "cost": 30, "save": 15}
+                        ],
+                        findings_count=1,
+                        timestamp=now - timedelta(hours=1),
+                    ),
+                    # Account 3: empty findings array preserves scan metadata with zero totals
+                    InfrastructureLog(
+                        scan_id="a3-empty",
+                        user_id=uid,
+                        role_arn=roles[2],
+                        region="us-east-1",
+                        status="completed",
+                        findings=[],
+                        findings_count=0,
+                        timestamp=now - timedelta(hours=1),
+                    ),
+                    # Account 4: only failed scan -> None metadata and zero totals
+                    InfrastructureLog(
+                        scan_id="a4-failed",
+                        user_id=uid,
+                        role_arn=roles[3],
+                        region="us-east-1",
+                        status="failed",
+                        findings=[
+                            {
+                                "id": "x",
+                                "severity": "critical",
+                                "cost": 100,
+                                "save": 100,
+                            }
+                        ],
+                        findings_count=1,
+                        timestamp=now - timedelta(hours=1),
+                    ),
+                    # Account 5: no scans at all
+                ]
+            )
             db.commit()
 
         executed_sql = []
@@ -2674,7 +3240,9 @@ class TestWave2LaunchFeatures:
         infra_queries = [q for q in executed_sql if "infrastructure_logs" in q.lower()]
         assert len(infra_queries) == 1
 
-    def test_portfolio_summary_empty_connections_skips_infrastructure_logs_query(self, isolated_api):
+    def test_portfolio_summary_empty_connections_skips_infrastructure_logs_query(
+        self, isolated_api
+    ):
         from sqlalchemy import event
 
         tc = isolated_api["client"]
@@ -2707,9 +3275,13 @@ class TestWave2LaunchFeatures:
         assert body["accounts"] == []
         assert not any("infrastructure_logs" in q.lower() for q in executed_sql)
 
-    def test_postgres_portfolio_rollup_sql_compiles_without_returning_findings_blob(self):
+    def test_postgres_portfolio_rollup_sql_compiles_without_returning_findings_blob(
+        self,
+    ):
         import re
+
         from sqlalchemy.dialects import postgresql
+
         from app import _POSTGRES_PORTFOLIO_ROLLUP_SQL
 
         compiled = str(
@@ -2721,6 +3293,7 @@ class TestWave2LaunchFeatures:
         assert "json_typeof" in lowered
         outer_select = lowered.split("from latest l")[0].rsplit("select", 1)[-1]
         assert re.search(r"\bl\.findings\b", outer_select) is None
+
 
 class TestBootstrapHydration:
     def test_bootstrap_backwards_compatibility_and_validation(self, isolated_api):
@@ -2746,7 +3319,9 @@ class TestBootstrapHydration:
         bad_res = tc.get("/api/me/bootstrap", params={"include": "profile,bogus"})
         assert bad_res.status_code == 400
 
-    def test_bootstrap_free_tier_zero_one_and_two_scans_returns_null_drift(self, isolated_api):
+    def test_bootstrap_free_tier_zero_one_and_two_scans_returns_null_drift(
+        self, isolated_api
+    ):
         tc = isolated_api["client"]
         uid = isolated_api["uid"]
         SessionCls = isolated_api["session_cls"]
@@ -2773,26 +3348,28 @@ class TestBootstrapHydration:
         # 1 partial scan + 1 newer failed scan -> latest_scan returns partial scan, drift stays None
         t0 = datetime(2026, 12, 1, 10, 0, 0)
         with SessionCls() as db:
-            db.add_all([
-                InfrastructureLog(
-                    scan_id="free-scan-1",
-                    user_id=uid,
-                    region="us-east-1",
-                    findings=[{"id": "i-free-1", "res_type": "EC2", "save": 25.0}],
-                    findings_count=1,
-                    timestamp=t0,
-                    status="partial",
-                ),
-                InfrastructureLog(
-                    scan_id="free-scan-failed",
-                    user_id=uid,
-                    region="us-east-1",
-                    findings=[],
-                    findings_count=0,
-                    timestamp=t0 + timedelta(hours=1),
-                    status="failed",
-                ),
-            ])
+            db.add_all(
+                [
+                    InfrastructureLog(
+                        scan_id="free-scan-1",
+                        user_id=uid,
+                        region="us-east-1",
+                        findings=[{"id": "i-free-1", "res_type": "EC2", "save": 25.0}],
+                        findings_count=1,
+                        timestamp=t0,
+                        status="partial",
+                    ),
+                    InfrastructureLog(
+                        scan_id="free-scan-failed",
+                        user_id=uid,
+                        region="us-east-1",
+                        findings=[],
+                        findings_count=0,
+                        timestamp=t0 + timedelta(hours=1),
+                        status="failed",
+                    ),
+                ]
+            )
             db.commit()
 
         res1 = tc.get(
@@ -2804,7 +3381,9 @@ class TestBootstrapHydration:
         assert body1["latest_scan"]["scan_id"] == "free-scan-1"
         assert body1["latest_scan"]["status"] == "partial"
         assert body1["latest_scan"]["findings_count"] == 1
-        assert body1["latest_scan"]["findings"] == [{"id": "i-free-1", "res_type": "EC2", "save": 25.0}]
+        assert body1["latest_scan"]["findings"] == [
+            {"id": "i-free-1", "res_type": "EC2", "save": 25.0}
+        ]
         assert body1["drift"] is None
 
         # 2+ scans on free tier: latest_scan updates, drift still None (no comparison fields leaked)
@@ -2836,7 +3415,9 @@ class TestBootstrapHydration:
         assert len(body2["latest_scan"]["findings"]) == 2
         assert body2["drift"] is None
 
-    def test_bootstrap_entitled_tier_zero_one_and_two_scans_matches_legacy_endpoints(self, startup_api):
+    def test_bootstrap_entitled_tier_zero_one_and_two_scans_matches_legacy_endpoints(
+        self, startup_api
+    ):
         tc = startup_api["client"]
         uid = startup_api["uid"]
         SessionCls = startup_api["session_cls"]
@@ -2863,8 +3444,18 @@ class TestBootstrapHydration:
                     user_id=uid,
                     region="us-east-1",
                     findings=[
-                        {"id": "i-old", "res_type": "EC2", "issue": "Idle Instance", "save": 50.0},
-                        {"id": "vol-kept", "res_type": "EBS_Volume", "issue": "Unattached Volume", "save": 20.0},
+                        {
+                            "id": "i-old",
+                            "res_type": "EC2",
+                            "issue": "Idle Instance",
+                            "save": 50.0,
+                        },
+                        {
+                            "id": "vol-kept",
+                            "res_type": "EBS_Volume",
+                            "issue": "Unattached Volume",
+                            "save": 20.0,
+                        },
                     ],
                     findings_count=2,
                     timestamp=t0,
@@ -2887,30 +3478,47 @@ class TestBootstrapHydration:
 
         # 2+ scans (with interleaved failed scan) + verify exact equivalence with legacy endpoints
         with SessionCls() as db:
-            db.add_all([
-                InfrastructureLog(
-                    scan_id="ent-scan-failed",
-                    user_id=uid,
-                    region="us-east-1",
-                    findings=[],
-                    findings_count=0,
-                    timestamp=t0 + timedelta(hours=1),
-                    status="failed",
-                ),
-                InfrastructureLog(
-                    scan_id="ent-scan-2",
-                    user_id=uid,
-                    region="us-east-1",
-                    findings=[
-                        {"id": "vol-kept", "res_type": "EBS_Volume", "issue": "Unattached Volume", "save": 20.0},
-                        {"id": "sg-open", "res_type": "security_group", "issue": "Open SG", "save": 0.0},
-                        {"id": "nat-new", "res_type": "nat_gateway", "issue": "Idle NAT", "save": 32.40},
-                    ],
-                    findings_count=3,
-                    timestamp=t0 + timedelta(hours=2),
-                    status="completed",
-                ),
-            ])
+            db.add_all(
+                [
+                    InfrastructureLog(
+                        scan_id="ent-scan-failed",
+                        user_id=uid,
+                        region="us-east-1",
+                        findings=[],
+                        findings_count=0,
+                        timestamp=t0 + timedelta(hours=1),
+                        status="failed",
+                    ),
+                    InfrastructureLog(
+                        scan_id="ent-scan-2",
+                        user_id=uid,
+                        region="us-east-1",
+                        findings=[
+                            {
+                                "id": "vol-kept",
+                                "res_type": "EBS_Volume",
+                                "issue": "Unattached Volume",
+                                "save": 20.0,
+                            },
+                            {
+                                "id": "sg-open",
+                                "res_type": "security_group",
+                                "issue": "Open SG",
+                                "save": 0.0,
+                            },
+                            {
+                                "id": "nat-new",
+                                "res_type": "nat_gateway",
+                                "issue": "Idle NAT",
+                                "save": 32.40,
+                            },
+                        ],
+                        findings_count=3,
+                        timestamp=t0 + timedelta(hours=2),
+                        status="completed",
+                    ),
+                ]
+            )
             db.commit()
 
         res2 = tc.get(
@@ -2938,4 +3546,3 @@ class TestBootstrapHydration:
         drift_only = tc.get("/api/me/bootstrap", params={"include": "drift"})
         assert drift_only.status_code == 200
         assert drift_only.json()["drift"] == legacy_drift
-

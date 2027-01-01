@@ -11,8 +11,8 @@ from __future__ import annotations
 import concurrent.futures
 import logging
 import uuid
-from datetime import datetime
-from typing import Callable, Optional
+from collections.abc import Callable
+from datetime import UTC, datetime
 
 from sqlalchemy.orm import Session
 
@@ -107,13 +107,13 @@ TIER_ENTITLEMENTS: dict[str, dict] = {
 _LEGACY_TIER_MAP = {"pro": "startup"}
 
 
-def normalize_tier(tier: Optional[str]) -> str:
+def normalize_tier(tier: str | None) -> str:
     """Normalize a stored tier name, mapping legacy ``pro`` to ``startup``."""
     raw = (tier or "free").strip().lower()
     return _LEGACY_TIER_MAP.get(raw, raw)
 
 
-def entitlements_for(tier: Optional[str]) -> dict:
+def entitlements_for(tier: str | None) -> dict:
     """Return a copy of the feature and quota entitlements for ``tier``."""
     normalized = normalize_tier(tier)
     return dict(TIER_ENTITLEMENTS.get(normalized, TIER_ENTITLEMENTS["free"]))
@@ -138,21 +138,20 @@ class AiUnavailableError(ScanError):
 class AllRegionsFailedError(ScanError):
     """Raised when every requested AWS region failed and produced zero findings."""
 
-    def __init__(self, message: str, first_error: Optional[Exception] = None):
+    def __init__(self, message: str, first_error: Exception | None = None):
         super().__init__(message)
         self.first_error = first_error
 
 
-def format_utc(dt: Optional[datetime]) -> Optional[str]:
-    from datetime import timezone
+def format_utc(dt: datetime | None) -> str | None:
 
     if dt is None:
         return None
     if not isinstance(dt, datetime):
         return str(dt)
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 def finding_uid(resource_id: str, issue: str) -> str:
@@ -181,7 +180,7 @@ def reserve_ai_quota(
     uid: str,
     requested: int,
     *,
-    month: Optional[str] = None,
+    month: str | None = None,
 ) -> tuple[int, str]:
     """Atomically reserve up to ``requested`` monthly AI explanation units.
 
@@ -221,7 +220,9 @@ def refund_ai_quota(
             record.ai_used = max(0, (record.ai_used or 0) - int(amount))
         db.commit()
     except Exception:
-        logger.exception("Failed to refund %s AI quota unit(s) for user %s", amount, uid)
+        logger.exception(
+            "Failed to refund %s AI quota unit(s) for user %s", amount, uid
+        )
         try:
             db.rollback()
         except Exception:
@@ -279,7 +280,9 @@ def _creds_from_connection(connection: AwsConnection) -> dict:
     }
 
 
-def _default_build_engine(creds: dict, region: str, *, db: Optional[Session] = None) -> AWSEngine:
+def _default_build_engine(
+    creds: dict, region: str, *, db: Session | None = None
+) -> AWSEngine:
     if creds.get("role_arn"):
         return AWSEngine(
             region=region,
@@ -295,7 +298,7 @@ def _default_build_engine(creds: dict, region: str, *, db: Optional[Session] = N
     )
 
 
-def _bound_str(value: object, max_len: int) -> Optional[str]:
+def _bound_str(value: object, max_len: int) -> str | None:
     if value is None:
         return None
     text_val = redact_secrets_in_text(str(value))
@@ -317,7 +320,9 @@ def _bound_metrics(metrics: object) -> dict:
             bounded[k] = _bound_str(val, 256)
         elif isinstance(val, list):
             bounded[k] = [
-                _bound_str(item, 128) if not isinstance(item, (bool, int, float)) else item
+                _bound_str(item, 128)
+                if not isinstance(item, (bool, int, float))
+                else item
                 for item in val[:10]
             ]
         else:
@@ -350,16 +355,21 @@ def build_finding_payload(finding: dict, analysis: dict, requested_region: str) 
         "recommended_action": analysis.get("recommended_action"),
         "priority": analysis.get("priority", "medium"),
         "actionable": bool(actionable),
-        "manual_review": bool(finding.get("manual_review") or metrics.get("manual_review", False)),
+        "manual_review": bool(
+            finding.get("manual_review") or metrics.get("manual_review", False)
+        ),
         "blocking_dependencies": metrics.get("blocking_dependencies") or [],
-        "remediation_mode": finding.get("remediation_mode") or metrics.get("remediation_mode"),
+        "remediation_mode": finding.get("remediation_mode")
+        or metrics.get("remediation_mode"),
         "cli_command": artifacts.get("cli_command"),
         "terraform_diff": artifacts.get("terraform_diff"),
         "reversible": bool(artifacts.get("reversible", True)),
     }
 
 
-def build_stored_finding(finding: dict, analysis: dict, requested_region: str = "") -> dict:
+def build_stored_finding(
+    finding: dict, analysis: dict, requested_region: str = ""
+) -> dict:
     """Build the bounded finding object persisted in ``InfrastructureLog.findings``."""
     metrics = finding.get("metrics", {}) or {}
     actionable = finding.get("actionable")
@@ -393,7 +403,7 @@ def log_scan_failure(
     region: str,
     message: str,
     *,
-    role_arn: Optional[str] = None,
+    role_arn: str | None = None,
 ) -> None:
     try:
         db.rollback()
@@ -424,8 +434,8 @@ def log_scan_failure(
 def list_enabled_regions(
     creds: dict,
     *,
-    engine_builder: Optional[Callable[..., AWSEngine]] = None,
-    db: Optional[Session] = None,
+    engine_builder: Callable[..., AWSEngine] | None = None,
+    db: Session | None = None,
 ) -> list[str]:
     from botocore.exceptions import BotoCoreError, ClientError
 
@@ -434,7 +444,9 @@ def list_enabled_regions(
 
     try:
         ec2_client = engine.client("ec2")
-        regions = sorted(r["RegionName"] for r in ec2_client.describe_regions()["Regions"])
+        regions = sorted(
+            r["RegionName"] for r in ec2_client.describe_regions()["Regions"]
+        )
         if regions:
             return regions
     except (ClientError, BotoCoreError) as exc:
@@ -451,10 +463,19 @@ def list_enabled_regions(
     fallback = sorted(engine.session.get_available_regions("ec2") or [])
     if not fallback:
         fallback = [
-            "us-east-1", "us-east-2", "us-west-1", "us-west-2",
-            "eu-west-1", "eu-west-2", "eu-central-1",
-            "ap-south-1", "ap-southeast-1", "ap-southeast-2", "ap-northeast-1",
-            "ca-central-1", "sa-east-1",
+            "us-east-1",
+            "us-east-2",
+            "us-west-1",
+            "us-west-2",
+            "eu-west-1",
+            "eu-west-2",
+            "eu-central-1",
+            "ap-south-1",
+            "ap-southeast-1",
+            "ap-southeast-2",
+            "ap-northeast-1",
+            "ca-central-1",
+            "sa-east-1",
         ]
     return fallback
 
@@ -463,9 +484,9 @@ def scan_region(
     creds: dict,
     region: str,
     *,
-    services: Optional[list[str]] = None,
-    engine_builder: Optional[Callable[..., AWSEngine]] = None,
-    db: Optional[Session] = None,
+    services: list[str] | None = None,
+    engine_builder: Callable[..., AWSEngine] | None = None,
+    db: Session | None = None,
 ) -> list:
     builder = engine_builder or _default_build_engine
     engine = builder(creds, region, db=db)
@@ -477,9 +498,9 @@ def scan_region(
 def scan_global_resources(
     creds: dict,
     *,
-    services: Optional[list[str]] = None,
-    engine_builder: Optional[Callable[..., AWSEngine]] = None,
-    db: Optional[Session] = None,
+    services: list[str] | None = None,
+    engine_builder: Callable[..., AWSEngine] | None = None,
+    db: Session | None = None,
 ) -> list:
     normalized = normalize_service_filter(services)
     if normalized is not None and "s3" not in normalized:
@@ -497,25 +518,27 @@ def scan_global_resources(
         try:
             findings.extend(scanner() or [])
         except Exception as exc:
-            logger.warning("Global %s scan failed: %s", label, redact_secrets_in_text(str(exc)))
+            logger.warning(
+                "Global %s scan failed: %s", label, redact_secrets_in_text(str(exc))
+            )
     return findings
 
 
 def execute_scan(
     db: Session,
     uid: str,
-    connection: Optional[AwsConnection],
+    connection: AwsConnection | None,
     region: str,
     use_ai: bool = False,
-    services: Optional[list[str]] = None,
+    services: list[str] | None = None,
     *,
-    creds: Optional[dict] = None,
-    scan_id: Optional[str] = None,
-    region_scanner: Optional[Callable[[dict, str], list]] = None,
-    global_scanner: Optional[Callable[[dict], list]] = None,
-    engine_builder: Optional[Callable[..., AWSEngine]] = None,
-    ai_is_configured: Optional[Callable[[], bool]] = None,
-    ai_explainer: Optional[Callable[[dict], tuple[dict, int]]] = None,
+    creds: dict | None = None,
+    scan_id: str | None = None,
+    region_scanner: Callable[[dict, str], list] | None = None,
+    global_scanner: Callable[[dict], list] | None = None,
+    engine_builder: Callable[..., AWSEngine] | None = None,
+    ai_is_configured: Callable[[], bool] | None = None,
+    ai_explainer: Callable[[dict], tuple[dict, int]] | None = None,
 ) -> dict:
     """Execute a cloud scan, persist ``InfrastructureLog``, and return structured results.
 
@@ -523,22 +546,32 @@ def execute_scan(
     No DB ``FOR UPDATE`` lock is held during AWS or LLM I/O.
     """
     resolved_scan_id = scan_id or str(uuid.uuid4())
-    resolved_creds = creds if creds is not None else (_creds_from_connection(connection) if connection else None)
+    resolved_creds = (
+        creds
+        if creds is not None
+        else (_creds_from_connection(connection) if connection else None)
+    )
     if not resolved_creds:
         raise ValueError("AWS connection or credentials are required.")
 
     role_arn = (resolved_creds.get("role_arn") or "") or None
     normalized_services = normalize_service_filter(services)
-    service_list = sorted(normalized_services) if normalized_services is not None else None
+    service_list = (
+        sorted(normalized_services) if normalized_services is not None else None
+    )
     check_ai_cfg = ai_is_configured or ai_configured
     run_ai_explain = ai_explainer or explain_finding
 
     if use_ai and not check_ai_cfg():
-        raise AiUnavailableError("AI analysis is not configured on this deployment.", status_code=503)
+        raise AiUnavailableError(
+            "AI analysis is not configured on this deployment.", status_code=503
+        )
 
     user_record = db.query(UserSubscription).filter_by(user_id=uid).first()
     if user_record is None:
-        user_record = UserSubscription(user_id=uid, subscription_tier="free", credits=1000)
+        user_record = UserSubscription(
+            user_id=uid, subscription_tier="free", credits=1000
+        )
         db.add(user_record)
         db.commit()
         db.refresh(user_record)
@@ -558,21 +591,27 @@ def execute_scan(
 
     logger.info(
         "Starting cloud audit region=%s scan=%s tier=%s use_ai=%s services=%s",
-        region, resolved_scan_id, user_tier, use_ai, service_list or "all",
+        region,
+        resolved_scan_id,
+        user_tier,
+        use_ai,
+        service_list or "all",
     )
 
     try:
         if region == "all":
-            regions = list_enabled_regions(resolved_creds, engine_builder=engine_builder, db=db)
+            regions = list_enabled_regions(
+                resolved_creds, engine_builder=engine_builder, db=db
+            )
             logger.info("All-regions scan will cover %s region(s)", len(regions))
         else:
             regions = [region]
 
         raw_findings: list = []
         failed_regions: list[str] = []
-        first_region_error: Optional[Exception] = None
+        first_region_error: Exception | None = None
 
-        def _invoke_region(reg: str, use_db: Optional[Session]) -> list:
+        def _invoke_region(reg: str, use_db: Session | None) -> list:
             if region_scanner is not None:
                 return region_scanner(resolved_creds, reg)
             return scan_region(
@@ -589,27 +628,40 @@ def execute_scan(
             try:
                 raw_findings.extend(_invoke_region(reg, db))
             except Exception as exc:
-                logger.warning("Failed to scan region %s: %s", reg, redact_secrets_in_text(str(exc)))
+                logger.warning(
+                    "Failed to scan region %s: %s",
+                    reg,
+                    redact_secrets_in_text(str(exc)),
+                )
                 first_region_error = exc
                 failed_regions.append(reg)
         else:
             # Multi-region fans out over the shared bounded executor (no shared Session across threads).
             future_map = {
-                _REGION_EXECUTOR.submit(_invoke_region, reg, None): reg for reg in regions
+                _REGION_EXECUTOR.submit(_invoke_region, reg, None): reg
+                for reg in regions
             }
             for future in concurrent.futures.as_completed(future_map):
                 reg = future_map[future]
                 try:
                     raw_findings.extend(future.result())
                 except Exception as exc:
-                    logger.warning("Failed to scan region %s: %s", reg, redact_secrets_in_text(str(exc)))
+                    logger.warning(
+                        "Failed to scan region %s: %s",
+                        reg,
+                        redact_secrets_in_text(str(exc)),
+                    )
                     if first_region_error is None:
                         first_region_error = exc
                     failed_regions.append(reg)
 
         # Run account-global S3 checks once per scan unless filtered out.
         if global_scanner is not None:
-            global_findings = global_scanner(resolved_creds) if (normalized_services is None or "s3" in normalized_services) else []
+            global_findings = (
+                global_scanner(resolved_creds)
+                if (normalized_services is None or "s3" in normalized_services)
+                else []
+            )
         else:
             global_findings = scan_global_resources(
                 resolved_creds,
@@ -651,7 +703,11 @@ def execute_scan(
 
         logger.info(
             "Scan %s produced %s findings; analysing %s under '%s' quota (use_ai=%s)",
-            resolved_scan_id, len(raw_findings), len(analyzable), user_tier, use_ai,
+            resolved_scan_id,
+            len(raw_findings),
+            len(analyzable),
+            user_tier,
+            use_ai,
         )
 
         def _process_finding(finding: dict):
@@ -676,15 +732,24 @@ def execute_scan(
                 if err
                 and any(
                     marker in err
-                    for marker in ("ERROR_QUOTA_EXCEEDED", "ERROR_SESSION_LIMIT_EXCEEDED")
+                    for marker in (
+                        "ERROR_QUOTA_EXCEEDED",
+                        "ERROR_SESSION_LIMIT_EXCEEDED",
+                    )
                 )
             ),
             None,
         )
-        if use_ai and quota_error and not any(analysis for _, analysis, _, _ in results):
+        if (
+            use_ai
+            and quota_error
+            and not any(analysis for _, analysis, _, _ in results)
+        ):
             if reserved_ai > 0:
                 refund_ai_quota(db, uid, reserved_ai, reserved_month)
-            log_scan_failure(db, resolved_scan_id, uid, region, quota_error, role_arn=role_arn)
+            log_scan_failure(
+                db, resolved_scan_id, uid, region, quota_error, role_arn=role_arn
+            )
             if "ERROR_INSUFFICIENT_FUNDS" in quota_error:
                 raise AiUnavailableError(
                     "The AI provider is temporarily unavailable. Please try again later.",
@@ -707,7 +772,9 @@ def execute_scan(
                 analysis = {
                     "explanation": "Automated analysis is temporarily unavailable for this resource.",
                     "business_impact": "Review this resource manually before acting.",
-                    "recommended_action": finding.get("recommendation", "Investigate resource configuration."),
+                    "recommended_action": finding.get(
+                        "recommendation", "Investigate resource configuration."
+                    ),
                     "priority": finding.get("severity", "medium"),
                     "estimated_savings": finding.get("estimated_monthly_cost", 0),
                 }
@@ -740,7 +807,9 @@ def execute_scan(
                 findings=stored_findings,
                 findings_count=len(stored_findings),
                 status="completed" if not failed_regions else "partial",
-                error_message=f"Could not scan: {', '.join(failed_regions)}" if failed_regions else None,
+                error_message=f"Could not scan: {', '.join(failed_regions)}"
+                if failed_regions
+                else None,
             )
         )
         db.commit()
@@ -764,7 +833,7 @@ def execute_scan(
     except (QuotaExhaustedError, AiUnavailableError, AllRegionsFailedError):
         raise
     except Exception as exc:
-        if use_ai and 'reserved_ai' in locals() and reserved_ai > 0:
+        if use_ai and "reserved_ai" in locals() and reserved_ai > 0:
             refund_ai_quota(db, uid, reserved_ai, reserved_month)
         log_scan_failure(db, resolved_scan_id, uid, region, str(exc), role_arn=role_arn)
         raise

@@ -23,7 +23,10 @@ class TestNormalizeDatabaseUrl:
         assert db_module.normalize_database_url("   ") == "sqlite:///./tuff_local.db"
 
     def test_sqlite_url_unchanged(self):
-        assert db_module.normalize_database_url("sqlite:///./custom.db") == "sqlite:///./custom.db"
+        assert (
+            db_module.normalize_database_url("sqlite:///./custom.db")
+            == "sqlite:///./custom.db"
+        )
 
     def test_postgres_scheme_normalized_and_sslmode_added_for_neon(self):
         raw = "postgres://user:pass@ep-cool-rain-123.us-east-2.aws.neon.tech/neondb"
@@ -50,12 +53,17 @@ class TestNormalizeDatabaseUrl:
 
     def test_localhost_postgres_does_not_force_sslmode(self):
         raw = "postgresql://user:pass@localhost:5432/tuff"
-        assert db_module.normalize_database_url(raw) == "postgresql+psycopg://user:pass@localhost:5432/tuff"
+        assert (
+            db_module.normalize_database_url(raw)
+            == "postgresql+psycopg://user:pass@localhost:5432/tuff"
+        )
 
 
 class TestBuildEngineOptions:
     def test_sqlite_options(self):
-        connect_args, engine_kwargs = db_module.build_engine_options("sqlite:///./tuff_local.db")
+        connect_args, engine_kwargs = db_module.build_engine_options(
+            "sqlite:///./tuff_local.db"
+        )
         assert connect_args == {"check_same_thread": False}
         assert engine_kwargs["pool_pre_ping"] is True
         assert "pool_size" not in engine_kwargs
@@ -72,7 +80,9 @@ class TestBuildEngineOptions:
         assert engine_kwargs["pool_recycle"] == 180
         assert engine_kwargs["pool_size"] == 5
 
-    def test_neon_psycopg3_pooler_disables_prepared_statements_and_startup_options(self):
+    def test_neon_psycopg3_pooler_disables_prepared_statements_and_startup_options(
+        self,
+    ):
         raw = "postgresql://user:pass@ep-cool-rain-123-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require"
         url = db_module.normalize_database_url(raw)
         connect_args, _ = db_module.build_engine_options(url)
@@ -97,7 +107,9 @@ class TestInitDbRetries:
         mock_begin_ctx.__exit__.return_value = False
 
         with (
-            patch.object(db_module.Base.metadata, "create_all", side_effect=flaky_create_all),
+            patch.object(
+                db_module.Base.metadata, "create_all", side_effect=flaky_create_all
+            ),
             patch.object(db_module.engine, "begin", return_value=mock_begin_ctx),
             patch.object(db_module, "_upgrade_scan_schema"),
             patch.object(db_module.time, "sleep") as mock_sleep,
@@ -127,7 +139,9 @@ class TestInitDbRetries:
     def test_init_db_skips_ddl_on_postgres_in_production(self, monkeypatch):
         monkeypatch.setenv("ENVIRONMENT", "production")
         with (
-            patch.object(db_module, "DATABASE_URL", "postgresql+psycopg://u:p@db.example/tuff"),
+            patch.object(
+                db_module, "DATABASE_URL", "postgresql+psycopg://u:p@db.example/tuff"
+            ),
             patch.object(db_module.Base.metadata, "create_all") as mock_create_all,
         ):
             db_module.init_db()
@@ -145,7 +159,9 @@ class TestNewModelsAndRlsContext:
 
     @pytest.fixture
     def memory_session(self):
-        eng = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+        eng = create_engine(
+            "sqlite:///:memory:", connect_args={"check_same_thread": False}
+        )
         db_module.Base.metadata.create_all(bind=eng)
         SessionCls = sessionmaker(autocommit=False, autoflush=False, bind=eng)
         db = SessionCls()
@@ -329,7 +345,9 @@ class TestNewModelsAndRlsContext:
             )
         )
         memory_session.add(
-            db_module.AwsWebhookEvent(message_id="msg-1", user_id="user-pp", processed_at=now)
+            db_module.AwsWebhookEvent(
+                message_id="msg-1", user_id="user-pp", processed_at=now
+            )
         )
         memory_session.add(
             db_module.NotificationChannel(
@@ -445,15 +463,34 @@ class TestNewModelsAndRlsContext:
         memory_session.commit()
 
         assert memory_session.get(db_module.PayPalSale, "SALE-1") is not None
-        assert memory_session.get(db_module.BillingPlan, "indie:USD:monthly") is not None
-        assert memory_session.get(db_module.AwsWebhookEvent, "msg-1").user_id == "user-pp"
-        assert memory_session.get(db_module.ActionConfirmation, "tok-hash-1").is_destructive is True
+        assert (
+            memory_session.get(db_module.BillingPlan, "indie:USD:monthly") is not None
+        )
+        assert (
+            memory_session.get(db_module.AwsWebhookEvent, "msg-1").user_id == "user-pp"
+        )
+        assert (
+            memory_session.get(
+                db_module.ActionConfirmation, "tok-hash-1"
+            ).is_destructive
+            is True
+        )
         assert memory_session.get(db_module.RemediationJob, "job-1").status == "queued"
-        assert memory_session.get(db_module.ScanSchedule, "sched-1").regions == ["us-east-1", "eu-west-1"]
-        assert memory_session.get(db_module.AwsPriceCache, ("ec2", "us-east-1", "t3.micro")).hourly_usd == 0.0104
+        assert memory_session.get(db_module.ScanSchedule, "sched-1").regions == [
+            "us-east-1",
+            "eu-west-1",
+        ]
+        assert (
+            memory_session.get(
+                db_module.AwsPriceCache, ("ec2", "us-east-1", "t3.micro")
+            ).hourly_usd
+            == 0.0104
+        )
 
         inspector = inspect(memory_session.get_bind())
-        infra_indexes = {idx["name"] for idx in inspector.get_indexes("infrastructure_logs")}
+        infra_indexes = {
+            idx["name"] for idx in inspector.get_indexes("infrastructure_logs")
+        }
         assert "ix_infrastructure_logs_workspace_latest" in infra_indexes
 
     def test_notification_channel_type_check_constraint(self, memory_session):
@@ -503,8 +540,15 @@ def test_existing_scans_remain_unassigned_after_repeat_upgrade():
             "SELECT scan_id, user_id, role_arn FROM infrastructure_logs"
         ).one() == ("prior", None, None)
         for table in ("alert_configs", "triggered_alerts"):
-            assert connection.exec_driver_sql(f"SELECT id, user_id FROM {table}").one() == (1, None)
-        assert connection.exec_driver_sql("SELECT ai_month, ai_used FROM user_subscriptions").all() == []
+            assert connection.exec_driver_sql(
+                f"SELECT id, user_id FROM {table}"
+            ).one() == (1, None)
+        assert (
+            connection.exec_driver_sql(
+                "SELECT ai_month, ai_used FROM user_subscriptions"
+            ).all()
+            == []
+        )
 
 
 def test_upgrade_scan_schema_adds_scan_schedule_lease_columns():
@@ -520,6 +564,7 @@ def test_upgrade_scan_schema_adds_scan_schedule_lease_columns():
             "SELECT id, user_id, lease_owner, lease_expires_at FROM scan_schedules"
         ).one() == ("s1", "u1", None, None)
 
+
 def test_neon_dns_fallback_verifies_hostname_and_expires():
     connect = db_module._neon_connector()
     dialect = MagicMock()
@@ -527,7 +572,11 @@ def test_neon_dns_fallback_verifies_hostname_and_expires():
     addr = [(2, 1, 6, "", ("192.0.2.1", 0))]
     failure = db_module.socket.gaierror("DNS failed")
     with (
-        patch.object(db_module.socket, "getaddrinfo", side_effect=[addr, failure, failure, failure, failure]),
+        patch.object(
+            db_module.socket,
+            "getaddrinfo",
+            side_effect=[addr, failure, failure, failure, failure],
+        ),
         patch.object(db_module.time, "monotonic", side_effect=[0, 30, 301, 302, 303]),
         patch.object(db_module.time, "sleep"),
     ):
@@ -545,4 +594,9 @@ def test_neon_dns_fallback_verifies_hostname_and_expires():
 def test_neon_dns_preserves_explicit_addresses_and_non_neon_hosts():
     connect = db_module._neon_connector()
     assert connect(None, None, [], {"host": "localhost"}) is None
-    assert connect(None, None, [], {"host": "ep-example.neon.tech", "hostaddr": "192.0.2.2"}) is None
+    assert (
+        connect(
+            None, None, [], {"host": "ep-example.neon.tech", "hostaddr": "192.0.2.2"}
+        )
+        is None
+    )

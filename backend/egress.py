@@ -5,7 +5,6 @@ from __future__ import annotations
 import ipaddress
 import re
 import socket
-from typing import Optional
 from urllib.parse import urlparse
 
 import httpx
@@ -34,7 +33,10 @@ def _is_public_routable_ip(ip_str: str) -> bool:
 
     if not ip_obj.is_global:
         return False
-    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _RFC6598_CARRIER_GRADE_NAT:
+    if (
+        isinstance(ip_obj, ipaddress.IPv4Address)
+        and ip_obj in _RFC6598_CARRIER_GRADE_NAT
+    ):
         return False
     return True
 
@@ -81,7 +83,9 @@ def _validate_url_syntax(channel_type: str, url: str) -> tuple[str, str]:
     if parsed.port not in (None, 443):
         raise EgressValidationError("Webhook URL must use port 443.")
     if parsed.query or parsed.fragment:
-        raise EgressValidationError("Webhook URL must not include query strings or fragments.")
+        raise EgressValidationError(
+            "Webhook URL must not include query strings or fragments."
+        )
     if not parsed.hostname:
         raise EgressValidationError("Webhook URL is missing a hostname.")
 
@@ -119,7 +123,9 @@ def _infer_channel_type(url: str) -> str:
         return "slack"
     if host in _DISCORD_HOSTS:
         return "discord"
-    raise EgressValidationError(f"Host is not in the outbound webhook allowlist: {host}")
+    raise EgressValidationError(
+        f"Host is not in the outbound webhook allowlist: {host}"
+    )
 
 
 def mask_webhook_url(url: str) -> str:
@@ -166,7 +172,7 @@ def safe_post_json(
     payload: dict,
     timeout: float = 10.0,
     *,
-    channel_type: Optional[str] = None,
+    channel_type: str | None = None,
 ) -> httpx.Response:
     """POST JSON to an allowlisted webhook using a DNS-pinned IP with TLS SNI."""
     resolved_type = channel_type or _infer_channel_type(url)

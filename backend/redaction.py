@@ -14,10 +14,14 @@ _AWS_SECRET_KV_RE = re.compile(
 )
 
 # GitHub tokens (classic, OAuth, user-to-server, server-to-server, refresh, fine-grained).
-_GITHUB_TOKEN_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,255}|github_pat_[A-Za-z0-9_]{20,255})\b")
+_GITHUB_TOKEN_RE = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,255}|github_pat_[A-Za-z0-9_]{20,255})\b"
+)
 
 # Generic sk- API keys (OpenAI, Anthropic, Stripe, OpenRouter, etc.).
-_SK_TOKEN_RE = re.compile(r"\bsk-(?:proj-|ant-|or-v1-|live-|test-)?[A-Za-z0-9_-]{16,}\b")
+_SK_TOKEN_RE = re.compile(
+    r"\bsk-(?:proj-|ant-|or-v1-|live-|test-)?[A-Za-z0-9_-]{16,}\b"
+)
 
 # Razorpay API key IDs (live & test).
 _RAZORPAY_KEY_RE = re.compile(r"\brzp_(?:live|test)_[A-Za-z0-9]{10,}\b")
@@ -48,9 +52,7 @@ _AUTH_HEADER_RE = re.compile(
 )
 
 # Standalone Bearer tokens (outside explicit Authorization header labels).
-_BEARER_TOKEN_RE = re.compile(
-    r"""(?i)\b(bearer\s+)([A-Za-z0-9\-._~+/]{12,}={0,2})"""
-)
+_BEARER_TOKEN_RE = re.compile(r"""(?i)\b(bearer\s+)([A-Za-z0-9\-._~+/]{12,}={0,2})""")
 
 # Standalone Basic auth blobs (must resemble base64 with mixed case/digits/symbols).
 _BASIC_TOKEN_RE = re.compile(

@@ -9,13 +9,14 @@ import re
 import secrets
 import time
 import uuid
-from contextlib import asynccontextmanager
 from calendar import monthrange
-from datetime import datetime, timedelta, timezone
-from typing import Literal, Optional, Union
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from typing import Literal
 from urllib.parse import quote, urlencode, urlparse
 
 import httpx
+import razorpay
 import uvicorn
 from botocore.exceptions import NoCredentialsError, PartialCredentialsError
 from dotenv import load_dotenv
@@ -36,34 +37,35 @@ load_dotenv(os.path.join(_HERE, ".env.local"))
 load_dotenv(os.path.join(_HERE, ".env"))
 load_dotenv(os.path.join(_HERE, os.pardir, ".env"))
 
-from logging_config import configure_logging, request_id_var
-from redaction import redact_secrets_in_text
+from logging_config import configure_logging, request_id_var  # noqa: E402
+from redaction import redact_secrets_in_text  # noqa: E402
 
 configure_logging()
 logger = logging.getLogger(__name__)
 
-from ai_insights import (
+import db as db_module  # noqa: E402
+from ai_insights import (  # noqa: E402
     CREDITS_PER_FINDING,
     ai_configured,
-    deterministic_explain_finding,
     explain_finding,
     humanize_insight,
 )
-from aws_engine import (
+from aws_engine import (  # noqa: E402
     AWSEngine,
     build_terraform_onboarding_module,
     generate_remediation_artifacts,
 )
-from confirmations import (
-    DESTRUCTIVE_ACTIONS,
+from confirmations import (  # noqa: E402
+    DESTRUCTIVE_ACTIONS as DESTRUCTIVE_ACTIONS,
+)
+from confirmations import (  # noqa: E402
     ConfirmationError,
     consume_confirmation,
     is_destructive,
     issue_confirmation,
 )
-from crypto import CryptoError, crypto_configured, decrypt_secret, encrypt_secret
-import db as db_module
-from db import (
+from crypto import CryptoError, crypto_configured, decrypt_secret, encrypt_secret  # noqa: E402
+from db import (  # noqa: E402
     ActionLog,
     AlertConfig,
     AwsConnection,
@@ -85,30 +87,31 @@ from db import (
     redact_db_credentials,
     utcnow,
 )
-from egress import (
+from egress import (  # noqa: E402
     EgressValidationError,
     mask_email,
     mask_webhook_url,
     safe_post_json,
     validate_notification_url,
 )
-from email_service import send_email
-from paypal_billing import PayPalBilling, decimal_amount
-from scan_runner import (
+from email_service import send_email  # noqa: E402
+from paypal_billing import PayPalBilling, decimal_amount  # noqa: E402
+from scan_runner import (  # noqa: E402
     MAX_FINDINGS_PER_SCAN,
-    TIER_ENTITLEMENTS,
     AiUnavailableError,
     AllRegionsFailedError,
     QuotaExhaustedError,
     entitlements_for,
     execute_scan,
-    finding_uid,
     monthly_ai_remaining,
     normalize_tier,
     refund_ai_quota,
     reserve_ai_quota,
 )
-from security import (
+from scan_runner import (  # noqa: E402
+    finding_uid as finding_uid,
+)
+from security import (  # noqa: E402
     ENVIRONMENT,
     IS_PRODUCTION,
     CredentialDecryptionError,
@@ -121,7 +124,7 @@ from security import (
     validate_startup_security,
     verify_razorpay_webhook_signature,
 )
-from sns_verify import is_strict_sns_url, verify_sns_message
+from sns_verify import is_strict_sns_url, verify_sns_message  # noqa: E402
 
 
 def _scrub_sentry_value(value):
@@ -157,8 +160,6 @@ if _SENTRY_DSN and not _is_placeholder_value(_SENTRY_DSN):
 # Payments
 # ---------------------------------------------------------------------------
 
-import razorpay
-
 RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID", "").strip()
 RAZORPAY_KEY_SECRET = os.getenv("RAZORPAY_KEY_SECRET", "").strip()
 PAYMENTS_ENABLED = bool(
@@ -171,10 +172,14 @@ PAYMENTS_ENABLED = bool(
 )
 
 razorpay_client = (
-    razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET)) if PAYMENTS_ENABLED else None
+    razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
+    if PAYMENTS_ENABLED
+    else None
 )
 if not PAYMENTS_ENABLED:
-    logger.warning("Razorpay keys are not configured; upgrade endpoints will return 503.")
+    logger.warning(
+        "Razorpay keys are not configured; upgrade endpoints will return 503."
+    )
 
 PLAN_CATALOG = {
     "indie": {
@@ -204,8 +209,13 @@ def _entitlements_for(tier: str) -> dict:
     """Return a copy of the feature and account entitlements for ``tier``."""
     return entitlements_for(tier)
 
-TUFF_AWS_ACCOUNT_ID = os.getenv("TUFF_AWS_ACCOUNT_ID", "000000000000").strip() or "000000000000"
-ALLOW_LIVE_DESTRUCTIVE = os.getenv("TUFF_ALLOW_LIVE_DESTRUCTIVE", "false").lower() == "true"
+
+TUFF_AWS_ACCOUNT_ID = (
+    os.getenv("TUFF_AWS_ACCOUNT_ID", "000000000000").strip() or "000000000000"
+)
+ALLOW_LIVE_DESTRUCTIVE = (
+    os.getenv("TUFF_ALLOW_LIVE_DESTRUCTIVE", "false").lower() == "true"
+)
 
 _REGION_PATTERN = re.compile(r"^[a-z]{2}(?:-[a-z]+)+-\d$")
 _RESOURCE_ID_PATTERN = re.compile(r"^[A-Za-z0-9/][A-Za-z0-9._\-/]{0,254}$")
@@ -230,7 +240,7 @@ SUPPORTED_ACTIONS = {
 }
 
 
-def format_datetime(dt: Optional[datetime]) -> Optional[str]:
+def format_datetime(dt: datetime | None) -> str | None:
     """Serialise a stored UTC timestamp as an explicit UTC ISO-8601 string.
 
     Timestamps are stored naive-UTC. Emitting them without a zone made
@@ -242,8 +252,8 @@ def format_datetime(dt: Optional[datetime]) -> Optional[str]:
     if not isinstance(dt, datetime):
         return str(dt)
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 @asynccontextmanager
@@ -259,7 +269,9 @@ async def lifespan(_: FastAPI):
             redact_db_credentials(str(e)),
         )
     if not ai_configured():
-        logger.warning("No AI provider configured; /api/analyze will require use_ai=false.")
+        logger.warning(
+            "No AI provider configured; /api/analyze will require use_ai=false."
+        )
     yield
 
 
@@ -308,7 +320,11 @@ app.add_middleware(
 @app.middleware("http")
 async def security_headers_and_request_id_middleware(request: Request, call_next):
     incoming_rid = request.headers.get("x-request-id", "").strip()
-    rid = incoming_rid if _REQUEST_ID_PATTERN.fullmatch(incoming_rid) else uuid.uuid4().hex
+    rid = (
+        incoming_rid
+        if _REQUEST_ID_PATTERN.fullmatch(incoming_rid)
+        else uuid.uuid4().hex
+    )
     token = request_id_var.set(rid)
     t0 = time.perf_counter()
     response = None
@@ -346,11 +362,7 @@ def _redact_secrets_in_text(text_value: str) -> str:
 
 def _is_placeholder_aws_account_id(value: str) -> bool:
     cleaned = (value or "").strip()
-    return (
-        len(cleaned) != 12
-        or not cleaned.isdigit()
-        or cleaned == "000000000000"
-    )
+    return len(cleaned) != 12 or not cleaned.isdigit() or cleaned == "000000000000"
 
 
 def _aws_error_code(exc: Exception) -> str:
@@ -400,7 +412,10 @@ def _humanize_aws_error(exc: Exception, action: str = "connect") -> str:
     code = _aws_error_code(exc)
     lowered = str(exc).lower()
 
-    if isinstance(exc, (NoCredentialsError, PartialCredentialsError)) or "unable to locate credentials" in lowered:
+    if (
+        isinstance(exc, (NoCredentialsError, PartialCredentialsError))
+        or "unable to locate credentials" in lowered
+    ):
         return (
             "Tuff's AWS connection service isn't finished being set up yet. "
             "Please try again later or contact support."
@@ -420,7 +435,11 @@ def _humanize_aws_error(exc: Exception, action: str = "connect") -> str:
             "Please check your connection and try again."
         )
 
-    if code in {"AccessDenied", "AccessDeniedException", "UnauthorizedOperation"} or "accessdenied" in lowered or "not authorized to perform" in lowered:
+    if (
+        code in {"AccessDenied", "AccessDeniedException", "UnauthorizedOperation"}
+        or "accessdenied" in lowered
+        or "not authorized to perform" in lowered
+    ):
         if action in {"connect", "verify"}:
             return (
                 "AWS didn't let Tuff connect to that account. "
@@ -442,20 +461,39 @@ def _humanize_aws_error(exc: Exception, action: str = "connect") -> str:
             "Pick another region or enable it in your AWS account settings."
         )
 
-    if code in {"Throttling", "ThrottlingException", "RequestLimitExceeded", "TooManyRequestsException"}:
+    if code in {
+        "Throttling",
+        "ThrottlingException",
+        "RequestLimitExceeded",
+        "TooManyRequestsException",
+    }:
         return "AWS is temporarily busy. Please wait a minute and try again."
 
-    if isinstance(exc, (EndpointConnectionError, ConnectTimeoutError, ReadTimeoutError, TimeoutError)):
+    if isinstance(
+        exc,
+        (EndpointConnectionError, ConnectTimeoutError, ReadTimeoutError, TimeoutError),
+    ):
         return "We couldn't reach AWS right now. Please check your connection and try again."
 
-    if isinstance(exc, ParamValidationError) or code in {"MalformedPolicyDocument", "ValidationError", "InvalidParameterValue", "InvalidParameterCombination"}:
+    if isinstance(exc, ParamValidationError) or code in {
+        "MalformedPolicyDocument",
+        "ValidationError",
+        "InvalidParameterValue",
+        "InvalidParameterCombination",
+    }:
         return "Some of the AWS details didn't look right. Double-check your role and selected region, then try again."
 
     if code == "VolumeInUse":
         return "That storage volume is currently attached to a running server and can't be removed yet."
     if code == "DependencyViolation":
         return "This item is still linked to other resources in AWS and can't be changed yet."
-    if code in {"InvalidInstanceID.NotFound", "InvalidVolume.NotFound", "InvalidGroup.NotFound", "NoSuchBucket", "DBInstanceNotFound"}:
+    if code in {
+        "InvalidInstanceID.NotFound",
+        "InvalidVolume.NotFound",
+        "InvalidGroup.NotFound",
+        "NoSuchBucket",
+        "DBInstanceNotFound",
+    }:
         return "That item is no longer available in your AWS account. Run a fresh scan to update your list."
 
     if action == "verify":
@@ -479,7 +517,9 @@ def _humanize_github_error(status_code: int, step: str) -> str:
     if status_code == 401:
         return "GitHub didn't accept your access token. Double-check it and try again."
     if status_code == 403:
-        return f"Your GitHub token doesn't have permission to {step} in this repository."
+        return (
+            f"Your GitHub token doesn't have permission to {step} in this repository."
+        )
     if status_code == 404:
         return f"We couldn't find that repository or branch on GitHub to {step}."
     if status_code == 422:
@@ -504,7 +544,11 @@ async def validation_exception_handler(_: Request, exc: RequestValidationError):
             friendly_messages.append(f"{label}: {msg}")
         else:
             friendly_messages.append(msg)
-    detail = "; ".join(friendly_messages) if friendly_messages else "Please check your inputs and try again."
+    detail = (
+        "; ".join(friendly_messages)
+        if friendly_messages
+        else "Please check your inputs and try again."
+    )
     return JSONResponse(status_code=422, content={"detail": detail})
 
 
@@ -514,7 +558,9 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     logger.exception("Unhandled error on %s %s", request.method, request.url.path)
     return JSONResponse(
         status_code=500,
-        content={"detail": "Something went wrong on our side. Please try again in a moment."},
+        content={
+            "detail": "Something went wrong on our side. Please try again in a moment."
+        },
     )
 
 
@@ -535,10 +581,10 @@ def _validate_region(value: str, allow_all: bool = False) -> str:
 class ScanRequest(BaseModel):
     aws_access_key: str = Field(default="", max_length=4096)
     aws_secret_key: str = Field(default="", max_length=4096)
-    role_arn: Optional[str] = Field(default=None, max_length=256)
+    role_arn: str | None = Field(default=None, max_length=256)
     region: str = "us-east-1"
     use_ai: bool = True
-    services: Optional[list[str]] = Field(default=None, max_length=20)
+    services: list[str] | None = Field(default=None, max_length=20)
 
     @field_validator("region")
     @classmethod
@@ -549,12 +595,12 @@ class ScanRequest(BaseModel):
 class ExecuteConfirmRequest(BaseModel):
     aws_access_key: str = Field(default="", max_length=4096)
     aws_secret_key: str = Field(default="", max_length=4096)
-    role_arn: Optional[str] = Field(default=None, max_length=256)
+    role_arn: str | None = Field(default=None, max_length=256)
     region: str = "us-east-1"
     resource_id: str = Field(min_length=1, max_length=255)
     action_type: str
-    target_type: Optional[str] = None
-    scan_id: Optional[str] = Field(default=None, max_length=128)
+    target_type: str | None = None
+    scan_id: str | None = Field(default=None, max_length=128)
 
     @field_validator("region")
     @classmethod
@@ -579,7 +625,7 @@ class ExecuteConfirmRequest(BaseModel):
 
     @field_validator("target_type")
     @classmethod
-    def check_target_type(cls, value: Optional[str]) -> Optional[str]:
+    def check_target_type(cls, value: str | None) -> str | None:
         if value is None or not value.strip():
             return None
         value = value.strip().lower()
@@ -591,14 +637,14 @@ class ExecuteConfirmRequest(BaseModel):
 class ExecuteRequest(BaseModel):
     aws_access_key: str = Field(default="", max_length=4096)
     aws_secret_key: str = Field(default="", max_length=4096)
-    role_arn: Optional[str] = Field(default=None, max_length=256)
+    role_arn: str | None = Field(default=None, max_length=256)
     dry_run: bool = False
     region: str = "us-east-1"
     resource_id: str = Field(min_length=1, max_length=255)
     action_type: str
-    target_type: Optional[str] = None
-    confirmation_token: Optional[str] = Field(default=None, max_length=256)
-    confirm_resource_id: Optional[str] = Field(default=None, max_length=255)
+    target_type: str | None = None
+    confirmation_token: str | None = Field(default=None, max_length=256)
+    confirm_resource_id: str | None = Field(default=None, max_length=255)
 
     @field_validator("region")
     @classmethod
@@ -623,7 +669,7 @@ class ExecuteRequest(BaseModel):
 
     @field_validator("target_type")
     @classmethod
-    def check_target_type(cls, value: Optional[str]) -> Optional[str]:
+    def check_target_type(cls, value: str | None) -> str | None:
         if value is None or not value.strip():
             return None
         value = value.strip().lower()
@@ -637,7 +683,7 @@ class AlertConfigRequest(BaseModel):
     metric: str
     threshold: float = Field(ge=0, le=1_000_000)
     thresholdType: str
-    connection_id: Optional[int] = None
+    connection_id: int | None = None
 
     @field_validator("metric")
     @classmethod
@@ -659,14 +705,16 @@ class AlertConfigRequest(BaseModel):
 class AlertFindingItem(BaseModel):
     id: str = Field(min_length=1, max_length=255)
     type: str = Field(default="", max_length=256)
-    cpu: Optional[Union[float, int, str]] = None
-    save: Optional[Union[float, int, str]] = None
-    cur: Optional[Union[float, int, str]] = None
+    cpu: float | int | str | None = None
+    save: float | int | str | None = None
+    cur: float | int | str | None = None
 
 
 class AlertEvaluateRequest(BaseModel):
-    findings: list[AlertFindingItem] = Field(default_factory=list, max_length=MAX_FINDINGS_PER_SCAN)
-    connection_id: Optional[int] = None
+    findings: list[AlertFindingItem] = Field(
+        default_factory=list, max_length=MAX_FINDINGS_PER_SCAN
+    )
+    connection_id: int | None = None
 
 
 class LegacyOrderVerifyRequest(BaseModel):
@@ -710,7 +758,7 @@ class SubscriptionRequest(BaseModel):
 class AwsConnectionRequest(BaseModel):
     role_arn: str = Field(default="", max_length=256)
     region: str = "us-east-1"
-    account_alias: Optional[str] = Field(default=None, max_length=128)
+    account_alias: str | None = Field(default=None, max_length=128)
     verify: bool = False
 
     @field_validator("region")
@@ -723,7 +771,7 @@ class LeastPrivilegeRequest(BaseModel):
     principal_name: str = Field(default="", max_length=256)
     lookback_days: int = Field(default=30, ge=1, le=90)
     region: str = "us-east-1"
-    role_arn: Optional[str] = Field(default=None, max_length=256)
+    role_arn: str | None = Field(default=None, max_length=256)
     aws_access_key: str = Field(default="", max_length=4096)
     aws_secret_key: str = Field(default="", max_length=4096)
 
@@ -735,10 +783,10 @@ class LeastPrivilegeRequest(BaseModel):
 
 class NotificationChannelRequest(BaseModel):
     channel_type: str = Field(min_length=1, max_length=32)
-    webhook_url: Optional[str] = Field(default=None, max_length=2048)
-    target: Optional[str] = Field(default=None, max_length=2048)
+    webhook_url: str | None = Field(default=None, max_length=2048)
+    target: str | None = Field(default=None, max_length=2048)
     enabled: bool = True
-    connection_id: Optional[int] = None
+    connection_id: int | None = None
 
 
 class GitHubPRRequest(BaseModel):
@@ -747,9 +795,9 @@ class GitHubPRRequest(BaseModel):
     base_branch: str = Field(default="main", max_length=128)
     terraform_diff: str = Field(default="", max_length=100_000)
     github_token: str = Field(default="", max_length=512)
-    title: Optional[str] = Field(default=None, max_length=200)
-    branch_name: Optional[str] = Field(default=None, max_length=128)
-    resource_id: Optional[str] = Field(default=None, max_length=255)
+    title: str | None = Field(default=None, max_length=200)
+    branch_name: str | None = Field(default=None, max_length=128)
+    resource_id: str | None = Field(default=None, max_length=255)
 
 
 class HumanizeRequest(BaseModel):
@@ -762,9 +810,9 @@ class ActionLogRequest(BaseModel):
     resource_id: str = Field(min_length=1, max_length=255)
     action: str = Field(min_length=1, max_length=32)
     resource_type: str = Field(min_length=1, max_length=128)
-    connection_id: Optional[int] = None
-    reason: Optional[str] = Field(default=None, max_length=1000)
-    expires_at: Optional[datetime] = None
+    connection_id: int | None = None
+    reason: str | None = Field(default=None, max_length=1000)
+    expires_at: datetime | None = None
 
     @field_validator("action")
     @classmethod
@@ -778,7 +826,9 @@ class ActionLogRequest(BaseModel):
 class ScanScheduleRequest(BaseModel):
     connection_id: int
     cadence: Literal["daily", "weekly"] = "daily"
-    regions: list[str] = Field(default_factory=lambda: ["us-east-1"], min_length=1, max_length=25)
+    regions: list[str] = Field(
+        default_factory=lambda: ["us-east-1"], min_length=1, max_length=25
+    )
     use_ai: bool = False
     send_digest: bool = True
     enabled: bool = True
@@ -836,7 +886,7 @@ def _is_postgres(db: Session) -> bool:
     return bool(bind is not None and bind.dialect.name == "postgresql")
 
 
-def _lookup_subscription_owner(db: Session, rzp_sub_id: str) -> Optional[str]:
+def _lookup_subscription_owner(db: Session, rzp_sub_id: str) -> str | None:
     if _is_postgres(db):
         row = db.execute(
             text("SELECT lookup_subscription_owner(:sid)"), {"sid": rzp_sub_id}
@@ -850,7 +900,7 @@ def _lookup_subscription_owner(db: Session, rzp_sub_id: str) -> Optional[str]:
     return user[0] if user else None
 
 
-def _lookup_order_owner(db: Session, rzp_order_id: str) -> Optional[str]:
+def _lookup_order_owner(db: Session, rzp_order_id: str) -> str | None:
     if _is_postgres(db):
         row = db.execute(
             text("SELECT lookup_order_owner(:oid)"), {"oid": rzp_order_id}
@@ -860,7 +910,7 @@ def _lookup_order_owner(db: Session, rzp_order_id: str) -> Optional[str]:
     return order[0] if order else None
 
 
-def _lookup_paypal_subscription_owner(db: Session, pp_sub_id: str) -> Optional[str]:
+def _lookup_paypal_subscription_owner(db: Session, pp_sub_id: str) -> str | None:
     if _is_postgres(db):
         row = db.execute(
             text("SELECT lookup_paypal_subscription_owner(:sid)"), {"sid": pp_sub_id}
@@ -876,7 +926,7 @@ def _lookup_paypal_subscription_owner(db: Session, pp_sub_id: str) -> Optional[s
 
 def _lookup_webhook_token(
     db: Session, token_hash: str
-) -> Optional[tuple[str, int, Optional[str]]]:
+) -> tuple[str, int, str | None] | None:
     if _is_postgres(db):
         row = db.execute(
             text(
@@ -923,14 +973,18 @@ def _verify_admin_secret(request: Request) -> None:
         raise HTTPException(status_code=401, detail="Invalid admin credentials.")
 
 
-async def _read_body_capped(request: Request, max_bytes: int = MAX_WEBHOOK_BODY_BYTES) -> bytes:
+async def _read_body_capped(
+    request: Request, max_bytes: int = MAX_WEBHOOK_BODY_BYTES
+) -> bytes:
     content_length = request.headers.get("content-length")
     if content_length:
         try:
             if int(content_length) > max_bytes:
                 raise HTTPException(status_code=413, detail="Payload too large.")
         except ValueError:
-            raise HTTPException(status_code=400, detail="Invalid Content-Length header.")
+            raise HTTPException(
+                status_code=400, detail="Invalid Content-Length header."
+            ) from None
 
     chunks: list[bytes] = []
     total = 0
@@ -944,9 +998,13 @@ async def _read_body_capped(request: Request, max_bytes: int = MAX_WEBHOOK_BODY_
 
 def _ensure_user(db: Session, user_id: str) -> UserSubscription:
     """Fetch the caller's subscription row, provisioning it on first use."""
-    record = db.query(UserSubscription).filter(UserSubscription.user_id == user_id).first()
+    record = (
+        db.query(UserSubscription).filter(UserSubscription.user_id == user_id).first()
+    )
     if record is None:
-        record = UserSubscription(user_id=user_id, subscription_tier="free", credits=1000)
+        record = UserSubscription(
+            user_id=user_id, subscription_tier="free", credits=1000
+        )
         db.add(record)
         try:
             db.commit()
@@ -964,11 +1022,14 @@ def _ensure_user(db: Session, user_id: str) -> UserSubscription:
 def _require_feature(db: Session, uid: str, feature: str) -> None:
     tier = _ensure_user(db, uid).effective_tier
     if not _entitlements_for(tier).get(feature, False):
-        raise HTTPException(status_code=402, detail={
-            "code": "TUFF_FEATURE_REQUIRES_UPGRADE",
-            "feature": feature,
-            "message": "Upgrade your plan to unlock this feature.",
-        })
+        raise HTTPException(
+            status_code=402,
+            detail={
+                "code": "TUFF_FEATURE_REQUIRES_UPGRADE",
+                "feature": feature,
+                "message": "Upgrade your plan to unlock this feature.",
+            },
+        )
 
 
 def _lock_subscription(db: Session, uid: str) -> UserSubscription:
@@ -988,16 +1049,19 @@ def _monthly_remaining(record: UserSubscription, month: str) -> int:
 def _ai_budget(record: UserSubscription, month: str) -> int:
     remaining = _monthly_remaining(record, month)
     if not remaining:
-        raise HTTPException(status_code=402, detail={
-            "code": "TUFF_CREDITS_EXHAUSTED",
-            "message": "Monthly AI limit reached. Run a scan with AI off or wait for the next UTC month.",
-        })
+        raise HTTPException(
+            status_code=402,
+            detail={
+                "code": "TUFF_CREDITS_EXHAUSTED",
+                "message": "Monthly AI limit reached. Run a scan with AI off or wait for the next UTC month.",
+            },
+        )
     return remaining
 
 
 def _resolve_owned_connection(
-    db: Session, user_id: str, connection_id: Optional[int]
-) -> Optional[AwsConnection]:
+    db: Session, user_id: str, connection_id: int | None
+) -> AwsConnection | None:
     if connection_id is None:
         return None
     conn = (
@@ -1022,7 +1086,9 @@ def _safe_rollback(db: Session) -> None:
         logger.exception("Failed to roll back session")
 
 
-def _log_scan_failure(db: Session, scan_id: str, user_id: str, region: str, message: str) -> None:
+def _log_scan_failure(
+    db: Session, scan_id: str, user_id: str, region: str, message: str
+) -> None:
     _safe_rollback(db)
     try:
         db.add(
@@ -1049,7 +1115,7 @@ def _decrypt_aws_credentials(request) -> tuple:
             decrypt_credential(request.aws_secret_key, "AWS secret key"),
         )
     except CredentialDecryptionError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def _is_live_destructive_allowed() -> bool:
@@ -1064,8 +1130,12 @@ def _resolve_aws_credentials(db: Session, user_id: str, request) -> dict:
     Never accepts a client-supplied external_id; external_id is always sourced
     from the server-side AwsConnection record owned by ``user_id``.
     """
-    if IS_PRODUCTION and (getattr(request, "aws_access_key", "") or getattr(request, "aws_secret_key", "")):
-        raise HTTPException(status_code=400, detail="Use a saved IAM role in production.")
+    if IS_PRODUCTION and (
+        getattr(request, "aws_access_key", "") or getattr(request, "aws_secret_key", "")
+    ):
+        raise HTTPException(
+            status_code=400, detail="Use a saved IAM role in production."
+        )
     explicit_role = (getattr(request, "role_arn", None) or "").strip()
     if explicit_role:
         if not _ROLE_ARN_PATTERN.match(explicit_role):
@@ -1082,7 +1152,9 @@ def _resolve_aws_credentials(db: Session, user_id: str, request) -> dict:
             .first()
         )
         if conn is None:
-            raise HTTPException(status_code=403, detail="Connect this IAM role before using it.")
+            raise HTTPException(
+                status_code=403, detail="Connect this IAM role before using it."
+            )
         return {
             "role_arn": explicit_role,
             "external_id": conn.external_id,
@@ -1251,7 +1323,9 @@ Outputs:
 """
 
 
-def _parse_order_plan(raw_plan: Optional[str], fallback_tier: Optional[str] = None) -> tuple[str, str]:
+def _parse_order_plan(
+    raw_plan: str | None, fallback_tier: str | None = None
+) -> tuple[str, str]:
     raw = (raw_plan or "").strip().lower()
     if ":" in raw:
         tier_part, cycle_part = raw.split(":", 1)
@@ -1274,7 +1348,7 @@ def _validate_webhook_url(raw_url: str, channel_type: str = "slack") -> str:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-def _parse_metric(raw) -> Optional[float]:
+def _parse_metric(raw) -> float | None:
     """Read a number out of a display string such as ``"$174/mo"`` or ``"3.2%"``.
 
     ``float()`` on these raises, which previously surfaced as a 500 from alert
@@ -1294,27 +1368,37 @@ def _parse_metric(raw) -> Optional[float]:
 
 
 @app.post("/api/user/sync")
-def sync_user_tier(current_user: dict = Depends(get_current_user), db: Session = Depends(get_tenant_db)):
+def sync_user_tier(
+    current_user: dict = Depends(get_current_user), db: Session = Depends(get_tenant_db)
+):
     """
     Called by the frontend immediately after a successful Firebase login.
     Checks if the user exists. If not, provisions a free-tier profile.
     """
     try:
         user_record = _ensure_user(db, current_user["uid"])
-        return JSONResponse(content={
-            "status": "synchronized",
-            "tier": user_record.effective_tier,
-            "credits": user_record.credits,
-            "user_id": user_record.user_id,
-            "ai_remaining": _monthly_remaining(user_record, utcnow().strftime("%Y-%m")),
-            "credits_per_finding": CREDITS_PER_FINDING,
-            "entitlements": _entitlements_for(user_record.effective_tier),
-            "aws_accounts_count": _count_connected_aws_accounts(db, user_record.user_id),
-        })
+        return JSONResponse(
+            content={
+                "status": "synchronized",
+                "tier": user_record.effective_tier,
+                "credits": user_record.credits,
+                "user_id": user_record.user_id,
+                "ai_remaining": _monthly_remaining(
+                    user_record, utcnow().strftime("%Y-%m")
+                ),
+                "credits_per_finding": CREDITS_PER_FINDING,
+                "entitlements": _entitlements_for(user_record.effective_tier),
+                "aws_accounts_count": _count_connected_aws_accounts(
+                    db, user_record.user_id
+                ),
+            }
+        )
     except Exception:
         logger.exception("Failed to synchronize user profile")
         _safe_rollback(db)
-        raise HTTPException(status_code=500, detail="Could not load your profile. Please try again.")
+        raise HTTPException(
+            status_code=500, detail="Could not load your profile. Please try again."
+        ) from None
 
 
 @app.get("/api/me/bootstrap")
@@ -1362,7 +1446,9 @@ def bootstrap_me(
                 "tier": user_record.effective_tier,
                 "credits": user_record.credits,
                 "user_id": user_record.user_id,
-                "ai_remaining": _monthly_remaining(user_record, utcnow().strftime("%Y-%m")),
+                "ai_remaining": _monthly_remaining(
+                    user_record, utcnow().strftime("%Y-%m")
+                ),
                 "credits_per_finding": CREDITS_PER_FINDING,
                 "entitlements": entitlements,
                 "aws_accounts_count": _count_connected_aws_accounts(db, uid),
@@ -1442,7 +1528,9 @@ def bootstrap_me(
                     InfrastructureLog.user_id == uid,
                     InfrastructureLog.status.in_(["completed", "partial"]),
                 )
-                .order_by(InfrastructureLog.timestamp.desc(), InfrastructureLog.id.desc())
+                .order_by(
+                    InfrastructureLog.timestamp.desc(), InfrastructureLog.id.desc()
+                )
                 .first()
             )
             payload["latest_scan"] = (
@@ -1460,7 +1548,11 @@ def bootstrap_me(
 
         if "drift" in requested:
             if entitlements and entitlements.get("drift_history"):
-                drift_logs = _workspace_scans(db, uid, _active_connection(db, uid)).limit(2).all()
+                drift_logs = (
+                    _workspace_scans(db, uid, _active_connection(db, uid))
+                    .limit(2)
+                    .all()
+                )
                 payload["drift"] = _compute_scan_drift(drift_logs)
             else:
                 payload["drift"] = None
@@ -1471,12 +1563,19 @@ def bootstrap_me(
         raise
     except OperationalError as exc:
         _safe_rollback(db)
-        logger.warning("Dashboard database operation failed (%s)", type(exc.orig).__name__)
-        raise HTTPException(503, "The dashboard database is temporarily unavailable. Please refresh shortly.") from exc
+        logger.warning(
+            "Dashboard database operation failed (%s)", type(exc.orig).__name__
+        )
+        raise HTTPException(
+            503,
+            "The dashboard database is temporarily unavailable. Please refresh shortly.",
+        ) from exc
     except Exception:
         logger.exception("Failed to bootstrap user profile")
         _safe_rollback(db)
-        raise HTTPException(status_code=500, detail="Could not load your dashboard data.")
+        raise HTTPException(
+            status_code=500, detail="Could not load your dashboard data."
+        ) from None
 
 
 _TERMINAL = {"completed", "expired", "cancelled"}
@@ -1489,33 +1588,56 @@ def _gateway(operation, *args, checkout_currency=None):
         return operation(*args, timeout=10)
     except razorpay.errors.BadRequestError as exc:
         reason = str(exc).strip().lower()
-        if checkout_currency and "currency" in reason and (
-            "not supported" in reason or "unsupported" in reason
+        if (
+            checkout_currency
+            and "currency" in reason
+            and ("not supported" in reason or "unsupported" in reason)
         ):
-            logger.warning("Razorpay rejected subscription currency %s", checkout_currency)
-            raise HTTPException(422, detail={
-                "code": "TUFF_SUBSCRIPTION_CURRENCY_UNAVAILABLE",
-                "currency": checkout_currency,
-                "message": f"Razorpay does not currently accept {checkout_currency} subscriptions for Tuff.",
-            }) from exc
-        logger.warning("Razorpay rejected %s", getattr(operation, "__qualname__", "request"))
-        raise HTTPException(502, "Razorpay rejected the request. Please contact support.") from exc
+            logger.warning(
+                "Razorpay rejected subscription currency %s", checkout_currency
+            )
+            raise HTTPException(
+                422,
+                detail={
+                    "code": "TUFF_SUBSCRIPTION_CURRENCY_UNAVAILABLE",
+                    "currency": checkout_currency,
+                    "message": f"Razorpay does not currently accept {checkout_currency} subscriptions for Tuff.",
+                },
+            ) from exc
+        logger.warning(
+            "Razorpay rejected %s", getattr(operation, "__qualname__", "request")
+        )
+        raise HTTPException(
+            502, "Razorpay rejected the request. Please contact support."
+        ) from exc
     except Exception as exc:
         logger.warning("Razorpay request failed (%s)", type(exc).__name__)
-        raise HTTPException(502, "Razorpay could not complete the request. Please retry.") from exc
+        raise HTTPException(
+            502, "Razorpay could not complete the request. Please retry."
+        ) from exc
 
 
 def _plan_id(db, req):
-    amount = PLAN_CATALOG[req.tier][req.plan]["usd_cents" if req.currency == "USD" else "inr_paise"]
+    amount = PLAN_CATALOG[req.tier][req.plan][
+        "usd_cents" if req.currency == "USD" else "inr_paise"
+    ]
     key = f"{RAZORPAY_KEY_ID}:{req.tier}:{req.plan}:{req.currency}:{amount}"
     cached = db.get(BillingPlan, key)
     if cached:
         return cached.plan_id
-    plan = _gateway(razorpay_client.plan.create, {
-        "period": req.plan, "interval": 1,
-        "item": {"name": f"Tuff {req.tier.title()} {req.plan}",
-                 "amount": amount, "currency": req.currency},
-    }, checkout_currency=req.currency)
+    plan = _gateway(
+        razorpay_client.plan.create,
+        {
+            "period": req.plan,
+            "interval": 1,
+            "item": {
+                "name": f"Tuff {req.tier.title()} {req.plan}",
+                "amount": amount,
+                "currency": req.currency,
+            },
+        },
+        checkout_currency=req.currency,
+    )
     try:
         with db.begin_nested():
             db.add(BillingPlan(catalog_key=key, plan_id=plan["id"]))
@@ -1533,8 +1655,11 @@ def _fetch_razorpay_sub(rzp_sub_id: str) -> dict:
 
 def _apply_razorpay_sub(user: UserSubscription, sub: dict) -> None:
     """Apply an already-fetched Razorpay subscription payload onto a locked row."""
-    if (sub["id"] != user.razorpay_subscription_id or sub["plan_id"] != user.billing_plan_id
-            or sub.get("quantity") != 1):
+    if (
+        sub["id"] != user.razorpay_subscription_id
+        or sub["plan_id"] != user.billing_plan_id
+        or sub.get("quantity") != 1
+    ):
         raise HTTPException(502, "Subscription does not match the original checkout.")
     count = sub.get("paid_count") or 0
     if count < (user.paid_cycles or 0):
@@ -1544,7 +1669,9 @@ def _apply_razorpay_sub(user: UserSubscription, sub: dict) -> None:
     if count > (user.paid_cycles or 0):
         if not sub.get("current_end"):
             raise HTTPException(502, "Awaiting Razorpay billing period.")
-        user.paid_until = datetime.fromtimestamp(sub["current_end"], timezone.utc).replace(tzinfo=None)
+        user.paid_until = datetime.fromtimestamp(sub["current_end"], UTC).replace(
+            tzinfo=None
+        )
         user.subscription_tier = user.billing_tier
         grant = PLAN_CATALOG[user.billing_tier][user.billing_cycle]["credits"]
         user.credits += grant * (count - (user.paid_cycles or 0))
@@ -1558,21 +1685,29 @@ def _reconcile(user: UserSubscription) -> None:
 
 
 _PAYPAL_STATE_MAP = {
-    "APPROVAL_PENDING": "created", "APPROVED": "authenticated",
-    "ACTIVE": "active", "SUSPENDED": "paused", "CANCELLED": "cancelled",
+    "APPROVAL_PENDING": "created",
+    "APPROVED": "authenticated",
+    "ACTIVE": "active",
+    "SUSPENDED": "paused",
+    "CANCELLED": "cancelled",
     "EXPIRED": "expired",
 }
 
 
-def _fetch_paypal_sub(pp_sub_id: str, paypal: Optional[PayPalBilling] = None) -> dict:
+def _fetch_paypal_sub(pp_sub_id: str, paypal: PayPalBilling | None = None) -> dict:
     client = paypal or PayPalBilling()
     return client._subscription_details(pp_sub_id)
 
 
 def _apply_paypal_sub(user: UserSubscription, sub: dict) -> None:
     """Apply an already-fetched PayPal subscription payload onto a locked row."""
-    if sub.get("id") != user.paypal_subscription_id or sub.get("plan_id") != user.billing_plan_id:
-        raise HTTPException(502, "PayPal subscription does not match the original checkout.")
+    if (
+        sub.get("id") != user.paypal_subscription_id
+        or sub.get("plan_id") != user.billing_plan_id
+    ):
+        raise HTTPException(
+            502, "PayPal subscription does not match the original checkout."
+        )
     status = _PAYPAL_STATE_MAP.get(sub.get("status"))
     if not status:
         raise HTTPException(502, "PayPal returned an unknown subscription status.")
@@ -1590,7 +1725,9 @@ def _fetch_remote_subscription(user: UserSubscription) -> tuple[str, dict]:
     return ("razorpay", _fetch_razorpay_sub(user.razorpay_subscription_id))
 
 
-def _apply_remote_subscription(user: UserSubscription, provider: str, payload: dict) -> None:
+def _apply_remote_subscription(
+    user: UserSubscription, provider: str, payload: dict
+) -> None:
     if provider == "paypal":
         _apply_paypal_sub(user, payload)
     else:
@@ -1602,24 +1739,28 @@ def _reconcile_billing(user: UserSubscription) -> None:
     _apply_remote_subscription(user, provider, payload)
 
 
-def _resolve_paypal_origin(origin: Optional[str]) -> str:
-    resolved = origin if origin in _configured_origins else next(iter(_configured_origins), "")
+def _resolve_paypal_origin(origin: str | None) -> str:
+    resolved = (
+        origin if origin in _configured_origins else next(iter(_configured_origins), "")
+    )
     paypal = PayPalBilling()
     if paypal.mode == "live" and urlparse(resolved).scheme != "https":
         raise HTTPException(503, "PayPal checkout requires an HTTPS return address.")
     if urlparse(resolved).scheme not in {"http", "https"}:
-        raise HTTPException(503, "PayPal checkout requires a configured return address.")
+        raise HTTPException(
+            503, "PayPal checkout requires a configured return address."
+        )
     return resolved
 
 
 def _create_paypal_remote(
     db: Session,
     uid: str,
-    old_pp_id: Optional[str],
-    old_rzp_id: Optional[str],
+    old_pp_id: str | None,
+    old_rzp_id: str | None,
     tier: str,
     cycle: str,
-    origin: Optional[str],
+    origin: str | None,
     *,
     request_salt: str = "",
 ) -> tuple[str, str, str]:
@@ -1631,16 +1772,22 @@ def _create_paypal_remote(
     request_id = hashlib.sha256(
         f"{uid}:{old_pp_id}:{old_rzp_id}:{plan}:{resolved_origin}:{request_salt}".encode()
     ).hexdigest()[:36]
-    sub = paypal.request("POST", "/v1/billing/subscriptions", request_id=request_id, body={
-        "plan_id": plan,
-        "quantity": "1",
-        "application_context": {
-            "brand_name": "Tuff", "shipping_preference": "NO_SHIPPING",
-            "user_action": "SUBSCRIBE_NOW",
-            "return_url": f"{return_url}?paypal=returned",
-            "cancel_url": f"{return_url}?paypal=cancelled",
+    sub = paypal.request(
+        "POST",
+        "/v1/billing/subscriptions",
+        request_id=request_id,
+        body={
+            "plan_id": plan,
+            "quantity": "1",
+            "application_context": {
+                "brand_name": "Tuff",
+                "shipping_preference": "NO_SHIPPING",
+                "user_action": "SUBSCRIBE_NOW",
+                "return_url": f"{return_url}?paypal=returned",
+                "cancel_url": f"{return_url}?paypal=cancelled",
+            },
         },
-    })
+    )
     subscription_id = sub.get("id", "")
     if not re.fullmatch(r"I-[A-Za-z0-9]+", subscription_id):
         raise HTTPException(502, "PayPal did not return a subscription.")
@@ -1673,17 +1820,22 @@ def _start_paypal_checkout(db, user, req, origin):
 
 def _billing_info(user):
     return {
-        "status": user.billing_status, "cancel_requested": bool(user.cancel_requested),
-        "paid_until": format_datetime(user.paid_until), "plan": user.billing_cycle,
+        "status": user.billing_status,
+        "cancel_requested": bool(user.cancel_requested),
+        "paid_until": format_datetime(user.paid_until),
+        "plan": user.billing_cycle,
         "has_access": bool(user.paid_until and user.paid_until > utcnow()),
-        "currency": user.billing_currency, "tier": user.billing_tier,
+        "currency": user.billing_currency,
+        "tier": user.billing_tier,
         "provider": "paypal" if user.paypal_subscription_id else "razorpay",
     }
 
 
 @app.get("/api/subscriptions")
-def subscription_status(current_user: dict = Depends(rate_limit(30, 60, "billing-status")),
-                        db: Session = Depends(get_tenant_db)):
+def subscription_status(
+    current_user: dict = Depends(rate_limit(30, 60, "billing-status")),
+    db: Session = Depends(get_tenant_db),
+):
     user = db.get(UserSubscription, current_user["uid"])
     if not user or not user.billing_plan_id:
         return {"status": None}
@@ -1697,11 +1849,16 @@ def subscription_status(current_user: dict = Depends(rate_limit(30, 60, "billing
 
 
 @app.post("/api/subscriptions")
-def create_subscription(req: SubscriptionRequest, request: Request,
-                        current_user: dict = Depends(rate_limit(10, 300, "buy")),
-                        db: Session = Depends(get_tenant_db)):
+def create_subscription(
+    req: SubscriptionRequest,
+    request: Request,
+    current_user: dict = Depends(rate_limit(10, 300, "buy")),
+    db: Session = Depends(get_tenant_db),
+):
     if req.currency == "INR" and not razorpay_client:
-        raise HTTPException(503, "Configure Razorpay keys and the webhook secret before checkout.")
+        raise HTTPException(
+            503, "Configure Razorpay keys and the webhook secret before checkout."
+        )
     uid = current_user["uid"]
     user = _ensure_user(db, uid)
     has_existing = bool(user.razorpay_subscription_id or user.paypal_subscription_id)
@@ -1710,13 +1867,19 @@ def create_subscription(req: SubscriptionRequest, request: Request,
 
     if has_existing:
         if not user.billing_plan_id:
-            raise HTTPException(409, "Contact support to review your existing subscription.")
+            raise HTTPException(
+                409, "Contact support to review your existing subscription."
+            )
         # Fetch remote subscription state outside row locks.
         provider, remote = _fetch_remote_subscription(user)
         user = _lock_subscription(db, uid)
         _apply_remote_subscription(user, provider, remote)
         if user.billing_status == "created":
-            if (user.billing_tier, user.billing_cycle, user.billing_currency) == (req.tier, req.plan, req.currency):
+            if (user.billing_tier, user.billing_cycle, user.billing_currency) == (
+                req.tier,
+                req.plan,
+                req.currency,
+            ):
                 if user.paypal_subscription_id:
                     approval_url = user.paypal_approval_url
                     db.commit()
@@ -1726,27 +1889,48 @@ def create_subscription(req: SubscriptionRequest, request: Request,
                     db.commit()
                     return {"subscription_id": sub_id, "key": RAZORPAY_KEY_ID}
             db.commit()
-            raise HTTPException(409, "Cancel your unfinished checkout before choosing another plan.")
-        if user.billing_status not in _TERMINAL or (user.paid_until and user.paid_until > utcnow()):
+            raise HTTPException(
+                409, "Cancel your unfinished checkout before choosing another plan."
+            )
+        if user.billing_status not in _TERMINAL or (
+            user.paid_until and user.paid_until > utcnow()
+        ):
             db.commit()
-            raise HTTPException(409, "You already have a subscription. Check its status before subscribing again.")
+            raise HTTPException(
+                409,
+                "You already have a subscription. Check its status before subscribing again.",
+            )
         db.commit()
 
     # External HTTP plan/subscription creation happens outside any FOR UPDATE lock.
     if req.currency == "USD":
         plan, subscription_id, approval_url = _create_paypal_remote(
-            db, uid, old_pp_id, old_rzp_id, req.tier, req.plan, request.headers.get("origin")
+            db,
+            uid,
+            old_pp_id,
+            old_rzp_id,
+            req.tier,
+            req.plan,
+            request.headers.get("origin"),
         )
         locked = _lock_subscription(db, uid)
-        if locked.billing_status == "created" and locked.paypal_subscription_id == subscription_id:
+        if (
+            locked.billing_status == "created"
+            and locked.paypal_subscription_id == subscription_id
+        ):
             db.commit()
             return {"provider": "paypal", "approval_url": approval_url}
         if locked.billing_status == "created":
             db.commit()
-            raise HTTPException(409, "Cancel your unfinished checkout before choosing another plan.")
+            raise HTTPException(
+                409, "Cancel your unfinished checkout before choosing another plan."
+            )
         if locked.billing_status not in _TERMINAL and locked.billing_status is not None:
             db.commit()
-            raise HTTPException(409, "You already have a subscription. Check its status before subscribing again.")
+            raise HTTPException(
+                409,
+                "You already have a subscription. Check its status before subscribing again.",
+            )
         locked.paypal_subscription_id = subscription_id
         locked.paypal_approval_url = approval_url
         locked.razorpay_subscription_id = None
@@ -1762,21 +1946,33 @@ def create_subscription(req: SubscriptionRequest, request: Request,
 
     plan_id = _plan_id(db, req)
     db.commit()  # Commit cached BillingPlan row before external Razorpay call.
-    sub = _gateway(razorpay_client.subscription.create, {
-        "plan_id": plan_id, "quantity": 1, "customer_notify": True,
-        "total_count": 120 if req.plan == "monthly" else 10,
-        "expire_by": int(time.time()) + 1800,
-    }, checkout_currency=req.currency)
+    sub = _gateway(
+        razorpay_client.subscription.create,
+        {
+            "plan_id": plan_id,
+            "quantity": 1,
+            "customer_notify": True,
+            "total_count": 120 if req.plan == "monthly" else 10,
+            "expire_by": int(time.time()) + 1800,
+        },
+        checkout_currency=req.currency,
+    )
     locked = _lock_subscription(db, uid)
-    if locked.billing_status == "created" and (
-        locked.billing_tier, locked.billing_cycle, locked.billing_currency
-    ) == (req.tier, req.plan, req.currency) and locked.razorpay_subscription_id:
+    if (
+        locked.billing_status == "created"
+        and (locked.billing_tier, locked.billing_cycle, locked.billing_currency)
+        == (req.tier, req.plan, req.currency)
+        and locked.razorpay_subscription_id
+    ):
         existing_sub_id = locked.razorpay_subscription_id
         db.commit()
         return {"subscription_id": existing_sub_id, "key": RAZORPAY_KEY_ID}
     if locked.billing_status not in _TERMINAL and locked.billing_status is not None:
         db.commit()
-        raise HTTPException(409, "You already have a subscription. Check its status before subscribing again.")
+        raise HTTPException(
+            409,
+            "You already have a subscription. Check its status before subscribing again.",
+        )
     locked.razorpay_subscription_id = sub["id"]
     locked.paypal_subscription_id = None
     locked.paypal_approval_url = None
@@ -1800,7 +1996,9 @@ def upgrade_subscription(
 ):
     """Start an Indie -> Startup -> Agency upgrade without revoking active access until paid."""
     if req.currency == "INR" and not razorpay_client:
-        raise HTTPException(503, "Configure Razorpay keys and the webhook secret before upgrading.")
+        raise HTTPException(
+            503, "Configure Razorpay keys and the webhook secret before upgrading."
+        )
 
     uid = current_user["uid"]
     user = _ensure_user(db, uid)
@@ -1817,7 +2015,13 @@ def upgrade_subscription(
 
     if req.currency == "USD":
         plan_id, subscription_id, approval_url = _create_paypal_remote(
-            db, uid, old_pp_id, old_rzp_id, req.tier, req.plan, request.headers.get("origin"),
+            db,
+            uid,
+            old_pp_id,
+            old_rzp_id,
+            req.tier,
+            req.plan,
+            request.headers.get("origin"),
             request_salt=salt,
         )
         locked = _lock_subscription(db, uid)
@@ -1844,11 +2048,17 @@ def upgrade_subscription(
 
     plan_id = _plan_id(db, req)
     db.commit()
-    sub = _gateway(razorpay_client.subscription.create, {
-        "plan_id": plan_id, "quantity": 1, "customer_notify": True,
-        "total_count": 120 if req.plan == "monthly" else 10,
-        "expire_by": int(time.time()) + 1800,
-    }, checkout_currency=req.currency)
+    sub = _gateway(
+        razorpay_client.subscription.create,
+        {
+            "plan_id": plan_id,
+            "quantity": 1,
+            "customer_notify": True,
+            "total_count": 120 if req.plan == "monthly" else 10,
+            "expire_by": int(time.time()) + 1800,
+        },
+        checkout_currency=req.currency,
+    )
     locked = _lock_subscription(db, uid)
     # Preserve subscription_tier and paid_until until payment completes.
     locked.razorpay_subscription_id = sub["id"]
@@ -1872,21 +2082,35 @@ def upgrade_subscription(
     }
 
 
-def _verify_legacy_order(req: LegacyOrderVerifyRequest, current_user: dict, db: Session):
+def _verify_legacy_order(
+    req: LegacyOrderVerifyRequest, current_user: dict, db: Session
+):
     """Complete an outstanding order issued before subscription checkout."""
     if not PAYMENTS_ENABLED:
-        raise HTTPException(status_code=503, detail="Payments are not configured on this deployment.")
+        raise HTTPException(
+            status_code=503, detail="Payments are not configured on this deployment."
+        )
 
     user_id = current_user["uid"]
-    order = db.query(PaymentOrder).filter(PaymentOrder.order_id == req.razorpay_order_id).first()
+    order = (
+        db.query(PaymentOrder)
+        .filter(PaymentOrder.order_id == req.razorpay_order_id)
+        .first()
+    )
     if order is None:
         raise HTTPException(status_code=404, detail="Unknown payment order.")
     if order.user_id != user_id:
-        logger.warning("User %s attempted to redeem order owned by %s", user_id, order.user_id)
+        logger.warning(
+            "User %s attempted to redeem order owned by %s", user_id, order.user_id
+        )
         raise HTTPException(status_code=404, detail="Unknown payment order.")
     if order.status == "paid":
         user_record = _ensure_user(db, user_id)
-        return {"status": "success", "tier": user_record.effective_tier, "credits": user_record.credits}
+        return {
+            "status": "success",
+            "tier": user_record.effective_tier,
+            "credits": user_record.credits,
+        }
 
     expected_amount = order.amount
     expected_currency = str(order.currency or "INR").upper()
@@ -1894,17 +2118,26 @@ def _verify_legacy_order(req: LegacyOrderVerifyRequest, current_user: dict, db: 
     raw_order_plan = order.plan
 
     try:
-        razorpay_client.utility.verify_payment_signature({
-            "razorpay_order_id": req.razorpay_order_id,
-            "razorpay_payment_id": req.razorpay_payment_id,
-            "razorpay_signature": req.razorpay_signature,
-        })
+        razorpay_client.utility.verify_payment_signature(
+            {
+                "razorpay_order_id": req.razorpay_order_id,
+                "razorpay_payment_id": req.razorpay_payment_id,
+                "razorpay_signature": req.razorpay_signature,
+            }
+        )
     except razorpay.errors.SignatureVerificationError:
         # Never mutate order.status on a bad signature (prevents attacker DoS locking out a real order).
-        raise HTTPException(status_code=400, detail="Invalid payment signature.")
+        raise HTTPException(
+            status_code=400, detail="Invalid payment signature."
+        ) from None
     except Exception:
-        logger.exception("Payment signature verification errored for order %s", req.razorpay_order_id)
-        raise HTTPException(status_code=502, detail="Could not verify the payment. Please contact support.")
+        logger.exception(
+            "Payment signature verification errored for order %s", req.razorpay_order_id
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Could not verify the payment. Please contact support.",
+        ) from None
 
     try:
         # Fetch payment details outside any DB row lock.
@@ -1925,11 +2158,15 @@ def _verify_legacy_order(req: LegacyOrderVerifyRequest, current_user: dict, db: 
                 paid_status or "unknown",
                 paid_currency or "unknown",
             )
-            raise HTTPException(status_code=400, detail="Payment does not match the order.")
+            raise HTTPException(
+                status_code=400, detail="Payment does not match the order."
+            )
     except HTTPException:
         raise
     except (ValueError, TypeError, AttributeError) as exc:
-        raise HTTPException(502, "Could not confirm payment details. Please retry.") from exc
+        raise HTTPException(
+            502, "Could not confirm payment details. Please retry."
+        ) from exc
 
     try:
         tier, cycle = _parse_order_plan(raw_order_plan)
@@ -1947,7 +2184,11 @@ def _verify_legacy_order(req: LegacyOrderVerifyRequest, current_user: dict, db: 
             raise HTTPException(status_code=404, detail="Unknown payment order.")
         if locked_order.status == "paid":
             user_record = _ensure_user(db, user_id)
-            return {"status": "success", "tier": user_record.effective_tier, "credits": user_record.credits}
+            return {
+                "status": "success",
+                "tier": user_record.effective_tier,
+                "credits": user_record.credits,
+            }
 
         credits_to_grant = PLAN_CATALOG[tier][cycle]["credits"]
         user_record = _ensure_user(db, user_id)
@@ -1969,32 +2210,43 @@ def _verify_legacy_order(req: LegacyOrderVerifyRequest, current_user: dict, db: 
     except Exception:
         logger.exception("Failed to apply upgrade for order %s", expected_order_id)
         _safe_rollback(db)
-        raise HTTPException(status_code=500, detail="Payment captured but the upgrade failed. Please contact support.")
+        raise HTTPException(
+            status_code=500,
+            detail="Payment captured but the upgrade failed. Please contact support.",
+        ) from None
 
     logger.info("User %s upgraded to %s via order %s", user_id, tier, expected_order_id)
     return {"status": "success", "tier": tier, "credits": user_record.credits}
 
 
 @app.post("/api/user/verify-payment")
-def verify_payment(req: PaymentVerifyRequest | LegacyOrderVerifyRequest,
-                   current_user: dict = Depends(rate_limit(15, 300, "verify")),
-                   db: Session = Depends(get_tenant_db)):
+def verify_payment(
+    req: PaymentVerifyRequest | LegacyOrderVerifyRequest,
+    current_user: dict = Depends(rate_limit(15, 300, "verify")),
+    db: Session = Depends(get_tenant_db),
+):
     if isinstance(req, LegacyOrderVerifyRequest):
         return _verify_legacy_order(req, current_user, db)
     if not razorpay_client:
         raise HTTPException(503, "Payments are not configured.")
     uid = current_user["uid"]
     user = db.query(UserSubscription).filter_by(user_id=uid).first()
-    if not user or not user.billing_plan_id or user.razorpay_subscription_id != req.razorpay_subscription_id:
+    if (
+        not user
+        or not user.billing_plan_id
+        or user.razorpay_subscription_id != req.razorpay_subscription_id
+    ):
         raise HTTPException(404, "Subscription not found.")
     try:
-        razorpay_client.utility.verify_subscription_payment_signature({
-            "razorpay_subscription_id": user.razorpay_subscription_id,
-            "razorpay_payment_id": req.razorpay_payment_id,
-            "razorpay_signature": req.razorpay_signature,
-        })
+        razorpay_client.utility.verify_subscription_payment_signature(
+            {
+                "razorpay_subscription_id": user.razorpay_subscription_id,
+                "razorpay_payment_id": req.razorpay_payment_id,
+                "razorpay_signature": req.razorpay_signature,
+            }
+        )
     except razorpay.errors.SignatureVerificationError:
-        raise HTTPException(400, "Invalid subscription signature.")
+        raise HTTPException(400, "Invalid subscription signature.") from None
     # Fetch remote subscription state outside row locks.
     remote = _fetch_razorpay_sub(user.razorpay_subscription_id)
     locked = _lock_subscription(db, uid)
@@ -2002,12 +2254,18 @@ def verify_payment(req: PaymentVerifyRequest | LegacyOrderVerifyRequest,
     db.commit()
     if not locked.paid_cycles or locked.effective_tier == "free":
         return JSONResponse(status_code=202, content={"status": "pending"})
-    return {"status": "success", "tier": locked.effective_tier, "credits": locked.credits}
+    return {
+        "status": "success",
+        "tier": locked.effective_tier,
+        "credits": locked.credits,
+    }
 
 
 @app.post("/api/subscriptions/cancel")
-def cancel_subscription(current_user: dict = Depends(rate_limit(10, 300, "cancel")),
-                        db: Session = Depends(get_tenant_db)):
+def cancel_subscription(
+    current_user: dict = Depends(rate_limit(10, 300, "cancel")),
+    db: Session = Depends(get_tenant_db),
+):
     uid = current_user["uid"]
     user = db.query(UserSubscription).filter_by(user_id=uid).first()
     if not user or not user.billing_plan_id:
@@ -2021,14 +2279,22 @@ def cancel_subscription(current_user: dict = Depends(rate_limit(10, 300, "cancel
             raise HTTPException(502, "PayPal returned an unknown subscription status.")
         cancelled_now = False
         if status not in _TERMINAL:
-            paypal.request("POST", f"/v1/billing/subscriptions/{pp_sub_id}/cancel",
-                           body={"reason": "Cancelled by the customer in Tuff"})
+            paypal.request(
+                "POST",
+                f"/v1/billing/subscriptions/{pp_sub_id}/cancel",
+                body={"reason": "Cancelled by the customer in Tuff"},
+            )
             status = "cancelled"
             cancelled_now = True
         locked = _lock_subscription(db, uid)
-        if remote.get("id") != locked.paypal_subscription_id or remote.get("plan_id") != locked.billing_plan_id:
+        if (
+            remote.get("id") != locked.paypal_subscription_id
+            or remote.get("plan_id") != locked.billing_plan_id
+        ):
             db.commit()
-            raise HTTPException(502, "PayPal subscription does not match the original checkout.")
+            raise HTTPException(
+                502, "PayPal subscription does not match the original checkout."
+            )
         locked.billing_status = status
         if cancelled_now:
             locked.cancel_requested = True
@@ -2067,7 +2333,9 @@ def admin_billing_health(
     return {
         "status": "ok",
         "razorpay_enabled": PAYMENTS_ENABLED,
-        "razorpay_webhook_configured": bool(rzp_wh and not _is_placeholder_value(rzp_wh)),
+        "razorpay_webhook_configured": bool(
+            rzp_wh and not _is_placeholder_value(rzp_wh)
+        ),
         "paypal_enabled": bool(pp_id and pp_secret and pp_wh),
         "paypal_mode": os.getenv("PAYPAL_MODE", "sandbox").strip().lower(),
     }
@@ -2078,9 +2346,12 @@ async def _webhook_body(request: Request):
 
 
 _PAYPAL_SUBSCRIPTION_EVENTS = {
-    "BILLING.SUBSCRIPTION.ACTIVATED", "BILLING.SUBSCRIPTION.UPDATED",
-    "BILLING.SUBSCRIPTION.CANCELLED", "BILLING.SUBSCRIPTION.EXPIRED",
-    "BILLING.SUBSCRIPTION.SUSPENDED", "BILLING.SUBSCRIPTION.PAYMENT.FAILED",
+    "BILLING.SUBSCRIPTION.ACTIVATED",
+    "BILLING.SUBSCRIPTION.UPDATED",
+    "BILLING.SUBSCRIPTION.CANCELLED",
+    "BILLING.SUBSCRIPTION.EXPIRED",
+    "BILLING.SUBSCRIPTION.SUSPENDED",
+    "BILLING.SUBSCRIPTION.PAYMENT.FAILED",
 }
 
 
@@ -2089,25 +2360,35 @@ def _grant_paypal_payment(db, user, sale):
     price = PLAN_CATALOG[user.billing_tier][user.billing_cycle]
     amount = sale.get("amount", {})
     if (
-        not isinstance(sale_id, str) or not sale_id
+        not isinstance(sale_id, str)
+        or not sale_id
         or amount.get("currency") != "USD"
-        or decimal_amount(amount.get("total")) != decimal_amount(price["usd_cents"]) / 100
+        or decimal_amount(amount.get("total"))
+        != decimal_amount(price["usd_cents"]) / 100
     ):
-        raise HTTPException(422, "PayPal payment does not match the subscription price.")
+        raise HTTPException(
+            422, "PayPal payment does not match the subscription price."
+        )
     if db.get(PayPalSale, sale_id):
         return
     try:
         paid_at = datetime.fromisoformat(sale["create_time"].replace("Z", "+00:00"))
         if not paid_at.tzinfo:
             raise ValueError("Missing offset")
-        paid_at = paid_at.astimezone(timezone.utc).replace(tzinfo=None)
+        paid_at = paid_at.astimezone(UTC).replace(tzinfo=None)
     except (KeyError, AttributeError, ValueError) as exc:
         raise HTTPException(422, "PayPal payment timestamp is invalid.") from exc
     offset = 12 if user.billing_cycle == "yearly" else 1
     year, month = divmod(paid_at.year * 12 + paid_at.month - 1 + offset, 12)
     month += 1
-    end = paid_at.replace(year=year, month=month, day=min(paid_at.day, monthrange(year, month)[1]))
-    db.add(PayPalSale(sale_id=sale_id, subscription_id=user.paypal_subscription_id, paid_until=end))
+    end = paid_at.replace(
+        year=year, month=month, day=min(paid_at.day, monthrange(year, month)[1])
+    )
+    db.add(
+        PayPalSale(
+            sale_id=sale_id, subscription_id=user.paypal_subscription_id, paid_until=end
+        )
+    )
     user.paid_until = max(user.paid_until or end, end)
     user.paid_cycles = (user.paid_cycles or 0) + 1
     user.subscription_tier = user.billing_tier
@@ -2144,7 +2425,12 @@ def paypal_webhook(
     bind_rls_user(db, owner_uid)
 
     if sale:
-        user = db.query(UserSubscription).filter_by(paypal_subscription_id=sub_id).with_for_update().first()
+        user = (
+            db.query(UserSubscription)
+            .filter_by(paypal_subscription_id=sub_id)
+            .with_for_update()
+            .first()
+        )
         if not user:
             return {"status": "ignored"}
         _grant_paypal_payment(db, user, resource)
@@ -2153,7 +2439,12 @@ def paypal_webhook(
 
     # Fetch remote subscription state outside the row lock.
     remote = _fetch_paypal_sub(sub_id, paypal)
-    user = db.query(UserSubscription).filter_by(paypal_subscription_id=sub_id).with_for_update().first()
+    user = (
+        db.query(UserSubscription)
+        .filter_by(paypal_subscription_id=sub_id)
+        .with_for_update()
+        .first()
+    )
     if not user:
         return {"status": "ignored"}
     _apply_paypal_sub(user, remote)
@@ -2171,19 +2462,27 @@ def razorpay_webhook(
     """Handle Razorpay server-to-server webhooks with HMAC-SHA256 verification."""
     secret = os.getenv("RAZORPAY_WEBHOOK_SECRET", "").strip()
     if not secret or _is_placeholder_value(secret):
-        raise HTTPException(status_code=503, detail="Razorpay webhook verification is not configured.")
+        raise HTTPException(
+            status_code=503, detail="Razorpay webhook verification is not configured."
+        )
 
     signature = request.headers.get("x-razorpay-signature", "")
     if not verify_razorpay_webhook_signature(raw_body, signature, secret):
-        raise HTTPException(status_code=401, detail="Invalid Razorpay webhook signature.")
+        raise HTTPException(
+            status_code=401, detail="Invalid Razorpay webhook signature."
+        )
 
     try:
         payload = json.loads(raw_body.decode("utf-8"))
     except Exception:
-        raise HTTPException(status_code=400, detail="Webhook body must be valid JSON.")
+        raise HTTPException(
+            status_code=400, detail="Webhook body must be valid JSON."
+        ) from None
 
     if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="Webhook body must be a JSON object.")
+        raise HTTPException(
+            status_code=400, detail="Webhook body must be a JSON object."
+        )
 
     event_type = str(payload.get("event") or "unknown").strip()
     provider_event_id = (
@@ -2192,15 +2491,23 @@ def razorpay_webhook(
         or f"rzp_{hashlib.sha256(raw_body).hexdigest()}"
     )
 
-    payload_obj = payload.get("payload") if isinstance(payload.get("payload"), dict) else {}
+    payload_obj = (
+        payload.get("payload") if isinstance(payload.get("payload"), dict) else {}
+    )
     payment_entity = (payload_obj.get("payment") or {}).get("entity") or {}
     order_entity = (payload_obj.get("order") or {}).get("entity") or {}
     order_id = payment_entity.get("order_id") or order_entity.get("id")
     payment_id = payment_entity.get("id")
-    notes = payment_entity.get("notes") if isinstance(payment_entity.get("notes"), dict) else {}
+    notes = (
+        payment_entity.get("notes")
+        if isinstance(payment_entity.get("notes"), dict)
+        else {}
+    )
     if not notes and isinstance(order_entity.get("notes"), dict):
         notes = order_entity.get("notes")
-    event_user_id = notes.get("user_id") if isinstance(notes.get("user_id"), str) else None
+    event_user_id = (
+        notes.get("user_id") if isinstance(notes.get("user_id"), str) else None
+    )
 
     existing = (
         db.query(PaymentWebhookEvent)
@@ -2241,12 +2548,19 @@ def razorpay_webhook(
         db.add(webhook_event)
 
         if event_type.startswith("subscription.") and remote_sub is not None and sub_id:
-            user = db.query(UserSubscription).filter_by(razorpay_subscription_id=sub_id).with_for_update().one_or_none()
+            user = (
+                db.query(UserSubscription)
+                .filter_by(razorpay_subscription_id=sub_id)
+                .with_for_update()
+                .one_or_none()
+            )
             if user and user.billing_plan_id:
                 webhook_event.user_id = user.user_id
                 _apply_razorpay_sub(user, remote_sub)
 
-        elif event_type in {"payment.captured", "order.paid"} and order_id and owner_uid:
+        elif (
+            event_type in {"payment.captured", "order.paid"} and order_id and owner_uid
+        ):
             order = (
                 db.query(PaymentOrder)
                 .filter(PaymentOrder.order_id == order_id)
@@ -2256,13 +2570,20 @@ def razorpay_webhook(
             if order is not None and order.status != "paid":
                 raw_amount = payment_entity.get("amount")
                 if raw_amount is None:
-                    raw_amount = order_entity.get("amount_paid", order_entity.get("amount"))
-                raw_currency = payment_entity.get("currency") or order_entity.get("currency")
+                    raw_amount = order_entity.get(
+                        "amount_paid", order_entity.get("amount")
+                    )
+                raw_currency = payment_entity.get("currency") or order_entity.get(
+                    "currency"
+                )
                 try:
                     amount_mismatch = int(raw_amount) < order.amount
                 except (TypeError, ValueError):
                     amount_mismatch = True
-                currency_mismatch = str(raw_currency or "").strip().upper() != str(order.currency).upper()
+                currency_mismatch = (
+                    str(raw_currency or "").strip().upper()
+                    != str(order.currency).upper()
+                )
                 if amount_mismatch or currency_mismatch:
                     logger.warning(
                         "Razorpay webhook event %s rejected for order %s (amount_mismatch=%s, currency_mismatch=%s)",
@@ -2275,7 +2596,9 @@ def razorpay_webhook(
                     return {"status": "ignored", "event_id": provider_event_id}
 
                 try:
-                    tier, cycle = _parse_order_plan(order.plan, fallback_tier=notes.get("tier"))
+                    tier, cycle = _parse_order_plan(
+                        order.plan, fallback_tier=notes.get("tier")
+                    )
                 except ValueError as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -2316,15 +2639,27 @@ def razorpay_webhook(
         raise
     except IntegrityError:
         _safe_rollback(db)
-        if not db.query(PaymentWebhookEvent).filter_by(provider_event_id=provider_event_id).first():
+        if (
+            not db.query(PaymentWebhookEvent)
+            .filter_by(provider_event_id=provider_event_id)
+            .first()
+        ):
             raise
         return {"status": "duplicate", "event_id": provider_event_id}
     except Exception:
-        logger.exception("Failed processing Razorpay webhook event %s", provider_event_id)
+        logger.exception(
+            "Failed processing Razorpay webhook event %s", provider_event_id
+        )
         _safe_rollback(db)
-        raise HTTPException(status_code=500, detail="Could not process Razorpay webhook.")
+        raise HTTPException(
+            status_code=500, detail="Could not process Razorpay webhook."
+        ) from None
 
-    return {"status": "processed", "event_id": provider_event_id, "event_type": event_type}
+    return {
+        "status": "processed",
+        "event_id": provider_event_id,
+        "event_type": event_type,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2342,7 +2677,9 @@ def aws_eventbridge_webhook(
     """Receive signed SNS/EventBridge deletion events authenticated via per-tenant token."""
     raw_token = request.headers.get("x-tuff-webhook-token", "").strip()
     if not raw_token:
-        raise HTTPException(status_code=401, detail="Missing X-Tuff-Webhook-Token header.")
+        raise HTTPException(
+            status_code=401, detail="Missing X-Tuff-Webhook-Token header."
+        )
 
     token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
     lookup = _lookup_webhook_token(db, token_hash)
@@ -2355,10 +2692,14 @@ def aws_eventbridge_webhook(
     try:
         payload = json.loads(raw_body.decode("utf-8"))
     except Exception:
-        raise HTTPException(status_code=400, detail="Request body must be JSON.")
+        raise HTTPException(
+            status_code=400, detail="Request body must be JSON."
+        ) from None
 
     if not isinstance(payload, dict):
-        raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+        raise HTTPException(
+            status_code=400, detail="Request body must be a JSON object."
+        )
 
     if not verify_sns_message(payload):
         raise HTTPException(status_code=401, detail="Invalid SNS message signature.")
@@ -2369,7 +2710,9 @@ def aws_eventbridge_webhook(
     topic_arn = topic_arn.strip()
 
     if pinned_topic_arn and pinned_topic_arn != topic_arn:
-        raise HTTPException(status_code=403, detail="SNS TopicArn does not match this connection.")
+        raise HTTPException(
+            status_code=403, detail="SNS TopicArn does not match this connection."
+        )
 
     conn = (
         db.query(AwsConnection)
@@ -2382,9 +2725,13 @@ def aws_eventbridge_webhook(
     try:
         if payload.get("Type") == "SubscriptionConfirmation":
             subscribe_url = payload.get("SubscribeURL")
-            if not subscribe_url or not (is_strict_sns_url(subscribe_url) or is_trusted_sns_url(subscribe_url)):
+            if not subscribe_url or not (
+                is_strict_sns_url(subscribe_url) or is_trusted_sns_url(subscribe_url)
+            ):
                 logger.warning("Refusing SNS confirmation for untrusted URL")
-                raise HTTPException(status_code=400, detail="Untrusted SNS confirmation URL.")
+                raise HTTPException(
+                    status_code=400, detail="Untrusted SNS confirmation URL."
+                )
 
             with httpx.Client(timeout=10.0, follow_redirects=False) as client:
                 confirm_resp = client.get(subscribe_url)
@@ -2393,7 +2740,11 @@ def aws_eventbridge_webhook(
             if not conn.webhook_topic_arn:
                 conn.webhook_topic_arn = topic_arn
                 db.commit()
-            logger.info("Confirmed SNS subscription for user %s connection %s", owner_uid, connection_id)
+            logger.info(
+                "Confirmed SNS subscription for user %s connection %s",
+                owner_uid,
+                connection_id,
+            )
             return {"status": "confirmed", "topic_arn": topic_arn}
 
         message_id = payload.get("MessageId")
@@ -2442,17 +2793,27 @@ def aws_eventbridge_webhook(
         elif event_name == "ReleaseAddress":
             deleted_resource_ids.append(request_parameters.get("allocationId"))
 
-        deleted_resource_ids = [r for r in deleted_resource_ids if isinstance(r, str) and r]
+        deleted_resource_ids = [
+            r for r in deleted_resource_ids if isinstance(r, str) and r
+        ]
         if not deleted_resource_ids:
             db.commit()
             return {"status": "ignored", "reason": "Not a recognized deletion event"}
 
-        logger.info("Resources %s deleted in AWS; pruning findings for %s", deleted_resource_ids, owner_uid)
+        logger.info(
+            "Resources %s deleted in AWS; pruning findings for %s",
+            deleted_resource_ids,
+            owner_uid,
+        )
 
-        log_query = db.query(InfrastructureLog).filter(InfrastructureLog.user_id == owner_uid)
+        log_query = db.query(InfrastructureLog).filter(
+            InfrastructureLog.user_id == owner_uid
+        )
         if conn.role_arn:
             log_query = log_query.filter(InfrastructureLog.role_arn == conn.role_arn)
-        recent_logs = log_query.order_by(desc(InfrastructureLog.timestamp)).limit(50).all()
+        recent_logs = (
+            log_query.order_by(desc(InfrastructureLog.timestamp)).limit(50).all()
+        )
 
         deleted = set(deleted_resource_ids)
         updated_count = 0
@@ -2467,7 +2828,11 @@ def aws_eventbridge_webhook(
         db.commit()
         if updated_count:
             logger.info("Updated %s infrastructure logs from AWS events", updated_count)
-        return {"status": "success", "updated_logs": updated_count, "message_id": message_id}
+        return {
+            "status": "success",
+            "updated_logs": updated_count,
+            "message_id": message_id,
+        }
 
     except IntegrityError:
         _safe_rollback(db)
@@ -2478,7 +2843,9 @@ def aws_eventbridge_webhook(
     except Exception:
         logger.exception("Error processing AWS webhook")
         _safe_rollback(db)
-        raise HTTPException(status_code=500, detail="Could not process the webhook event.")
+        raise HTTPException(
+            status_code=500, detail="Could not process the webhook event."
+        ) from None
 
 
 # ---------------------------------------------------------------------------
@@ -2493,7 +2860,9 @@ def get_aws_onboarding(
 ):
     """Return the user's server-generated ExternalId, CloudFormation & Terraform templates, Quick-Create URL, and saved IAM connections."""
     uid = current_user["uid"]
-    tuff_account_id = os.getenv("TUFF_AWS_ACCOUNT_ID", "").strip() or TUFF_AWS_ACCOUNT_ID
+    tuff_account_id = (
+        os.getenv("TUFF_AWS_ACCOUNT_ID", "").strip() or TUFF_AWS_ACCOUNT_ID
+    )
 
     try:
         # Concurrent onboarding requests must return the same ExternalId.
@@ -2522,7 +2891,11 @@ def get_aws_onboarding(
         external_id = placeholder.external_id
         if _is_placeholder_aws_account_id(tuff_account_id):
             tuff_account_id = ""
-        template = _build_cloudformation_template(external_id, tuff_account_id) if tuff_account_id else ""
+        template = (
+            _build_cloudformation_template(external_id, tuff_account_id)
+            if tuff_account_id
+            else ""
+        )
         terraform_module = (
             build_terraform_onboarding_module(external_id, tuff_account_id)
             if tuff_account_id
@@ -2533,24 +2906,28 @@ def get_aws_onboarding(
         if tuff_account_id and template_url.startswith("https://"):
             quick_create_url = (
                 "https://console.aws.amazon.com/cloudformation/home?#/stacks/quickcreate?"
-                + urlencode({
-                    "stackName": "TuffReadOnlyAuditRole",
-                    "param_TuffAwsAccountId": tuff_account_id,
-                    "param_ExternalId": external_id,
-                    "templateURL": template_url,
-                })
+                + urlencode(
+                    {
+                        "stackName": "TuffReadOnlyAuditRole",
+                        "param_TuffAwsAccountId": tuff_account_id,
+                        "param_ExternalId": external_id,
+                        "templateURL": template_url,
+                    }
+                )
             )
 
         configured = [_serialize_aws_connection(c) for c in connections if c.role_arn]
-        return JSONResponse(content={
-            "external_id": external_id,
-            "tuff_aws_account_id": tuff_account_id,
-            "cloudformation_template": template,
-            "terraform_module": terraform_module,
-            "quick_create_url": quick_create_url,
-            "onboarding_configured": bool(quick_create_url),
-            "connections": configured,
-        })
+        return JSONResponse(
+            content={
+                "external_id": external_id,
+                "tuff_aws_account_id": tuff_account_id,
+                "cloudformation_template": template,
+                "terraform_module": terraform_module,
+                "quick_create_url": quick_create_url,
+                "onboarding_configured": bool(quick_create_url),
+                "connections": configured,
+            }
+        )
     except Exception as exc:
         logger.exception("Failed to prepare AWS onboarding for %s", uid)
         _safe_rollback(db)
@@ -2558,8 +2935,11 @@ def get_aws_onboarding(
             raise HTTPException(
                 status_code=503,
                 detail="We couldn't reach our database right now. Please try again in a moment.",
-            )
-        raise HTTPException(status_code=500, detail="Could not load AWS setup details right now. Please try again.")
+            ) from exc
+        raise HTTPException(
+            status_code=500,
+            detail="Could not load AWS setup details right now. Please try again.",
+        ) from exc
 
 
 @app.post("/api/aws/connection")
@@ -2635,14 +3015,20 @@ def save_aws_connection(
                 engine.client("sts").get_caller_identity()
             except (NoCredentialsError, PartialCredentialsError) as exc:
                 _safe_rollback(db)
-                raise HTTPException(503, "The Tuff backend needs an AWS identity to assume this role.") from exc
+                raise HTTPException(
+                    503, "The Tuff backend needs an AWS identity to assume this role."
+                ) from exc
             except Exception as exc:
-                logger.warning("Failed to verify IAM role assumption for %s: %s", uid, _redact_secrets_in_text(str(exc)))
+                logger.warning(
+                    "Failed to verify IAM role assumption for %s: %s",
+                    uid,
+                    _redact_secrets_in_text(str(exc)),
+                )
                 _safe_rollback(db)
                 raise HTTPException(
                     status_code=400,
                     detail=_humanize_aws_error(exc, action="verify"),
-                )
+                ) from exc
 
         if is_new:
             db.add(conn)
@@ -2655,10 +3041,12 @@ def save_aws_connection(
 
         db.commit()
         db.refresh(conn)
-        return JSONResponse(content={
-            "status": "success",
-            "connection": _serialize_aws_connection(conn),
-        })
+        return JSONResponse(
+            content={
+                "status": "success",
+                "connection": _serialize_aws_connection(conn),
+            }
+        )
     except HTTPException:
         raise
     except Exception as exc:
@@ -2668,8 +3056,11 @@ def save_aws_connection(
             raise HTTPException(
                 status_code=503,
                 detail="We couldn't reach our database right now. Please try again in a moment.",
-            )
-        raise HTTPException(status_code=500, detail="Could not save your AWS connection right now. Please try again.")
+            ) from exc
+        raise HTTPException(
+            status_code=500,
+            detail="Could not save your AWS connection right now. Please try again.",
+        ) from exc
 
 
 @app.delete("/api/aws/connection/{connection_id}")
@@ -2708,13 +3099,17 @@ def delete_aws_connection(
                 replacement.is_default = True
 
         db.commit()
-        return JSONResponse(content={"status": "success", "message": "AWS connection deleted."})
+        return JSONResponse(
+            content={"status": "success", "message": "AWS connection deleted."}
+        )
     except HTTPException:
         raise
     except Exception:
         logger.exception("Failed to delete AWS connection %s", connection_id)
         _safe_rollback(db)
-        raise HTTPException(status_code=500, detail="Could not delete AWS connection.")
+        raise HTTPException(
+            status_code=500, detail="Could not delete AWS connection."
+        ) from None
 
 
 @app.post("/api/aws/connection/{connection_id}/default")
@@ -2734,7 +3129,10 @@ def set_default_aws_connection(
         if conn is None:
             raise HTTPException(status_code=404, detail="AWS connection not found.")
         if not (conn.role_arn or "").strip():
-            raise HTTPException(status_code=400, detail="AWS connection does not have a Role ARN configured.")
+            raise HTTPException(
+                status_code=400,
+                detail="AWS connection does not have a Role ARN configured.",
+            )
 
         db.query(AwsConnection).filter(
             AwsConnection.user_id == uid,
@@ -2744,16 +3142,20 @@ def set_default_aws_connection(
         conn.updated_at = utcnow()
         db.commit()
         db.refresh(conn)
-        return JSONResponse(content={
-            "status": "ok",
-            "connection": _serialize_aws_connection(conn),
-        })
+        return JSONResponse(
+            content={
+                "status": "ok",
+                "connection": _serialize_aws_connection(conn),
+            }
+        )
     except HTTPException:
         raise
     except Exception:
         logger.exception("Failed to set default AWS connection %s", connection_id)
         _safe_rollback(db)
-        raise HTTPException(status_code=500, detail="Could not set default AWS connection.")
+        raise HTTPException(
+            status_code=500, detail="Could not set default AWS connection."
+        ) from None
 
 
 @app.post("/api/aws/connection/{connection_id}/webhook-token")
@@ -2778,19 +3180,25 @@ def rotate_aws_webhook_token(
         conn.webhook_created_at = utcnow()
         db.commit()
         db.refresh(conn)
-        return JSONResponse(content={
-            "status": "success",
-            "connection_id": conn.id,
-            "webhook_token": raw_token,
-            "header": "X-Tuff-Webhook-Token",
-            "created_at": format_datetime(conn.webhook_created_at),
-        })
+        return JSONResponse(
+            content={
+                "status": "success",
+                "connection_id": conn.id,
+                "webhook_token": raw_token,
+                "header": "X-Tuff-Webhook-Token",
+                "created_at": format_datetime(conn.webhook_created_at),
+            }
+        )
     except HTTPException:
         raise
     except Exception:
-        logger.exception("Failed to rotate AWS webhook token for connection %s", connection_id)
+        logger.exception(
+            "Failed to rotate AWS webhook token for connection %s", connection_id
+        )
         _safe_rollback(db)
-        raise HTTPException(status_code=500, detail="Could not generate webhook token.")
+        raise HTTPException(
+            status_code=500, detail="Could not generate webhook token."
+        ) from None
 
 
 # ---------------------------------------------------------------------------
@@ -2817,17 +3225,23 @@ def _scan_global_resources(creds: dict) -> list:
         try:
             findings.extend(scanner() or [])
         except Exception as e:
-            logger.warning("Global %s scan failed: %s", label, _redact_secrets_in_text(str(e)))
+            logger.warning(
+                "Global %s scan failed: %s", label, _redact_secrets_in_text(str(e))
+            )
     return findings
 
 
 def _list_enabled_regions(creds: dict) -> list:
     from scan_runner import list_enabled_regions
 
-    return list_enabled_regions(creds, engine_builder=lambda c, r, db=None: _build_aws_engine(c, r))
+    return list_enabled_regions(
+        creds, engine_builder=lambda c, r, db=None: _build_aws_engine(c, r)
+    )
 
 
-def _notify_critical_security_drift(db: Session, uid: str, role_arn: Optional[str]) -> None:
+def _notify_critical_security_drift(
+    db: Session, uid: str, role_arn: str | None
+) -> None:
     """Best-effort dispatch to enabled channels when critical security drift appears."""
     try:
         logs = (
@@ -2854,7 +3268,10 @@ def _notify_critical_security_drift(db: Session, uid: str, role_arn: Optional[st
             return
         channels = (
             db.query(NotificationChannel)
-            .filter(NotificationChannel.user_id == uid, NotificationChannel.enabled == True)  # noqa: E712
+            .filter(
+                NotificationChannel.user_id == uid,
+                NotificationChannel.enabled == True,  # noqa: E712
+            )
             .all()
         )
         if not channels:
@@ -2890,7 +3307,9 @@ def _notify_critical_security_drift(db: Session, uid: str, role_arn: Optional[st
                 text_body=text_body,
             )
     except Exception:
-        logger.warning("Critical security drift notification dispatch failed for %s", uid)
+        logger.warning(
+            "Critical security drift notification dispatch failed for %s", uid
+        )
 
 
 @app.post("/api/analyze")
@@ -2902,7 +3321,7 @@ def analyze_infrastructure(
     user_id = current_user["uid"]
     creds = _resolve_aws_credentials(db, user_id, request)
 
-    def _app_engine_builder(c: dict, reg: str, db: Optional[Session] = None) -> AWSEngine:
+    def _app_engine_builder(c: dict, reg: str, db: Session | None = None) -> AWSEngine:
         if c.get("role_arn"):
             return AWSEngine(
                 region=reg,
@@ -2917,8 +3336,14 @@ def analyze_infrastructure(
             db=db,
         )
 
-    use_region_override = _scan_region if _scan_region is not _DEFAULT_SCAN_REGION_REF else None
-    use_global_override = _scan_global_resources if _scan_global_resources is not _DEFAULT_SCAN_GLOBAL_REF else None
+    use_region_override = (
+        _scan_region if _scan_region is not _DEFAULT_SCAN_REGION_REF else None
+    )
+    use_global_override = (
+        _scan_global_resources
+        if _scan_global_resources is not _DEFAULT_SCAN_GLOBAL_REF
+        else None
+    )
 
     try:
         result = execute_scan(
@@ -2937,42 +3362,47 @@ def analyze_infrastructure(
         )
         _notify_critical_security_drift(db, user_id, result.get("role_arn"))
         response_payload = {
-            k: v
-            for k, v in result.items()
-            if k not in {"stored_findings", "role_arn"}
+            k: v for k, v in result.items() if k not in {"stored_findings", "role_arn"}
         }
         return JSONResponse(content=response_payload)
     except QuotaExhaustedError as exc:
-        raise HTTPException(status_code=402, detail={
-            "code": "TUFF_CREDITS_EXHAUSTED",
-            "message": str(exc),
-        })
+        raise HTTPException(
+            status_code=402,
+            detail={
+                "code": "TUFF_CREDITS_EXHAUSTED",
+                "message": str(exc),
+            },
+        ) from exc
     except AiUnavailableError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=str(exc))
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except AllRegionsFailedError as exc:
         friendly = (
             _humanize_aws_error(exc.first_error, action="scan")
             if exc.first_error is not None
             else str(exc)
         )
-        raise HTTPException(status_code=400, detail=friendly)
+        raise HTTPException(status_code=400, detail=friendly) from exc
     except HTTPException:
         raise
     except Exception as exc:
         logger.exception("Core infrastructure analysis failed for user %s", user_id)
         if _is_fatal_aws_auth_error(exc):
-            raise HTTPException(status_code=400, detail=_humanize_aws_error(exc, action="scan"))
+            raise HTTPException(
+                status_code=400, detail=_humanize_aws_error(exc, action="scan")
+            ) from exc
         raise HTTPException(
             status_code=500,
             detail="We couldn't finish scanning your AWS account right now. Please try again in a moment.",
-        )
+        ) from exc
 
 
 _DEFAULT_SCAN_REGION_REF = _scan_region
 _DEFAULT_SCAN_GLOBAL_REF = _scan_global_resources
 
 
-def _build_finding_payload(finding: dict, analysis: dict, requested_region: str) -> dict:
+def _build_finding_payload(
+    finding: dict, analysis: dict, requested_region: str
+) -> dict:
     from scan_runner import build_finding_payload
 
     return build_finding_payload(finding, analysis, requested_region)
@@ -3021,7 +3451,9 @@ def _finding_for_execute_request(request: ExecuteRequest) -> dict:
     }
 
 
-def _run_preflight_check(aws_engine: AWSEngine, action_type: str, resource_id: str) -> None:
+def _run_preflight_check(
+    aws_engine: AWSEngine, action_type: str, resource_id: str
+) -> None:
     if action_type in {"stop_instance", "scale_instance"}:
         aws_engine.assert_instance_stoppable(resource_id)
     elif action_type == "delete_instance":
@@ -3063,8 +3495,14 @@ def confirm_remediation(
     except HTTPException:
         raise
     except Exception as exc:
-        logger.exception("Preflight check failed for %s on %s", request.action_type, request.resource_id)
-        raise HTTPException(status_code=502, detail=_humanize_aws_error(exc, action="execute"))
+        logger.exception(
+            "Preflight check failed for %s on %s",
+            request.action_type,
+            request.resource_id,
+        )
+        raise HTTPException(
+            status_code=502, detail=_humanize_aws_error(exc, action="execute")
+        ) from exc
 
     issued = issue_confirmation(
         db,
@@ -3076,11 +3514,13 @@ def confirm_remediation(
         connection_id=creds.get("connection_id"),
         scan_id=request.scan_id,
     )
-    return JSONResponse(content={
-        "status": "confirmed",
-        **issued,
-        "artifacts": artifacts,
-    })
+    return JSONResponse(
+        content={
+            "status": "confirmed",
+            **issued,
+            "artifacts": artifacts,
+        }
+    )
 
 
 @app.post("/api/execute")
@@ -3096,7 +3536,11 @@ def execute_remediation(
     if is_destructive(request.action_type):
         logger.warning(
             "Destructive action requested: user=%s action=%s resource=%s region=%s dry_run=%s",
-            user_id, request.action_type, request.resource_id, request.region, request.dry_run,
+            user_id,
+            request.action_type,
+            request.resource_id,
+            request.region,
+            request.dry_run,
         )
         if not request.dry_run:
             _require_feature(db, user_id, "destructive_remediation")
@@ -3113,7 +3557,10 @@ def execute_remediation(
                 )
 
     if not request.dry_run:
-        if is_destructive(request.action_type) and request.confirm_resource_id != request.resource_id:
+        if (
+            is_destructive(request.action_type)
+            and request.confirm_resource_id != request.resource_id
+        ):
             raise HTTPException(
                 status_code=400,
                 detail="For destructive actions, confirm_resource_id must exactly match resource_id.",
@@ -3140,7 +3587,10 @@ def execute_remediation(
     try:
         logger.info(
             "Execution command %s for %s (user %s dry_run=%s)",
-            request.action_type, request.resource_id, user_id, request.dry_run,
+            request.action_type,
+            request.resource_id,
+            user_id,
+            request.dry_run,
         )
         aws_engine = _build_aws_engine(creds, request.region)
         resource_id = request.resource_id
@@ -3148,18 +3598,20 @@ def execute_remediation(
         if request.dry_run:
             _run_preflight_check(aws_engine, request.action_type, resource_id)
 
-            return JSONResponse(content={
-                "status": "dry_run",
-                "dry_run": True,
-                "action_type": request.action_type,
-                "resource_id": resource_id,
-                "message": (
-                    f"Dry-run pre-flight passed for {request.action_type} on {resource_id}. "
-                    "No AWS resources were mutated."
-                ),
-                "artifacts": artifacts,
-                "timestamp": format_datetime(utcnow()),
-            })
+            return JSONResponse(
+                content={
+                    "status": "dry_run",
+                    "dry_run": True,
+                    "action_type": request.action_type,
+                    "resource_id": resource_id,
+                    "message": (
+                        f"Dry-run pre-flight passed for {request.action_type} on {resource_id}. "
+                        "No AWS resources were mutated."
+                    ),
+                    "artifacts": artifacts,
+                    "timestamp": format_datetime(utcnow()),
+                }
+            )
 
         if request.action_type == "stop_instance":
             aws_engine.assert_instance_stoppable(resource_id)
@@ -3189,14 +3641,18 @@ def execute_remediation(
             msg = f"Stopped idle RDS instance {resource_id}. Storage is still billed while stopped."
 
         elif request.action_type == "delete_rds":
-            pages = aws_engine.client("rds").describe_db_instances(DBInstanceIdentifier=resource_id)
+            pages = aws_engine.client("rds").describe_db_instances(
+                DBInstanceIdentifier=resource_id
+            )
             databases = pages.get("DBInstances") or []
             if databases and databases[0].get("DeletionProtection"):
                 raise RuntimeError(
                     f"RDS {resource_id} has deletion protection enabled. "
                     "Disable it in AWS, then retry."
                 )
-            snapshot_id = f"tuff-final-{resource_id[:30]}-{utcnow().strftime('%Y%m%d%H%M%S')}"
+            snapshot_id = (
+                f"tuff-final-{resource_id[:30]}-{utcnow().strftime('%Y%m%d%H%M%S')}"
+            )
             aws_engine.client("rds").delete_db_instance(
                 DBInstanceIdentifier=resource_id,
                 SkipFinalSnapshot=False,
@@ -3228,7 +3684,9 @@ def execute_remediation(
             aws_engine.assert_instance_stoppable(resource_id)
             ec2 = aws_engine.client("ec2")
             target_type = request.target_type or "t3.micro"
-            logger.info("Stopping %s for async rightsizing to %s", resource_id, target_type)
+            logger.info(
+                "Stopping %s for async rightsizing to %s", resource_id, target_type
+            )
             ec2.stop_instances(InstanceIds=[resource_id])
             job_id = str(uuid.uuid4())
             msg = f"Stopping {resource_id} before resizing to {target_type}."
@@ -3281,19 +3739,25 @@ def execute_remediation(
             role_arn=creds.get("role_arn") or None,
             resource_id=resource_id,
             action_type=request.action_type,
-            result={"status": "success", "message": msg, "timestamp": format_datetime(utcnow())},
+            result={
+                "status": "success",
+                "message": msg,
+                "timestamp": format_datetime(utcnow()),
+            },
             execution_status="success",
         )
         db.add(exec_log)
         db.commit()
 
-        return JSONResponse(content={
-            "status": "success",
-            "message": msg,
-            "artifacts": artifacts,
-            "timestamp": format_datetime(utcnow()),
-            "execution_id": exec_log.id,
-        })
+        return JSONResponse(
+            content={
+                "status": "success",
+                "message": msg,
+                "artifacts": artifacts,
+                "timestamp": format_datetime(utcnow()),
+                "execution_id": exec_log.id,
+            }
+        )
 
     except HTTPException:
         raise
@@ -3330,7 +3794,7 @@ def execute_remediation(
             logger.exception("Failed to persist execution failure")
             _safe_rollback(db)
 
-        raise HTTPException(status_code=502, detail=user_message)
+        raise HTTPException(status_code=502, detail=user_message) from e
 
 
 @app.get("/api/execute/jobs/{job_id}")
@@ -3349,12 +3813,17 @@ def get_remediation_job(
     if job is None:
         raise HTTPException(status_code=404, detail="Remediation job not found.")
 
-    if job.status not in {"completed", "failed"} and job.action_type == "scale_instance":
+    if (
+        job.status not in {"completed", "failed"}
+        and job.action_type == "scale_instance"
+    ):
         conn = None
         if job.connection_id is not None:
             conn = (
                 db.query(AwsConnection)
-                .filter(AwsConnection.id == job.connection_id, AwsConnection.user_id == uid)
+                .filter(
+                    AwsConnection.id == job.connection_id, AwsConnection.user_id == uid
+                )
                 .first()
             )
         if conn is None:
@@ -3371,8 +3840,14 @@ def get_remediation_job(
                 ec2 = aws_engine.client("ec2")
                 resp = ec2.describe_instances(InstanceIds=[job.resource_id])
                 reservations = resp.get("Reservations") or []
-                instances = reservations[0].get("Instances") or [] if reservations else []
-                state = (instances[0].get("State") or {}).get("Name") if instances else "terminated"
+                instances = (
+                    reservations[0].get("Instances") or [] if reservations else []
+                )
+                state = (
+                    (instances[0].get("State") or {}).get("Name")
+                    if instances
+                    else "terminated"
+                )
                 target_type = job.target_type or "t3.micro"
 
                 if job.status == "stopping":
@@ -3418,7 +3893,11 @@ def get_remediation_job(
                         job.updated_at = utcnow()
                         db.commit()
             except Exception as exc:
-                logger.warning("Failed advancing remediation job %s: %s", job.id, _redact_secrets_in_text(str(exc)))
+                logger.warning(
+                    "Failed advancing remediation job %s: %s",
+                    job.id,
+                    _redact_secrets_in_text(str(exc)),
+                )
                 _safe_rollback(db)
 
     return {
@@ -3457,7 +3936,7 @@ def generate_least_privilege_iam_policy(
         raise HTTPException(
             status_code=502,
             detail=_humanize_aws_error(exc, action="iam"),
-        )
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -3486,23 +3965,27 @@ def get_infrastructure_logs(
             .limit(limit)
             .all()
         )
-        return JSONResponse(content={
-            "status": "success",
-            "logs": [
-                {
-                    "scan_id": log.scan_id,
-                    "region": log.region,
-                    "findings_count": log.findings_count,
-                    "status": log.status,
-                    "timestamp": format_datetime(log.timestamp),
-                    "error": log.error_message,
-                }
-                for log in logs
-            ],
-        })
+        return JSONResponse(
+            content={
+                "status": "success",
+                "logs": [
+                    {
+                        "scan_id": log.scan_id,
+                        "region": log.region,
+                        "findings_count": log.findings_count,
+                        "status": log.status,
+                        "timestamp": format_datetime(log.timestamp),
+                        "error": log.error_message,
+                    }
+                    for log in logs
+                ],
+            }
+        )
     except Exception:
         logger.exception("Failed to retrieve infrastructure logs")
-        raise HTTPException(status_code=500, detail="Could not load scan history.")
+        raise HTTPException(
+            status_code=500, detail="Could not load scan history."
+        ) from None
 
 
 @app.get("/api/logs/infrastructure/{scan_id}")
@@ -3523,22 +4006,26 @@ def get_scan_details(
         if not log:
             raise HTTPException(status_code=404, detail="Scan not found.")
 
-        return JSONResponse(content={
-            "status": "success",
-            "scan": {
-                "scan_id": log.scan_id,
-                "region": log.region,
-                "findings_count": log.findings_count,
-                "findings": log.findings,
-                "status": log.status,
-                "timestamp": format_datetime(log.timestamp),
-            },
-        })
+        return JSONResponse(
+            content={
+                "status": "success",
+                "scan": {
+                    "scan_id": log.scan_id,
+                    "region": log.region,
+                    "findings_count": log.findings_count,
+                    "findings": log.findings,
+                    "status": log.status,
+                    "timestamp": format_datetime(log.timestamp),
+                },
+            }
+        )
     except HTTPException:
         raise
     except Exception:
         logger.exception("Failed to retrieve scan details")
-        raise HTTPException(status_code=500, detail="Could not load that scan.")
+        raise HTTPException(
+            status_code=500, detail="Could not load that scan."
+        ) from None
 
 
 def _finding_drift_key(finding: dict) -> tuple:
@@ -3618,7 +4105,9 @@ def _compute_scan_drift(logs: list[InfrastructureLog]) -> dict:
 
     latest_log = logs[0]
     latest_findings = [f for f in (latest_log.findings or []) if isinstance(f, dict)]
-    latest_monthly_waste = round(sum(_finding_monthly_waste(f) for f in latest_findings), 2)
+    latest_monthly_waste = round(
+        sum(_finding_monthly_waste(f) for f in latest_findings), 2
+    )
 
     if len(logs) < 2:
         return {
@@ -3639,13 +4128,19 @@ def _compute_scan_drift(logs: list[InfrastructureLog]) -> dict:
 
     previous_log = logs[1]
     prev_findings = [f for f in (previous_log.findings or []) if isinstance(f, dict)]
-    previous_monthly_waste = round(sum(_finding_monthly_waste(f) for f in prev_findings), 2)
+    previous_monthly_waste = round(
+        sum(_finding_monthly_waste(f) for f in prev_findings), 2
+    )
 
     prev_keys = {_finding_drift_key(f) for f in prev_findings}
     latest_keys = {_finding_drift_key(f) for f in latest_findings}
 
-    new_findings = [f for f in latest_findings if _finding_drift_key(f) not in prev_keys]
-    resolved_findings = [f for f in prev_findings if _finding_drift_key(f) not in latest_keys]
+    new_findings = [
+        f for f in latest_findings if _finding_drift_key(f) not in prev_keys
+    ]
+    resolved_findings = [
+        f for f in prev_findings if _finding_drift_key(f) not in latest_keys
+    ]
     new_security_drifts = [f for f in new_findings if _is_security_drift_finding(f)]
     waste_delta = round(latest_monthly_waste - previous_monthly_waste, 2)
 
@@ -3682,7 +4177,9 @@ def get_scan_drift(
         raise
     except Exception:
         logger.exception("Failed to compute scan drift for %s", uid)
-        raise HTTPException(status_code=500, detail="Could not compute scan drift.")
+        raise HTTPException(
+            status_code=500, detail="Could not compute scan drift."
+        ) from None
 
 
 _POSTGRES_PORTFOLIO_ROLLUP_SQL = text(
@@ -3778,7 +4275,9 @@ def _safe_finding_float(value) -> float:
         return 0.0
 
 
-def _latest_portfolio_rollups(db: Session, uid: str, role_arns: list[str]) -> dict[str, dict]:
+def _latest_portfolio_rollups(
+    db: Session, uid: str, role_arns: list[str]
+) -> dict[str, dict]:
     """Return latest completed/partial scan metadata and rollup totals keyed by role_arn."""
     unique_roles = list(dict.fromkeys(r for r in role_arns if r))
     if not unique_roles:
@@ -3811,7 +4310,10 @@ def _latest_portfolio_rollups(db: Session, uid: str, role_arns: list[str]) -> di
             func.row_number()
             .over(
                 partition_by=InfrastructureLog.role_arn,
-                order_by=(InfrastructureLog.timestamp.desc(), InfrastructureLog.id.desc()),
+                order_by=(
+                    InfrastructureLog.timestamp.desc(),
+                    InfrastructureLog.id.desc(),
+                ),
             )
             .label("rn"),
         )
@@ -3844,10 +4346,16 @@ def _latest_portfolio_rollups(db: Session, uid: str, role_arns: list[str]) -> di
             "timestamp": row.timestamp,
             "status": row.status,
             "findings_count": len(findings),
-            "monthly_cost": round(sum(_safe_finding_float(f.get("cost")) for f in findings), 2),
-            "monthly_savings": round(sum(_safe_finding_float(f.get("save")) for f in findings), 2),
+            "monthly_cost": round(
+                sum(_safe_finding_float(f.get("cost")) for f in findings), 2
+            ),
+            "monthly_savings": round(
+                sum(_safe_finding_float(f.get("save")) for f in findings), 2
+            ),
             "critical_count": sum(
-                1 for f in findings if str(f.get("severity") or "").strip().lower() == "critical"
+                1
+                for f in findings
+                if str(f.get("severity") or "").strip().lower() == "critical"
             ),
         }
     return rollups
@@ -3892,20 +4400,24 @@ def get_portfolio_summary(
         total_monthly_cost += acct_cost
         total_monthly_savings += acct_save
         total_critical += acct_crit
-        accounts.append({
-            "connection_id": conn.id,
-            "account_alias": conn.account_alias,
-            "role_arn": conn.role_arn,
-            "region": conn.region,
-            "is_default": bool(conn.is_default),
-            "latest_scan_id": latest["scan_id"] if latest else None,
-            "latest_scan_at": format_datetime(latest["timestamp"]) if latest else None,
-            "latest_status": latest["status"] if latest else None,
-            "findings_count": acct_findings,
-            "monthly_cost": acct_cost,
-            "monthly_savings": acct_save,
-            "critical_count": acct_crit,
-        })
+        accounts.append(
+            {
+                "connection_id": conn.id,
+                "account_alias": conn.account_alias,
+                "role_arn": conn.role_arn,
+                "region": conn.region,
+                "is_default": bool(conn.is_default),
+                "latest_scan_id": latest["scan_id"] if latest else None,
+                "latest_scan_at": format_datetime(latest["timestamp"])
+                if latest
+                else None,
+                "latest_status": latest["status"] if latest else None,
+                "findings_count": acct_findings,
+                "monthly_cost": acct_cost,
+                "monthly_savings": acct_save,
+                "critical_count": acct_crit,
+            }
+        )
 
     return {
         "status": "success",
@@ -3961,11 +4473,16 @@ def create_scan_schedule(
     _require_feature(db, uid, "scheduled_scans")
     conn = _resolve_owned_connection(db, uid, request.connection_id)
     if not conn or not (conn.role_arn or "").strip():
-        raise HTTPException(status_code=400, detail="A connected AWS IAM role is required for scheduled scans.")
+        raise HTTPException(
+            status_code=400,
+            detail="A connected AWS IAM role is required for scheduled scans.",
+        )
 
     count = db.query(ScanSchedule).filter(ScanSchedule.user_id == uid).count()
     if count >= 25:
-        raise HTTPException(status_code=400, detail="You have reached the limit of 25 scan schedules.")
+        raise HTTPException(
+            status_code=400, detail="You have reached the limit of 25 scan schedules."
+        )
 
     now = utcnow()
     next_run = now + timedelta(days=1 if request.cadence == "daily" else 7)
@@ -4020,34 +4537,40 @@ def run_internal_scheduled_scans(
 @app.get("/api/logs/execution")
 def get_execution_logs(
     limit: int = Query(50, ge=1, le=200),
-    connection_id: Optional[int] = Query(None),
+    connection_id: int | None = Query(None),
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_tenant_db),
 ):
     try:
-        query = db.query(ExecutionLog).filter(ExecutionLog.user_id == current_user["uid"])
+        query = db.query(ExecutionLog).filter(
+            ExecutionLog.user_id == current_user["uid"]
+        )
         if connection_id is not None:
             query = query.filter(ExecutionLog.connection_id == connection_id)
         logs = query.order_by(ExecutionLog.timestamp.desc()).limit(limit).all()
-        return JSONResponse(content={
-            "status": "success",
-            "logs": [
-                {
-                    "id": log.id,
-                    "resource_id": log.resource_id,
-                    "action_type": log.action_type,
-                    "status": log.execution_status,
-                    "connection_id": log.connection_id,
-                    "role_arn": log.role_arn,
-                    "result": log.result,
-                    "timestamp": format_datetime(log.timestamp),
-                }
-                for log in logs
-            ],
-        })
+        return JSONResponse(
+            content={
+                "status": "success",
+                "logs": [
+                    {
+                        "id": log.id,
+                        "resource_id": log.resource_id,
+                        "action_type": log.action_type,
+                        "status": log.execution_status,
+                        "connection_id": log.connection_id,
+                        "role_arn": log.role_arn,
+                        "result": log.result,
+                        "timestamp": format_datetime(log.timestamp),
+                    }
+                    for log in logs
+                ],
+            }
+        )
     except Exception:
         logger.exception("Failed to retrieve execution logs")
-        raise HTTPException(status_code=500, detail="Could not load execution history.")
+        raise HTTPException(
+            status_code=500, detail="Could not load execution history."
+        ) from None
 
 
 # ---------------------------------------------------------------------------
@@ -4089,9 +4612,9 @@ def generate_iam_policy(current_user: dict = Depends(get_current_user)):
                     "cloudwatch:GetMetricStatistics",
                     "cloudwatch:ListMetrics",
                     "autoscaling:DescribeAutoScalingGroups",
-                    "autoscaling:DescribeAutoScalingInstances"
+                    "autoscaling:DescribeAutoScalingInstances",
                 ],
-                "Resource": "*"
+                "Resource": "*",
             },
             {
                 "Sid": "TUFFRemediationAccess",
@@ -4114,12 +4637,12 @@ def generate_iam_policy(current_user: dict = Depends(get_current_user)):
                     "rds:StopDBInstance",
                     "rds:DeleteDBInstance",
                     "rds:CreateDBSnapshot",
-                    "s3:PutBucketPublicAccessBlock"
+                    "s3:PutBucketPublicAccessBlock",
                 ],
                 # Many EC2 mutate actions do not support resource-level ARNs;
                 # listing instance/vpc ARNs makes the AWS console reject the
                 # policy ("Invalid ARN" / "Policy validation failed").
-                "Resource": "*"
+                "Resource": "*",
             },
             {
                 "Sid": "TUFFAutoScalingRemediationAccess",
@@ -4129,9 +4652,9 @@ def generate_iam_policy(current_user: dict = Depends(get_current_user)):
                     "autoscaling:TerminateInstanceInAutoScalingGroup",
                     "autoscaling:UpdateAutoScalingGroup",
                     "autoscaling:SuspendProcesses",
-                    "autoscaling:ResumeProcesses"
+                    "autoscaling:ResumeProcesses",
                 ],
-                "Resource": "*"
+                "Resource": "*",
             },
             {
                 "Sid": "TUFFEventBridgeAccess",
@@ -4140,26 +4663,28 @@ def generate_iam_policy(current_user: dict = Depends(get_current_user)):
                     "events:PutRule",
                     "events:PutTargets",
                     "sns:CreateTopic",
-                    "sns:Subscribe"
+                    "sns:Subscribe",
                 ],
-                "Resource": "*"
-            }
-        ]
+                "Resource": "*",
+            },
+        ],
     }
-    return JSONResponse(content={
-        "status": "success",
-        "policy": static_policy,
-        "timestamp": format_datetime(utcnow()),
-        "description": "IAM permissions required for TUFF scanning and remediation",
-        "note": (
-            "Scanning only needs the TUFFReadOnlyAccess statement. Remove the other "
-            "statements if you never want Tuff to be able to change your infrastructure. "
-            "Remediation statements use Resource '*' because many EC2 actions do not "
-            "support resource-level ARNs and fail AWS IAM policy validation otherwise. "
-            "Include ec2:DescribeRegions so All Regions can discover account-enabled "
-            "regions; without it Tuff falls back to a built-in region list."
-        ),
-    })
+    return JSONResponse(
+        content={
+            "status": "success",
+            "policy": static_policy,
+            "timestamp": format_datetime(utcnow()),
+            "description": "IAM permissions required for TUFF scanning and remediation",
+            "note": (
+                "Scanning only needs the TUFFReadOnlyAccess statement. Remove the other "
+                "statements if you never want Tuff to be able to change your infrastructure. "
+                "Remediation statements use Resource '*' because many EC2 actions do not "
+                "support resource-level ARNs and fail AWS IAM policy validation otherwise. "
+                "Include ec2:DescribeRegions so All Regions can discover account-enabled "
+                "regions; without it Tuff falls back to a built-in region list."
+            ),
+        }
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -4183,7 +4708,10 @@ def create_alert_config(
             .count()
         )
         if active_count >= 50:
-            raise HTTPException(status_code=400, detail="You have reached the limit of 50 active alerts.")
+            raise HTTPException(
+                status_code=400,
+                detail="You have reached the limit of 50 active alerts.",
+            )
 
         alert_config = AlertConfig(
             id=str(uuid.uuid4()),
@@ -4200,30 +4728,34 @@ def create_alert_config(
         db.commit()
         db.refresh(alert_config)
         logger.info("Alert config created for %s: %s", user_id, alert_config.id)
-        return JSONResponse(content={
-            "status": "success",
-            "alert": {
-                "id": alert_config.id,
-                "resourceType": alert_config.resource_type,
-                "metric": alert_config.metric,
-                "threshold": alert_config.threshold,
-                "thresholdType": alert_config.threshold_type,
-                "connection_id": alert_config.connection_id,
-                "role_arn": alert_config.role_arn,
-                "created_at": format_datetime(alert_config.created_at),
-            },
-        })
+        return JSONResponse(
+            content={
+                "status": "success",
+                "alert": {
+                    "id": alert_config.id,
+                    "resourceType": alert_config.resource_type,
+                    "metric": alert_config.metric,
+                    "threshold": alert_config.threshold,
+                    "thresholdType": alert_config.threshold_type,
+                    "connection_id": alert_config.connection_id,
+                    "role_arn": alert_config.role_arn,
+                    "created_at": format_datetime(alert_config.created_at),
+                },
+            }
+        )
     except HTTPException:
         raise
     except Exception:
         logger.exception("Failed to create alert config")
         _safe_rollback(db)
-        raise HTTPException(status_code=500, detail="Could not save the alert.")
+        raise HTTPException(
+            status_code=500, detail="Could not save the alert."
+        ) from None
 
 
 @app.get("/api/alerts/config")
 def get_alert_configs(
-    connection_id: Optional[int] = Query(None),
+    connection_id: int | None = Query(None),
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_tenant_db),
 ):
@@ -4231,32 +4763,37 @@ def get_alert_configs(
     _require_feature(db, uid, "alerts")
     try:
         query = db.query(AlertConfig).filter(
-            AlertConfig.active == True, AlertConfig.user_id == uid  # noqa: E712
+            AlertConfig.active == True,  # noqa: E712
+            AlertConfig.user_id == uid,
         )
         if connection_id is not None:
             query = query.filter(AlertConfig.connection_id == connection_id)
         configs = query.order_by(AlertConfig.created_at.desc()).all()
-        return JSONResponse(content={
-            "status": "success",
-            "configs": [
-                {
-                    "id": c.id,
-                    "resourceType": c.resource_type,
-                    "metric": c.metric,
-                    "threshold": c.threshold,
-                    "thresholdType": c.threshold_type,
-                    "connection_id": c.connection_id,
-                    "role_arn": c.role_arn,
-                    "created_at": format_datetime(c.created_at),
-                }
-                for c in configs
-            ],
-        })
+        return JSONResponse(
+            content={
+                "status": "success",
+                "configs": [
+                    {
+                        "id": c.id,
+                        "resourceType": c.resource_type,
+                        "metric": c.metric,
+                        "threshold": c.threshold,
+                        "thresholdType": c.threshold_type,
+                        "connection_id": c.connection_id,
+                        "role_arn": c.role_arn,
+                        "created_at": format_datetime(c.created_at),
+                    }
+                    for c in configs
+                ],
+            }
+        )
     except HTTPException:
         raise
     except Exception:
         logger.exception("Failed to retrieve alert configs")
-        raise HTTPException(status_code=500, detail="Could not load your alerts.")
+        raise HTTPException(
+            status_code=500, detail="Could not load your alerts."
+        ) from None
 
 
 @app.delete("/api/alerts/config/{config_id}")
@@ -4285,16 +4822,23 @@ def delete_alert_config(
     except Exception:
         logger.exception("Failed to delete alert config")
         _safe_rollback(db)
-        raise HTTPException(status_code=500, detail="Could not remove the alert.")
+        raise HTTPException(
+            status_code=500, detail="Could not remove the alert."
+        ) from None
 
 
-def _notify_alert_breaches(db: Session, uid: str, triggered: list[TriggeredAlert]) -> None:
+def _notify_alert_breaches(
+    db: Session, uid: str, triggered: list[TriggeredAlert]
+) -> None:
     if not triggered:
         return
     try:
         channels = (
             db.query(NotificationChannel)
-            .filter(NotificationChannel.user_id == uid, NotificationChannel.enabled == True)  # noqa: E712
+            .filter(
+                NotificationChannel.user_id == uid,
+                NotificationChannel.enabled == True,  # noqa: E712
+            )
             .all()
         )
         if not channels:
@@ -4341,7 +4885,8 @@ def evaluate_alerts(
     conn = _resolve_owned_connection(db, user_id, request.connection_id)
     try:
         query = db.query(AlertConfig).filter(
-            AlertConfig.user_id == user_id, AlertConfig.active == True  # noqa: E712
+            AlertConfig.user_id == user_id,
+            AlertConfig.active == True,  # noqa: E712
         )
         if conn is not None:
             query = query.filter(AlertConfig.connection_id == conn.id)
@@ -4403,37 +4948,43 @@ def evaluate_alerts(
         db.commit()
         if triggered_alerts:
             _notify_alert_breaches(db, user_id, triggered_alerts)
-        logger.info("Alert evaluation for %s: %s new alerts", user_id, len(triggered_alerts))
-        return JSONResponse(content={
-            "status": "success",
-            "alerts": [
-                {
-                    "id": record.id,
-                    "configId": record.config_id,
-                    "resourceId": record.resource_id,
-                    "resourceType": record.resource_type,
-                    "metric": record.metric,
-                    "value": record.value,
-                    "threshold": record.threshold,
-                    "condition": record.condition,
-                    "connection_id": record.connection_id,
-                    "timestamp": format_datetime(record.timestamp),
-                }
-                for record in triggered_alerts
-            ],
-        })
+        logger.info(
+            "Alert evaluation for %s: %s new alerts", user_id, len(triggered_alerts)
+        )
+        return JSONResponse(
+            content={
+                "status": "success",
+                "alerts": [
+                    {
+                        "id": record.id,
+                        "configId": record.config_id,
+                        "resourceId": record.resource_id,
+                        "resourceType": record.resource_type,
+                        "metric": record.metric,
+                        "value": record.value,
+                        "threshold": record.threshold,
+                        "condition": record.condition,
+                        "connection_id": record.connection_id,
+                        "timestamp": format_datetime(record.timestamp),
+                    }
+                    for record in triggered_alerts
+                ],
+            }
+        )
     except HTTPException:
         raise
     except Exception:
         logger.exception("Failed to evaluate alerts")
         _safe_rollback(db)
-        raise HTTPException(status_code=500, detail="Could not evaluate your alerts.")
+        raise HTTPException(
+            status_code=500, detail="Could not evaluate your alerts."
+        ) from None
 
 
 @app.get("/api/alerts/triggered")
 def get_triggered_alerts(
     limit: int = Query(100, ge=1, le=500),
-    connection_id: Optional[int] = Query(None),
+    connection_id: int | None = Query(None),
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_tenant_db),
 ):
@@ -4444,29 +4995,33 @@ def get_triggered_alerts(
         if connection_id is not None:
             query = query.filter(TriggeredAlert.connection_id == connection_id)
         alerts = query.order_by(TriggeredAlert.timestamp.desc()).limit(limit).all()
-        return JSONResponse(content={
-            "status": "success",
-            "alerts": [
-                {
-                    "id": alert.id,
-                    "configId": alert.config_id,
-                    "resourceId": alert.resource_id,
-                    "resourceType": alert.resource_type,
-                    "metric": alert.metric,
-                    "value": alert.value,
-                    "threshold": alert.threshold,
-                    "condition": alert.condition,
-                    "connection_id": alert.connection_id,
-                    "timestamp": format_datetime(alert.timestamp),
-                }
-                for alert in alerts
-            ],
-        })
+        return JSONResponse(
+            content={
+                "status": "success",
+                "alerts": [
+                    {
+                        "id": alert.id,
+                        "configId": alert.config_id,
+                        "resourceId": alert.resource_id,
+                        "resourceType": alert.resource_type,
+                        "metric": alert.metric,
+                        "value": alert.value,
+                        "threshold": alert.threshold,
+                        "condition": alert.condition,
+                        "connection_id": alert.connection_id,
+                        "timestamp": format_datetime(alert.timestamp),
+                    }
+                    for alert in alerts
+                ],
+            }
+        )
     except HTTPException:
         raise
     except Exception:
         logger.exception("Failed to retrieve triggered alerts")
-        raise HTTPException(status_code=500, detail="Could not load alert history.")
+        raise HTTPException(
+            status_code=500, detail="Could not load alert history."
+        ) from None
 
 
 # ---------------------------------------------------------------------------
@@ -4474,9 +5029,19 @@ def get_triggered_alerts(
 # ---------------------------------------------------------------------------
 
 
-def _deterministic_humanize(explanation: str, business_impact: str, recommended_action: str) -> str:
-    parts = [p.strip() for p in (explanation, business_impact, recommended_action) if (p or "").strip()]
-    return " ".join(parts) if parts else "Review this finding and apply the recommended remediation."
+def _deterministic_humanize(
+    explanation: str, business_impact: str, recommended_action: str
+) -> str:
+    parts = [
+        p.strip()
+        for p in (explanation, business_impact, recommended_action)
+        if (p or "").strip()
+    ]
+    return (
+        " ".join(parts)
+        if parts
+        else "Review this finding and apply the recommended remediation."
+    )
 
 
 @app.post("/api/humanize")
@@ -4488,42 +5053,56 @@ def humanize(
     uid = current_user["uid"]
     _ensure_user(db, uid)
     if not ai_configured():
-        return JSONResponse(content={
-            "status": "success",
-            "humanized_text": _deterministic_humanize(
-                request.explanation, request.business_impact, request.recommended_action
-            ),
-            "fallback": True,
-            "reason": "ai_unconfigured",
-        })
+        return JSONResponse(
+            content={
+                "status": "success",
+                "humanized_text": _deterministic_humanize(
+                    request.explanation,
+                    request.business_impact,
+                    request.recommended_action,
+                ),
+                "fallback": True,
+                "reason": "ai_unconfigured",
+            }
+        )
 
     reserved, month = reserve_ai_quota(db, uid, 1)
     if reserved <= 0:
-        return JSONResponse(content={
-            "status": "success",
-            "humanized_text": _deterministic_humanize(
-                request.explanation, request.business_impact, request.recommended_action
-            ),
-            "fallback": True,
-            "reason": "quota_exhausted",
-        })
+        return JSONResponse(
+            content={
+                "status": "success",
+                "humanized_text": _deterministic_humanize(
+                    request.explanation,
+                    request.business_impact,
+                    request.recommended_action,
+                ),
+                "fallback": True,
+                "reason": "quota_exhausted",
+            }
+        )
 
     try:
         humanized_text = humanize_insight(
             request.explanation, request.business_impact, request.recommended_action
         )
-        return JSONResponse(content={"status": "success", "humanized_text": humanized_text})
+        return JSONResponse(
+            content={"status": "success", "humanized_text": humanized_text}
+        )
     except Exception:
         refund_ai_quota(db, uid, reserved, month)
         logger.exception("Failed to humanize insight for %s", uid)
-        return JSONResponse(content={
-            "status": "success",
-            "humanized_text": _deterministic_humanize(
-                request.explanation, request.business_impact, request.recommended_action
-            ),
-            "fallback": True,
-            "reason": "provider_error",
-        })
+        return JSONResponse(
+            content={
+                "status": "success",
+                "humanized_text": _deterministic_humanize(
+                    request.explanation,
+                    request.business_impact,
+                    request.recommended_action,
+                ),
+                "fallback": True,
+                "reason": "provider_error",
+            }
+        )
 
 
 @app.post("/api/action-logs")
@@ -4535,7 +5114,9 @@ def save_action_log(
     user_id = current_user["uid"]
     conn = _resolve_owned_connection(db, user_id, request.connection_id)
     try:
-        existing_count = db.query(ActionLog).filter(ActionLog.user_id == user_id).count()
+        existing_count = (
+            db.query(ActionLog).filter(ActionLog.user_id == user_id).count()
+        )
         if existing_count >= MAX_ACTION_LOGS_PER_USER:
             raise HTTPException(
                 status_code=400,
@@ -4544,7 +5125,7 @@ def save_action_log(
         log_id = str(uuid.uuid4())
         expires_at = request.expires_at
         if expires_at is not None and expires_at.tzinfo is not None:
-            expires_at = expires_at.astimezone(timezone.utc).replace(tzinfo=None)
+            expires_at = expires_at.astimezone(UTC).replace(tzinfo=None)
         db.add(
             ActionLog(
                 id=log_id,
@@ -4559,24 +5140,28 @@ def save_action_log(
             )
         )
         db.commit()
-        return JSONResponse(content={
-            "status": "success",
-            "log_id": log_id,
-            "timestamp": format_datetime(utcnow()),
-            "expires_at": format_datetime(expires_at),
-        })
+        return JSONResponse(
+            content={
+                "status": "success",
+                "log_id": log_id,
+                "timestamp": format_datetime(utcnow()),
+                "expires_at": format_datetime(expires_at),
+            }
+        )
     except HTTPException:
         raise
     except Exception:
         logger.exception("Failed to save action log")
         _safe_rollback(db)
-        raise HTTPException(status_code=500, detail="Could not record that action.")
+        raise HTTPException(
+            status_code=500, detail="Could not record that action."
+        ) from None
 
 
 @app.get("/api/action-logs")
 def get_action_logs(
     limit: int = Query(100, ge=1, le=500),
-    connection_id: Optional[int] = Query(None),
+    connection_id: int | None = Query(None),
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_tenant_db),
 ):
@@ -4585,26 +5170,30 @@ def get_action_logs(
         if connection_id is not None:
             query = query.filter(ActionLog.connection_id == connection_id)
         logs = query.order_by(ActionLog.timestamp.desc()).limit(limit).all()
-        return JSONResponse(content={
-            "status": "success",
-            "logs": [
-                {
-                    "id": log.id,
-                    "resource_id": log.resource_id,
-                    "action": log.action,
-                    "type": log.resource_type,
-                    "connection_id": log.connection_id,
-                    "role_arn": log.role_arn,
-                    "reason": log.reason,
-                    "expires_at": format_datetime(log.expires_at),
-                    "timestamp": format_datetime(log.timestamp),
-                }
-                for log in logs
-            ],
-        })
+        return JSONResponse(
+            content={
+                "status": "success",
+                "logs": [
+                    {
+                        "id": log.id,
+                        "resource_id": log.resource_id,
+                        "action": log.action,
+                        "type": log.resource_type,
+                        "connection_id": log.connection_id,
+                        "role_arn": log.role_arn,
+                        "reason": log.reason,
+                        "expires_at": format_datetime(log.expires_at),
+                        "timestamp": format_datetime(log.timestamp),
+                    }
+                    for log in logs
+                ],
+            }
+        )
     except Exception:
         logger.exception("Failed to retrieve action logs")
-        raise HTTPException(status_code=500, detail="Could not load your action history.")
+        raise HTTPException(
+            status_code=500, detail="Could not load your action history."
+        ) from None
 
 
 # ---------------------------------------------------------------------------
@@ -4659,7 +5248,9 @@ def _deliver_channel_message(
         if channel.channel_type == "email":
             result = send_email(target, subject, html_body, text_body)
             return bool(result.get("sent"))
-        payload = discord_payload if channel.channel_type == "discord" else slack_payload
+        payload = (
+            discord_payload if channel.channel_type == "discord" else slack_payload
+        )
         resp = safe_post_json(
             target, payload, timeout=10.0, channel_type=channel.channel_type
         )
@@ -4667,20 +5258,22 @@ def _deliver_channel_message(
             return True
         logger.warning(
             "Webhook delivery failed for channel %s (status=%s)",
-            channel.id, resp.status_code,
+            channel.id,
+            resp.status_code,
         )
         return False
     except Exception as exc:
         logger.warning(
             "Notification delivery errored for channel %s (%s)",
-            channel.id, type(exc).__name__,
+            channel.id,
+            type(exc).__name__,
         )
         return False
 
 
 def _build_digest_html_and_text(
-    log: Optional[InfrastructureLog],
-    drift: Optional[dict] = None,
+    log: InfrastructureLog | None,
+    drift: dict | None = None,
 ) -> tuple[str, str, str]:
     findings = (log.findings or []) if log and isinstance(log.findings, list) else []
     total_savings = round(
@@ -4730,8 +5323,8 @@ def _build_digest_html_and_text(
 
 def _build_digest_payload(
     channel_type: str,
-    log: Optional[InfrastructureLog],
-    drift: Optional[dict] = None,
+    log: InfrastructureLog | None,
+    drift: dict | None = None,
 ) -> dict:
     findings = (log.findings or []) if log and isinstance(log.findings, list) else []
     total_savings = round(
@@ -4810,16 +5403,18 @@ def _build_digest_payload(
         },
     ]
     if top_lines:
-        blocks.append({
-            "type": "section",
-            "text": {"type": "mrkdwn", "text": "\n".join(top_lines)},
-        })
+        blocks.append(
+            {
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": "\n".join(top_lines)},
+            }
+        )
     return {"text": summary_text, "blocks": blocks}
 
 
 @app.get("/api/integrations/notifications")
 def list_notification_channels(
-    connection_id: Optional[int] = Query(None),
+    connection_id: int | None = Query(None),
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_tenant_db),
 ):
@@ -4830,10 +5425,12 @@ def list_notification_channels(
     if connection_id is not None:
         query = query.filter(NotificationChannel.connection_id == connection_id)
     channels = query.order_by(NotificationChannel.created_at.desc()).all()
-    return JSONResponse(content={
-        "status": "success",
-        "channels": [_serialize_notification_channel(c) for c in channels],
-    })
+    return JSONResponse(
+        content={
+            "status": "success",
+            "channels": [_serialize_notification_channel(c) for c in channels],
+        }
+    )
 
 
 @app.post("/api/integrations/notifications")
@@ -4855,9 +5452,13 @@ def create_notification_channel(
 
     raw_target = (request.webhook_url or request.target or "").strip()
     if not raw_target:
-        raise HTTPException(status_code=400, detail="webhook_url (or target) is required.")
+        raise HTTPException(
+            status_code=400, detail="webhook_url (or target) is required."
+        )
 
-    existing_count = db.query(NotificationChannel).filter(NotificationChannel.user_id == uid).count()
+    existing_count = (
+        db.query(NotificationChannel).filter(NotificationChannel.user_id == uid).count()
+    )
     if existing_count >= MAX_NOTIFICATION_CHANNELS:
         raise HTTPException(
             status_code=400,
@@ -4901,14 +5502,18 @@ def create_notification_channel(
         db.add(channel)
         db.commit()
         db.refresh(channel)
-        return JSONResponse(content={
-            "status": "success",
-            "channel": _serialize_notification_channel(channel),
-        })
+        return JSONResponse(
+            content={
+                "status": "success",
+                "channel": _serialize_notification_channel(channel),
+            }
+        )
     except Exception:
         logger.exception("Failed to create notification channel for %s", uid)
         _safe_rollback(db)
-        raise HTTPException(status_code=500, detail="Could not save notification channel.")
+        raise HTTPException(
+            status_code=500, detail="Could not save notification channel."
+        ) from None
 
 
 @app.delete("/api/integrations/notifications/{channel_id}")
@@ -4923,20 +5528,28 @@ def delete_notification_channel(
     try:
         channel = (
             db.query(NotificationChannel)
-            .filter(NotificationChannel.id == channel_id, NotificationChannel.user_id == uid)
+            .filter(
+                NotificationChannel.id == channel_id, NotificationChannel.user_id == uid
+            )
             .first()
         )
         if channel is None:
-            raise HTTPException(status_code=404, detail="Notification channel not found.")
+            raise HTTPException(
+                status_code=404, detail="Notification channel not found."
+            )
         db.delete(channel)
         db.commit()
-        return JSONResponse(content={"status": "success", "message": "Notification channel deleted."})
+        return JSONResponse(
+            content={"status": "success", "message": "Notification channel deleted."}
+        )
     except HTTPException:
         raise
     except Exception:
         logger.exception("Failed to delete notification channel %s", channel_id)
         _safe_rollback(db)
-        raise HTTPException(status_code=500, detail="Could not delete notification channel.")
+        raise HTTPException(
+            status_code=500, detail="Could not delete notification channel."
+        ) from None
 
 
 @app.post("/api/integrations/notifications/digest")
@@ -4949,7 +5562,9 @@ def send_notification_digest(
     return JSONResponse(content=_dispatch_digest(db, uid))
 
 
-def _dispatch_digest(db: Session, uid: str, expected_scan_id: Optional[str] = None) -> dict:
+def _dispatch_digest(
+    db: Session, uid: str, expected_scan_id: str | None = None
+) -> dict:
     """Deliver scan digest to enabled channels; returns plain dict (no JSONResponse)."""
     logs = _workspace_scans(db, uid, _active_connection(db, uid)).limit(2).all()
     latest_log = logs[0] if logs else None
@@ -4996,13 +5611,15 @@ def _dispatch_digest(db: Session, uid: str, expected_scan_id: Optional[str] = No
     }
 
 
-def _safe_slug(raw: Optional[str]) -> str:
+def _safe_slug(raw: str | None) -> str:
     cleaned = re.sub(r"[^a-z0-9-]+", "-", (raw or "").strip().lower()).strip("-")
-    return (cleaned[:64] or "remediation")
+    return cleaned[:64] or "remediation"
 
 
 def _markdown_fence(content: str) -> str:
-    longest = max((len(m.group(0)) for m in re.finditer(r"`+", content or "")), default=0)
+    longest = max(
+        (len(m.group(0)) for m in re.finditer(r"`+", content or "")), default=0
+    )
     return "`" * max(3, longest + 1)
 
 
@@ -5022,7 +5639,9 @@ def create_github_remediation_pr(
         )
     owner_seg, repo_seg = repo.split("/", 1)
     if owner_seg in {".", ".."} or repo_seg in {".", ".."}:
-        raise HTTPException(status_code=400, detail="Invalid GitHub repository segments.")
+        raise HTTPException(
+            status_code=400, detail="Invalid GitHub repository segments."
+        )
 
     raw_file_path = (request.file_path or "").strip()
     if (
@@ -5035,15 +5654,21 @@ def create_github_remediation_pr(
         raise HTTPException(status_code=400, detail="Invalid repository file_path.")
     path_segments = raw_file_path.split("/")
     if any(seg in {"", ".", ".."} for seg in path_segments):
-        raise HTTPException(status_code=400, detail="Invalid repository file_path segments.")
+        raise HTTPException(
+            status_code=400, detail="Invalid repository file_path segments."
+        )
     if not raw_file_path.lower().endswith((".tf", ".hcl")):
-        raise HTTPException(status_code=400, detail="file_path must end with .tf or .hcl.")
+        raise HTTPException(
+            status_code=400, detail="file_path must end with .tf or .hcl."
+        )
     encoded_file_path = "/".join(quote(seg, safe="") for seg in path_segments)
 
     base_branch = (request.base_branch or "main").strip()
     if not _GITHUB_BRANCH_PATTERN.match(base_branch) or ".." in base_branch:
         raise HTTPException(status_code=400, detail="Invalid base_branch name.")
-    encoded_base_branch = "/".join(quote(seg, safe="") for seg in base_branch.split("/"))
+    encoded_base_branch = "/".join(
+        quote(seg, safe="") for seg in base_branch.split("/")
+    )
 
     terraform_diff = (request.terraform_diff or "").strip()
     if not terraform_diff:
@@ -5059,12 +5684,18 @@ def create_github_remediation_pr(
 
     slug = _safe_slug(request.resource_id or path_segments[-1].rsplit(".", 1)[0])
     proposal_path = f".tuff/remediations/{slug}.md"
-    encoded_proposal_path = "/".join(quote(seg, safe="") for seg in proposal_path.split("/"))
+    encoded_proposal_path = "/".join(
+        quote(seg, safe="") for seg in proposal_path.split("/")
+    )
     fence = _markdown_fence(terraform_diff)
     proposal_content = (
         f"# Tuff FinOps Remediation Proposal\n\n"
         f"- **Target Terraform file:** `{raw_file_path}`\n"
-        + (f"- **Resource ID:** `{request.resource_id}`\n" if request.resource_id else "")
+        + (
+            f"- **Resource ID:** `{request.resource_id}`\n"
+            if request.resource_id
+            else ""
+        )
         + f"\nReview and apply the proposed HCL change below to `{raw_file_path}`:\n\n"
         f"{fence}diff\n{terraform_diff}\n{fence}\n"
     )
@@ -5085,7 +5716,9 @@ def create_github_remediation_pr(
             if ref_resp.status_code >= 400:
                 raise HTTPException(
                     status_code=502,
-                    detail=_humanize_github_error(ref_resp.status_code, "find that repository or branch"),
+                    detail=_humanize_github_error(
+                        ref_resp.status_code, "find that repository or branch"
+                    ),
                 )
             base_sha = ref_resp.json()["object"]["sha"]
 
@@ -5097,7 +5730,9 @@ def create_github_remediation_pr(
             if create_ref_resp.status_code >= 400:
                 raise HTTPException(
                     status_code=502,
-                    detail=_humanize_github_error(create_ref_resp.status_code, "create a branch"),
+                    detail=_humanize_github_error(
+                        create_ref_resp.status_code, "create a branch"
+                    ),
                 )
 
             # Verify target .tf/.hcl cleanly (never overwrite or wipe >1 MB files).
@@ -5117,7 +5752,9 @@ def create_github_remediation_pr(
             elif target_resp.status_code != 404:
                 raise HTTPException(
                     status_code=502,
-                    detail=_humanize_github_error(target_resp.status_code, "inspect the target file"),
+                    detail=_humanize_github_error(
+                        target_resp.status_code, "inspect the target file"
+                    ),
                 )
 
             existing_proposal = client.get(
@@ -5130,8 +5767,11 @@ def create_github_remediation_pr(
                 existing_sha = existing_proposal.json().get("sha")
 
             commit_body: dict = {
-                "message": request.title or f"chore(finops): propose Tuff remediation for {raw_file_path}",
-                "content": base64.b64encode(proposal_content.encode("utf-8")).decode("ascii"),
+                "message": request.title
+                or f"chore(finops): propose Tuff remediation for {raw_file_path}",
+                "content": base64.b64encode(proposal_content.encode("utf-8")).decode(
+                    "ascii"
+                ),
                 "branch": branch,
             }
             if existing_sha:
@@ -5145,7 +5785,9 @@ def create_github_remediation_pr(
             if put_resp.status_code >= 400:
                 raise HTTPException(
                     status_code=502,
-                    detail=_humanize_github_error(put_resp.status_code, "save the remediation proposal"),
+                    detail=_humanize_github_error(
+                        put_resp.status_code, "save the remediation proposal"
+                    ),
                 )
 
             pr_title = request.title or (
@@ -5170,21 +5812,29 @@ def create_github_remediation_pr(
             if pr_resp.status_code >= 400:
                 raise HTTPException(
                     status_code=502,
-                    detail=_humanize_github_error(pr_resp.status_code, "open the pull request"),
+                    detail=_humanize_github_error(
+                        pr_resp.status_code, "open the pull request"
+                    ),
                 )
             pr_data = pr_resp.json()
-            return JSONResponse(content={
-                "status": "success",
-                "pr_url": pr_data.get("html_url"),
-                "pr_number": pr_data.get("number"),
-                "branch": branch,
-                "proposal_path": proposal_path,
-            })
+            return JSONResponse(
+                content={
+                    "status": "success",
+                    "pr_url": pr_data.get("html_url"),
+                    "pr_number": pr_data.get("number"),
+                    "branch": branch,
+                    "proposal_path": proposal_path,
+                }
+            )
     except HTTPException:
         raise
     except Exception:
-        logger.exception("GitHub PR creation failed for user %s repo %s", current_user["uid"], repo)
-        raise HTTPException(status_code=502, detail="Could not create GitHub pull request.")
+        logger.exception(
+            "GitHub PR creation failed for user %s repo %s", current_user["uid"], repo
+        )
+        raise HTTPException(
+            status_code=502, detail="Could not create GitHub pull request."
+        ) from None
 
 
 def _md_cell(val: object) -> str:
@@ -5195,8 +5845,8 @@ def _md_cell(val: object) -> str:
 def export_audit_report(
     format: str = Query("json"),
     brand_name: str = Query("Tuff FinOps", min_length=1, max_length=100),
-    logo_url: Optional[str] = Query(None, max_length=512),
-    account_alias: Optional[str] = Query(None, max_length=100),
+    logo_url: str | None = Query(None, max_length=512),
+    account_alias: str | None = Query(None, max_length=100),
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_tenant_db),
 ):
@@ -5211,14 +5861,16 @@ def export_audit_report(
     uid = current_user["uid"]
     _require_feature(db, uid, "audit_reports")
 
-    validated_logo_url: Optional[str] = None
+    validated_logo_url: str | None = None
     if brand_name != "Tuff FinOps" or (logo_url and logo_url.strip()):
         _require_feature(db, uid, "white_label_reports")
     if logo_url and logo_url.strip():
         cleaned_logo = logo_url.strip()
         parsed_logo = urlparse(cleaned_logo)
         if parsed_logo.scheme.lower() != "https" or not parsed_logo.hostname:
-            raise HTTPException(status_code=400, detail="logo_url must be a valid https:// URL.")
+            raise HTTPException(
+                status_code=400, detail="logo_url must be a valid https:// URL."
+            )
         validated_logo_url = cleaned_logo
 
     connection = _active_connection(db, uid)
@@ -5243,19 +5895,21 @@ def export_audit_report(
     region = latest_log.region if latest_log else "N/A"
 
     if fmt == "json":
-        return JSONResponse(content={
-            "brand_name": brand_name,
-            "logo_url": validated_logo_url,
-            "account_alias": resolved_account_alias,
-            "generated_at": generated_at,
-            "scan_id": scan_id,
-            "region": region,
-            "total_findings": len(findings),
-            "total_monthly_cost": total_cost,
-            "total_monthly_savings": total_savings,
-            "severity_breakdown": severity_breakdown,
-            "findings": findings,
-        })
+        return JSONResponse(
+            content={
+                "brand_name": brand_name,
+                "logo_url": validated_logo_url,
+                "account_alias": resolved_account_alias,
+                "generated_at": generated_at,
+                "scan_id": scan_id,
+                "region": region,
+                "total_findings": len(findings),
+                "total_monthly_cost": total_cost,
+                "total_monthly_savings": total_savings,
+                "severity_breakdown": severity_breakdown,
+                "findings": findings,
+            }
+        )
 
     if fmt == "markdown":
         lines = [
@@ -5265,23 +5919,27 @@ def export_audit_report(
         ]
         if resolved_account_alias:
             lines.append(f"- **Account:** `{_md_cell(resolved_account_alias)}`")
-        lines.extend([
-            f"- **Scan ID:** `{scan_id or 'none'}`",
-            f"- **Region:** `{region}`",
-            f"- **Total Findings:** {len(findings)}",
-            f"- **Total Monthly Cost:** ${total_cost:.2f}/mo",
-            f"- **Estimated Monthly Savings:** ${total_savings:.2f}/mo",
-            "",
-            "## Findings",
-            "",
-        ])
+        lines.extend(
+            [
+                f"- **Scan ID:** `{scan_id or 'none'}`",
+                f"- **Region:** `{region}`",
+                f"- **Total Findings:** {len(findings)}",
+                f"- **Total Monthly Cost:** ${total_cost:.2f}/mo",
+                f"- **Estimated Monthly Savings:** ${total_savings:.2f}/mo",
+                "",
+                "## Findings",
+                "",
+            ]
+        )
         if not findings:
             lines.append("_No findings recorded yet._")
         else:
-            lines.extend([
-                "| Resource ID | Type | Issue | Severity | Cost/mo | Savings/mo |",
-                "| --- | --- | --- | --- | --- | --- |",
-            ])
+            lines.extend(
+                [
+                    "| Resource ID | Type | Issue | Severity | Cost/mo | Savings/mo |",
+                    "| --- | --- | --- | --- | --- | --- |",
+                ]
+            )
             for f in findings:
                 lines.append(
                     f"| `{_md_cell(f.get('id', ''))}` | {_md_cell(f.get('res_type', ''))} | {_md_cell(f.get('issue', ''))} "
@@ -5290,7 +5948,9 @@ def export_audit_report(
                 )
         return PlainTextResponse(content="\n".join(lines), media_type="text/markdown")
 
-    esc = lambda val: html.escape(str(val or ""), quote=True)
+    def esc(val):
+        return html.escape(str(val or ""), quote=True)
+
     account_header = (
         f" | <strong>Account:</strong> {esc(resolved_account_alias)}"
         if resolved_account_alias
@@ -5314,8 +5974,10 @@ def export_audit_report(
             f"<td><code>{esc(f.get('cli_command'))}</code></td>"
             "</tr>"
         )
-    table_body = "\n".join(rows_html) if rows_html else (
-        '<tr><td colspan="7">No findings recorded yet.</td></tr>'
+    table_body = (
+        "\n".join(rows_html)
+        if rows_html
+        else ('<tr><td colspan="7">No findings recorded yet.</td></tr>')
     )
     html_doc = f"""<!DOCTYPE html>
 <html lang="en">
@@ -5333,7 +5995,7 @@ def export_audit_report(
 <body>
   {logo_html}
   <h1>{esc(brand_name)} — Cloud FinOps Audit Report</h1>
-  <p><strong>Generated:</strong> {esc(generated_at)}{account_header} | <strong>Scan ID:</strong> <code>{esc(scan_id or 'none')}</code> | <strong>Region:</strong> {esc(region)}</p>
+  <p><strong>Generated:</strong> {esc(generated_at)}{account_header} | <strong>Scan ID:</strong> <code>{esc(scan_id or "none")}</code> | <strong>Region:</strong> {esc(region)}</p>
   <p><strong>Total Findings:</strong> {len(findings)} | <strong>Current Monthly Cost:</strong> ${total_cost:.2f}/mo | <strong>Estimated Monthly Savings:</strong> ${total_savings:.2f}/mo</p>
   <table>
     <thead>

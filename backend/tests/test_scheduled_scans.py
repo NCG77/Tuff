@@ -1,11 +1,11 @@
 """Unit tests for backend/scheduled_scan.py and backend/scan_runner.py."""
 
-from datetime import timedelta
 import os
 import sys
 import threading
 import time
 import uuid
+from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -60,7 +60,11 @@ def test_single_scheduled_scan_requires_paid_tier_and_default_role(db_factory):
             scheduled_scan.run_scheduled_scan(db, uid)
 
         role = "arn:aws:iam::123456789012:role/ScheduledAudit"
-        db.add(AwsConnection(user_id=uid, role_arn=role, external_id="ext-1", is_default=True))
+        db.add(
+            AwsConnection(
+                user_id=uid, role_arn=role, external_id="ext-1", is_default=True
+            )
+        )
         db.commit()
 
         mock_engine = MagicMock()
@@ -102,41 +106,85 @@ def test_run_all_eligible_isolates_errors_and_advances_next_run_at(db_factory):
     uid_future = "user-future"
 
     with db_factory() as db:
-        db.add_all([
-            UserSubscription(user_id=uid_ok, subscription_tier="indie"),
-            UserSubscription(user_id=uid_fail, subscription_tier="startup"),
-            UserSubscription(user_id=uid_free, subscription_tier="free"),
-            UserSubscription(user_id=uid_future, subscription_tier="agency"),
-        ])
-        c_ok = AwsConnection(user_id=uid_ok, role_arn="arn:aws:iam::111111111111:role/Ok", external_id="e1", is_default=True)
-        c_fail = AwsConnection(user_id=uid_fail, role_arn="arn:aws:iam::222222222222:role/Fail", external_id="e2", is_default=True)
-        c_free = AwsConnection(user_id=uid_free, role_arn="arn:aws:iam::333333333333:role/Free", external_id="e3", is_default=True)
-        c_future = AwsConnection(user_id=uid_future, role_arn="arn:aws:iam::444444444444:role/Fut", external_id="e4", is_default=True)
+        db.add_all(
+            [
+                UserSubscription(user_id=uid_ok, subscription_tier="indie"),
+                UserSubscription(user_id=uid_fail, subscription_tier="startup"),
+                UserSubscription(user_id=uid_free, subscription_tier="free"),
+                UserSubscription(user_id=uid_future, subscription_tier="agency"),
+            ]
+        )
+        c_ok = AwsConnection(
+            user_id=uid_ok,
+            role_arn="arn:aws:iam::111111111111:role/Ok",
+            external_id="e1",
+            is_default=True,
+        )
+        c_fail = AwsConnection(
+            user_id=uid_fail,
+            role_arn="arn:aws:iam::222222222222:role/Fail",
+            external_id="e2",
+            is_default=True,
+        )
+        c_free = AwsConnection(
+            user_id=uid_free,
+            role_arn="arn:aws:iam::333333333333:role/Free",
+            external_id="e3",
+            is_default=True,
+        )
+        c_future = AwsConnection(
+            user_id=uid_future,
+            role_arn="arn:aws:iam::444444444444:role/Fut",
+            external_id="e4",
+            is_default=True,
+        )
         db.add_all([c_ok, c_fail, c_free, c_future])
         db.flush()
 
-        db.add_all([
-            ScanSchedule(
-                id="sched-ok", user_id=uid_ok, connection_id=c_ok.id,
-                cadence="daily", regions=["us-east-1"], enabled=True,
-                send_digest=False, next_run_at=now - timedelta(minutes=5),
-            ),
-            ScanSchedule(
-                id="sched-fail", user_id=uid_fail, connection_id=c_fail.id,
-                cadence="weekly", regions=["us-west-2"], enabled=True,
-                send_digest=False, next_run_at=now - timedelta(minutes=10),
-            ),
-            ScanSchedule(
-                id="sched-free", user_id=uid_free, connection_id=c_free.id,
-                cadence="daily", regions=["us-east-1"], enabled=True,
-                send_digest=False, next_run_at=now - timedelta(minutes=15),
-            ),
-            ScanSchedule(
-                id="sched-future", user_id=uid_future, connection_id=c_future.id,
-                cadence="daily", regions=["us-east-1"], enabled=True,
-                send_digest=False, next_run_at=now + timedelta(days=1),
-            ),
-        ])
+        db.add_all(
+            [
+                ScanSchedule(
+                    id="sched-ok",
+                    user_id=uid_ok,
+                    connection_id=c_ok.id,
+                    cadence="daily",
+                    regions=["us-east-1"],
+                    enabled=True,
+                    send_digest=False,
+                    next_run_at=now - timedelta(minutes=5),
+                ),
+                ScanSchedule(
+                    id="sched-fail",
+                    user_id=uid_fail,
+                    connection_id=c_fail.id,
+                    cadence="weekly",
+                    regions=["us-west-2"],
+                    enabled=True,
+                    send_digest=False,
+                    next_run_at=now - timedelta(minutes=10),
+                ),
+                ScanSchedule(
+                    id="sched-free",
+                    user_id=uid_free,
+                    connection_id=c_free.id,
+                    cadence="daily",
+                    regions=["us-east-1"],
+                    enabled=True,
+                    send_digest=False,
+                    next_run_at=now - timedelta(minutes=15),
+                ),
+                ScanSchedule(
+                    id="sched-future",
+                    user_id=uid_future,
+                    connection_id=c_future.id,
+                    cadence="daily",
+                    regions=["us-east-1"],
+                    enabled=True,
+                    send_digest=False,
+                    next_run_at=now + timedelta(days=1),
+                ),
+            ]
+        )
         db.commit()
 
     def fake_execute_scan(db, uid, connection, region, **kwargs):
@@ -281,7 +329,9 @@ def test_run_all_eligible_skips_active_lease_and_blocks_overlapping_trigger(tmp_
         first_summary: dict = {}
 
         def run_first():
-            first_summary.update(scheduled_scan.run_all_eligible_scans(session_factory=factory))
+            first_summary.update(
+                scheduled_scan.run_all_eligible_scans(session_factory=factory)
+            )
 
         with patch("scheduled_scan.execute_scan", side_effect=fake_execute_scan):
             t1 = threading.Thread(target=run_first)
@@ -290,7 +340,9 @@ def test_run_all_eligible_skips_active_lease_and_blocks_overlapping_trigger(tmp_
 
             # While batch 1 is actively executing user-due (holding a future lease),
             # a second overlapping trigger must skip both sched-held and sched-due.
-            second_summary = scheduled_scan.run_all_eligible_scans(session_factory=factory)
+            second_summary = scheduled_scan.run_all_eligible_scans(
+                session_factory=factory
+            )
             release.set()
             t1.join(timeout=5)
 
@@ -406,19 +458,32 @@ def test_no_open_transaction_during_execute_scan_or_digest_dispatch(tmp_path):
         def fake_dispatch_digest(db, uid, expected_scan_id):
             with track_lock:
                 observed["digest_tx"] = [s.in_transaction() for s in tracked_sessions]
-            return {"status": "success", "sent": 1, "failed": 0, "scan_id": expected_scan_id}
+            return {
+                "status": "success",
+                "sent": 1,
+                "failed": 0,
+                "scan_id": expected_scan_id,
+            }
 
         with (
             patch("scheduled_scan.execute_scan", side_effect=fake_execute_scan),
-            patch("scheduled_scan._dispatch_user_digest", side_effect=fake_dispatch_digest),
+            patch(
+                "scheduled_scan._dispatch_user_digest", side_effect=fake_dispatch_digest
+            ),
         ):
-            summary = scheduled_scan.run_all_eligible_scans(session_factory=tracking_factory)
+            summary = scheduled_scan.run_all_eligible_scans(
+                session_factory=tracking_factory
+            )
 
         assert summary["succeeded"] == 1
         assert observed["scan_tx"] is not None
-        assert not any(observed["scan_tx"]), f"Open transaction during execute_scan: {observed['scan_tx']}"
+        assert not any(observed["scan_tx"]), (
+            f"Open transaction during execute_scan: {observed['scan_tx']}"
+        )
         assert observed["digest_tx"] is not None
-        assert not any(observed["digest_tx"]), f"Open transaction during _dispatch_user_digest: {observed['digest_tx']}"
+        assert not any(observed["digest_tx"]), (
+            f"Open transaction during _dispatch_user_digest: {observed['digest_tx']}"
+        )
     finally:
         engine.dispose()
 
@@ -619,8 +684,20 @@ def test_benchmark_sequential_vs_bounded_concurrent_scans(tmp_path):
 def test_scan_runner_non_ec2_cpu_is_none_and_quota_refund(db_factory):
     uid = "user-quota"
     with db_factory() as db:
-        db.add(UserSubscription(user_id=uid, subscription_tier="free", ai_used=14, ai_month=utcnow().strftime("%Y-%m")))
-        conn = AwsConnection(user_id=uid, role_arn="arn:aws:iam::123456789012:role/Q", external_id="eq", is_default=True)
+        db.add(
+            UserSubscription(
+                user_id=uid,
+                subscription_tier="free",
+                ai_used=14,
+                ai_month=utcnow().strftime("%Y-%m"),
+            )
+        )
+        conn = AwsConnection(
+            user_id=uid,
+            role_arn="arn:aws:iam::123456789012:role/Q",
+            external_id="eq",
+            is_default=True,
+        )
         db.add(conn)
         db.commit()
 
@@ -643,7 +720,9 @@ def test_scan_runner_non_ec2_cpu_is_none_and_quota_refund(db_factory):
             region_scanner=lambda c, r: [ebs_finding],
             global_scanner=lambda c: [],
             ai_is_configured=lambda: True,
-            ai_explainer=lambda f: (_ for _ in ()).throw(RuntimeError("transient error")),
+            ai_explainer=lambda f: (_ for _ in ()).throw(
+                RuntimeError("transient error")
+            ),
         )
         assert res["data"][0]["cpu"] is None
         assert res["degraded_count"] == 1

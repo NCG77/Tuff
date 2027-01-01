@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import secrets
-from datetime import datetime, timedelta, timezone
-from typing import Dict, Optional, Tuple
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import update
 
@@ -22,7 +21,7 @@ DESTRUCTIVE_ACTIONS = frozenset(
     }
 )
 
-_SNAPSHOT_INFO: Dict[str, Tuple[bool, str]] = {
+_SNAPSHOT_INFO: dict[str, tuple[bool, str]] = {
     "delete_instance": (
         True,
         "Create an AMI or EBS snapshot before terminating the instance if you need rollback.",
@@ -55,7 +54,7 @@ class ConfirmationError(ValueError):
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 def _get_model(model=None):
@@ -71,7 +70,7 @@ def is_destructive(action_type: str) -> bool:
     return (action_type or "").strip().lower() in DESTRUCTIVE_ACTIONS
 
 
-def snapshot_info(action_type: str) -> Tuple[bool, str]:
+def snapshot_info(action_type: str) -> tuple[bool, str]:
     """Return ``(snapshot_available, rollback_note)`` for ``action_type``."""
     normalized = (action_type or "").strip().lower()
     if normalized in _SNAPSHOT_INFO:
@@ -90,16 +89,18 @@ def issue_confirmation(
     resource_id: str,
     region: str,
     action_type: str,
-    target_type: Optional[str] = None,
-    connection_id: Optional[int] = None,
-    scan_id: Optional[str] = None,
+    target_type: str | None = None,
+    connection_id: int | None = None,
+    scan_id: str | None = None,
     ttl_seconds: int = CONFIRMATION_TTL_SECONDS,
     *,
     model=None,
 ) -> dict:
     """Issue a 5-minute CSPRNG confirmation token stored SHA-256 hashed in DB."""
     if not user_id or not resource_id or not region or not action_type:
-        raise ConfirmationError("user_id, resource_id, region, and action_type are required.")
+        raise ConfirmationError(
+            "user_id, resource_id, region, and action_type are required."
+        )
 
     Model = _get_model(model)
     token = secrets.token_urlsafe(32)
@@ -149,8 +150,8 @@ def consume_confirmation(
     resource_id: str,
     region: str,
     action_type: str,
-    target_type: Optional[str] = None,
-    connection_id: Optional[int] = None,
+    target_type: str | None = None,
+    connection_id: int | None = None,
     *,
     model=None,
 ) -> dict:

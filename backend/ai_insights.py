@@ -2,11 +2,10 @@ import json
 import logging
 import os
 import re
-from typing import Dict, List, Optional, Tuple
 
 import openai
-from openai import OpenAI
 from dotenv import load_dotenv
+from openai import OpenAI
 
 from redaction import redact_secrets_in_text
 
@@ -21,7 +20,7 @@ logger = logging.getLogger(__name__)
 CREDITS_PER_FINDING = 100
 
 
-def _clean_key(raw: Optional[str]) -> Optional[str]:
+def _clean_key(raw: str | None) -> str | None:
     value = (raw or "").strip()
     if not value or "your_" in value.lower() or value.endswith("_here"):
         return None
@@ -90,9 +89,9 @@ def ai_configured() -> bool:
     return bool(_provider_chain())
 
 
-def _provider_chain() -> List[Tuple[str, OpenAI, Tuple[str, ...]]]:
+def _provider_chain() -> list[tuple[str, OpenAI, tuple[str, ...]]]:
     """Ordered (label, client, models) attempts for ZDR-verified analysis calls."""
-    chain: List[Tuple[str, OpenAI, Tuple[str, ...]]] = []
+    chain: list[tuple[str, OpenAI, tuple[str, ...]]] = []
     if openrouter_client is not None:
         chain.append(("openrouter", openrouter_client, OPENROUTER_MODELS))
     if groq_client is not None and _groq_zdr_verified():
@@ -105,12 +104,25 @@ def sanitize_payload(data):
     Recursively redacts sensitive information from the payload to prevent data leakage to AI providers.
     This acts as a security and preprocessing layer.
     """
-    sensitive_keys = {'password', 'secret', 'key', 'token', 'credentials', 'auth', 'authorization', 'api_key', 'access_key', 'private_key'}
+    sensitive_keys = {
+        "password",
+        "secret",
+        "key",
+        "token",
+        "credentials",
+        "auth",
+        "authorization",
+        "api_key",
+        "access_key",
+        "private_key",
+    }
 
     def is_empty(value) -> bool:
         # Compared by identity/type rather than ``value in [None, "", [], {}]``
         # so that meaningful zeros and False are not silently dropped.
-        return value is None or (isinstance(value, (str, list, dict, tuple)) and len(value) == 0)
+        return value is None or (
+            isinstance(value, (str, list, dict, tuple)) and len(value) == 0
+        )
 
     if isinstance(data, dict):
         sanitized = {}
@@ -165,7 +177,7 @@ def _neutralize_payload_delimiters(text: str) -> str:
     return _PAYLOAD_TAG_RE.sub("[DELIMITER_REMOVED]", text)
 
 
-def pseudonymize_payload(data: dict) -> Tuple[dict, Dict[str, str]]:
+def pseudonymize_payload(data: dict) -> tuple[dict, dict[str, str]]:
     """Strip free-text resource tags and pseudonymize AWS identifiers before LLM calls.
 
     Returns ``(pseudonymized_dict, id_map)`` where ``id_map`` maps each
@@ -174,13 +186,13 @@ def pseudonymize_payload(data: dict) -> Tuple[dict, Dict[str, str]]:
     if not isinstance(data, dict):
         return {}, {}
 
-    id_map: Dict[str, str] = {}
-    target_reverse: Dict[str, str] = {}
-    arn_reverse: Dict[str, str] = {}
-    aws_id_reverse: Dict[str, str] = {}
-    name_reverse: Dict[str, str] = {}
-    prefix_counters: Dict[str, int] = {}
-    name_counters: Dict[str, int] = {}
+    id_map: dict[str, str] = {}
+    target_reverse: dict[str, str] = {}
+    arn_reverse: dict[str, str] = {}
+    aws_id_reverse: dict[str, str] = {}
+    name_reverse: dict[str, str] = {}
+    prefix_counters: dict[str, int] = {}
+    name_counters: dict[str, int] = {}
     target_counter = 0
     arn_counter = 0
 
@@ -248,7 +260,7 @@ def pseudonymize_payload(data: dict) -> Tuple[dict, Dict[str, str]]:
     return _walk(data), id_map
 
 
-def rehydrate_text(text: str, id_map: Dict[str, str]) -> str:
+def rehydrate_text(text: str, id_map: dict[str, str]) -> str:
     """Restore pseudonymized identifiers in LLM output using ``id_map``."""
     if not text or not isinstance(text, str) or not id_map:
         return text
@@ -304,7 +316,7 @@ def _chat(
     prompt: str,
     json_mode: bool,
     temperature: float,
-    extra_body: Optional[dict] = None,
+    extra_body: dict | None = None,
 ):
     kwargs = {
         "model": model,
@@ -336,7 +348,14 @@ def _classify_provider_error(exc: Exception) -> str:
         text = safe_exc.lower()
         if any(
             marker in text
-            for marker in ("insufficient", "quota", "billing", "payment", "credit", "funds")
+            for marker in (
+                "insufficient",
+                "quota",
+                "billing",
+                "payment",
+                "credit",
+                "funds",
+            )
         ):
             return f"ERROR_UPSTREAM_API: AI provider billing/credits are exhausted. ({safe_exc})"
         return f"ERROR_QUOTA_EXCEEDED: AI provider rate limit hit. ({safe_exc})"
@@ -381,9 +400,11 @@ def _extract_json_object(raw_content: str) -> dict:
     return parsed
 
 
-def _complete_with_providers(system: str, prompt: str, json_mode: bool, temperature: float):
+def _complete_with_providers(
+    system: str, prompt: str, json_mode: bool, temperature: float
+):
     """Try OpenRouter then Groq across configured models; raise a classified error."""
-    errors: List[str] = []
+    errors: list[str] = []
     chain = _provider_chain()
     if not chain:
         raise RuntimeError(
@@ -407,11 +428,14 @@ def _complete_with_providers(system: str, prompt: str, json_mode: bool, temperat
                 return response
             except Exception as exc:
                 classified = _classify_provider_error(exc)
-                logger.warning("AI call failed via %s model=%s: %s", label, model, classified)
+                logger.warning(
+                    "AI call failed via %s model=%s: %s", label, model, classified
+                )
                 errors.append(f"{label}/{model}: {classified}")
                 # Auth failures on this provider: skip remaining models for it.
                 if isinstance(exc, (openai.AuthenticationError,)) or (
-                    isinstance(exc, openai.APIStatusError) and exc.status_code in (401, 403)
+                    isinstance(exc, openai.APIStatusError)
+                    and exc.status_code in (401, 403)
                 ):
                     break
 
@@ -419,7 +443,8 @@ def _complete_with_providers(system: str, prompt: str, json_mode: bool, temperat
     if errors and all("ERROR_QUOTA_EXCEEDED" in err for err in errors):
         raise RuntimeError(errors[-1])
     raise RuntimeError(
-        "ERROR_UPSTREAM_API: All configured AI providers failed. " + " | ".join(errors[-3:])
+        "ERROR_UPSTREAM_API: All configured AI providers failed. "
+        + " | ".join(errors[-3:])
     )
 
 
@@ -430,7 +455,7 @@ def _complete_analysis_json(prompt: str) -> dict:
     200 with prose instead of a JSON object. Treating that as success left the
     UI stuck on the degraded stub even when later models would have worked.
     """
-    errors: List[str] = []
+    errors: list[str] = []
     chain = _provider_chain()
     if not chain:
         raise RuntimeError(
@@ -475,7 +500,9 @@ def _complete_analysis_json(prompt: str) -> dict:
                             use_json_mode,
                             safe_exc,
                         )
-                        errors.append(f"{label}/{model}: ERROR_INTERNAL_PARSING: {safe_exc}")
+                        errors.append(
+                            f"{label}/{model}: ERROR_INTERNAL_PARSING: {safe_exc}"
+                        )
                         continue
 
                     classified = _classify_provider_error(exc)
@@ -488,7 +515,8 @@ def _complete_analysis_json(prompt: str) -> dict:
                     )
                     errors.append(f"{label}/{model}: {classified}")
                     if isinstance(exc, (openai.AuthenticationError,)) or (
-                        isinstance(exc, openai.APIStatusError) and exc.status_code in (401, 403)
+                        isinstance(exc, openai.APIStatusError)
+                        and exc.status_code in (401, 403)
                     ):
                         auth_failed = True
                         break
@@ -505,11 +533,12 @@ def _complete_analysis_json(prompt: str) -> dict:
             + " | ".join(errors[-3:])
         )
     raise RuntimeError(
-        "ERROR_UPSTREAM_API: All configured AI providers failed. " + " | ".join(errors[-3:])
+        "ERROR_UPSTREAM_API: All configured AI providers failed. "
+        + " | ".join(errors[-3:])
     )
 
 
-def deterministic_explain_finding(finding: dict) -> Tuple[dict, int]:
+def deterministic_explain_finding(finding: dict) -> tuple[dict, int]:
     """Generate a structured finding analysis locally without external LLM calls.
 
     Used in ``No-AI Deterministic`` mode so privacy-conscious users or offline
@@ -528,9 +557,11 @@ def deterministic_explain_finding(finding: dict) -> Tuple[dict, int]:
         or "flagged by infrastructure scan"
     ).strip()
 
-    raw_priority = str(
-        finding.get("priority") or finding.get("severity") or "medium"
-    ).strip().lower()
+    raw_priority = (
+        str(finding.get("priority") or finding.get("severity") or "medium")
+        .strip()
+        .lower()
+    )
     if raw_priority in {"critical", "high"}:
         priority = "high"
     elif raw_priority in {"low", "info", "informational"}:
@@ -570,7 +601,7 @@ def deterministic_explain_finding(finding: dict) -> Tuple[dict, int]:
     return analysis, 0
 
 
-def explain_finding(finding: dict) -> Tuple[dict, int]:
+def explain_finding(finding: dict) -> tuple[dict, int]:
     """Turn a raw scanner finding into human-facing analysis.
 
     Returns the analysis plus the credits it consumed. This function is called
@@ -586,7 +617,7 @@ def explain_finding(finding: dict) -> Tuple[dict, int]:
     # Preprocess, strip tags, pseudonymize identifiers, and minify payload before sending to external AI models
     sanitized_finding = sanitize_payload(finding)
     pseudonymized_finding, id_map = pseudonymize_payload(sanitized_finding)
-    minified_payload = json.dumps(pseudonymized_finding, separators=(',', ':'))
+    minified_payload = json.dumps(pseudonymized_finding, separators=(",", ":"))
     prompt = _build_prompt(minified_payload)
 
     parsed = _complete_analysis_json(prompt)
@@ -610,12 +641,16 @@ def explain_finding(finding: dict) -> Tuple[dict, int]:
             id_map,
         ),
         "priority": priority if priority in _VALID_PRIORITIES else "medium",
-        "estimated_savings": _coerce_savings(parsed.get("estimated_savings"), fallback_savings),
+        "estimated_savings": _coerce_savings(
+            parsed.get("estimated_savings"), fallback_savings
+        ),
     }
     return analysis, CREDITS_PER_FINDING
 
 
-def humanize_insight(explanation: str, business_impact: str, recommended_action: str) -> str:
+def humanize_insight(
+    explanation: str, business_impact: str, recommended_action: str
+) -> str:
     """
     Takes technical insights and converts them into simple plain English.
     """

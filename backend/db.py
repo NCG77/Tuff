@@ -1,4 +1,15 @@
+import logging
+import os
+import re
+import socket
+import threading
+import time
+from datetime import UTC, datetime
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+from dotenv import load_dotenv
 from sqlalchemy import (
+    JSON,
     Boolean,
     CheckConstraint,
     Column,
@@ -6,7 +17,6 @@ from sqlalchemy import (
     Float,
     Index,
     Integer,
-    JSON,
     String,
     Text,
     create_engine,
@@ -16,16 +26,6 @@ from sqlalchemy import (
 )
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
-from datetime import datetime, timezone
-import logging
-import os
-import re
-import threading
-
-import socket
-import time
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
-from dotenv import load_dotenv
 
 # Load backend/.env.local, then backend/.env, then fall back to the repository
 # root .env (e.g., DATABASE_URL written by `neon init`). Earlier files and
@@ -57,7 +57,9 @@ def normalize_database_url(raw_url: str | None) -> str:
       (required by Neon and most managed PostgreSQL providers).
     """
     if not raw_url or not raw_url.strip():
-        logger.warning("DATABASE_URL is not set. Defaulting to ephemeral SQLite database.")
+        logger.warning(
+            "DATABASE_URL is not set. Defaulting to ephemeral SQLite database."
+        )
         return "sqlite:///./tuff_local.db"
 
     url = raw_url.strip()
@@ -149,6 +151,7 @@ _IS_POOLER_POSTGRES = (
 
 engine = create_engine(DATABASE_URL, connect_args=_connect_args, **_engine_kwargs)
 
+
 def _neon_connector():
     """Keep a short-lived last-known address for local DNS outages, scoped to one engine."""
     cached = {}
@@ -159,19 +162,24 @@ def _neon_connector():
             return None
         # Keep the original hostname for SNI and certificate verification.
         import certifi
+
         options = dict(params, sslmode="verify-full")
         options.setdefault("sslrootcert", certifi.where())
         for delay in (0, 0.25, 0.75):
             if delay:
                 time.sleep(delay)
             try:
-                addresses = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
+                addresses = socket.getaddrinfo(
+                    host, None, socket.AF_INET, socket.SOCK_STREAM
+                )
                 address = addresses[0][4][0]
                 break
             except socket.gaierror:
                 previous = cached.get(host)
                 if previous and time.monotonic() - previous[0] < 300:
-                    logger.warning("Neon DNS unavailable. Retrying with recent address and verified TLS.")
+                    logger.warning(
+                        "Neon DNS unavailable. Retrying with recent address and verified TLS."
+                    )
                     return dialect.connect(*args, **options, hostaddr=previous[1])
         else:
             # Allow libpq a final lookup, including IPv6 on IPv6-only networks.
@@ -198,17 +206,17 @@ def utcnow() -> datetime:
     stored is UTC; ``format_datetime`` in app.py re-attaches the zone on the
     way out so clients don't misread the value as local time.
     """
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 class UserSubscription(Base):
     __tablename__ = "user_subscriptions"
-    
+
     user_id = Column(String, primary_key=True, index=True)
-    subscription_tier = Column(String, default="free", nullable=False)  
+    subscription_tier = Column(String, default="free", nullable=False)
     ai_month = Column(String, nullable=True)
     ai_used = Column(Integer, nullable=True)
-    razorpay_customer_id = Column(String, nullable=True)                  
+    razorpay_customer_id = Column(String, nullable=True)
     razorpay_subscription_id = Column(String, nullable=True)
     paypal_subscription_id = Column(String, nullable=True)
     paypal_approval_url = Column(String, nullable=True)
@@ -262,7 +270,9 @@ class PaymentOrder(Base):
     plan = Column(String, nullable=False)
     amount = Column(Integer, nullable=False)
     currency = Column(String, nullable=False, default="INR")
-    status = Column(String, nullable=False, default="created")  # created | paid | failed
+    status = Column(
+        String, nullable=False, default="created"
+    )  # created | paid | failed
     payment_id = Column(String, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
@@ -270,7 +280,7 @@ class PaymentOrder(Base):
 
 class AlertConfig(Base):
     __tablename__ = "alert_configs"
-    
+
     id = Column(String, primary_key=True)
     user_id = Column(String, nullable=False, index=True)
     connection_id = Column(Integer, nullable=True, index=True)
@@ -285,7 +295,7 @@ class AlertConfig(Base):
 
 class TriggeredAlert(Base):
     __tablename__ = "triggered_alerts"
-    
+
     id = Column(Integer, primary_key=True, autoincrement=True)
     user_id = Column(String, nullable=False, index=True)
     connection_id = Column(Integer, nullable=True, index=True)
@@ -302,12 +312,19 @@ class TriggeredAlert(Base):
     # Supports the "was this exact alert already recorded recently?" lookup that
     # keeps repeated evaluations from filling the history with duplicates.
     __table_args__ = (
-        Index("ix_triggered_alerts_dedupe", "user_id", "config_id", "resource_id", "timestamp"),
+        Index(
+            "ix_triggered_alerts_dedupe",
+            "user_id",
+            "config_id",
+            "resource_id",
+            "timestamp",
+        ),
     )
+
 
 class InfrastructureLog(Base):
     __tablename__ = "infrastructure_logs"
-    
+
     id = Column(Integer, primary_key=True, autoincrement=True)
     scan_id = Column(String, nullable=False, unique=True, index=True)
     user_id = Column(String, nullable=False, index=True)
@@ -332,10 +349,9 @@ class InfrastructureLog(Base):
     )
 
 
-
 class ExecutionLog(Base):
     __tablename__ = "execution_logs"
-    
+
     id = Column(Integer, primary_key=True, autoincrement=True)
     user_id = Column(String, nullable=False, index=True)
     connection_id = Column(Integer, nullable=True, index=True)
@@ -349,7 +365,7 @@ class ExecutionLog(Base):
 
 class ActionLog(Base):
     __tablename__ = "action_logs"
-    
+
     id = Column(String, primary_key=True)
     user_id = Column(String, nullable=False, index=True)
     connection_id = Column(Integer, nullable=True, index=True)
@@ -594,52 +610,85 @@ def _apply_rls_on_after_begin(session: Session, transaction, connection) -> None
 _db_initialized = False
 _db_init_lock = threading.Lock()
 
+
 def _upgrade_scan_schema(connection):
     """Add nullable fields for databases created before workspace isolation."""
     inspector = inspect(connection)
     for table, additions in (
         ("infrastructure_logs", {"user_id": "VARCHAR", "role_arn": "VARCHAR"}),
-        ("alert_configs", {"user_id": "VARCHAR", "connection_id": "INTEGER", "role_arn": "VARCHAR"}),
-        ("triggered_alerts", {"user_id": "VARCHAR", "connection_id": "INTEGER", "role_arn": "VARCHAR"}),
+        (
+            "alert_configs",
+            {"user_id": "VARCHAR", "connection_id": "INTEGER", "role_arn": "VARCHAR"},
+        ),
+        (
+            "triggered_alerts",
+            {"user_id": "VARCHAR", "connection_id": "INTEGER", "role_arn": "VARCHAR"},
+        ),
         ("execution_logs", {"connection_id": "INTEGER", "role_arn": "VARCHAR"}),
-        ("action_logs", {
-            "connection_id": "INTEGER",
-            "role_arn": "VARCHAR",
-            "reason": "TEXT",
-            "expires_at": "TIMESTAMP",
-        }),
-        ("aws_connections", {
-            "webhook_token_hash": "VARCHAR",
-            "webhook_topic_arn": "VARCHAR",
-            "webhook_created_at": "TIMESTAMP",
-        }),
-        ("notification_channels", {
-            "connection_id": "INTEGER",
-            "role_arn": "VARCHAR",
-            "webhook_url_encrypted": "TEXT",
-            "webhook_url_preview": "VARCHAR",
-        }),
-        ("user_subscriptions", {
-            "ai_month": "VARCHAR", "ai_used": "INTEGER",
-            "billing_plan_id": "VARCHAR", "billing_tier": "VARCHAR",
-            "billing_currency": "VARCHAR", "billing_cycle": "VARCHAR",
-            "billing_status": "VARCHAR", "paid_cycles": "INTEGER",
-            "paid_until": "TIMESTAMP", "cancel_requested": "BOOLEAN",
-            "razorpay_subscription_id": "VARCHAR", "razorpay_customer_id": "VARCHAR",
-            "paypal_subscription_id": "VARCHAR", "paypal_approval_url": "VARCHAR",
-        }),
-        ("scan_schedules", {
-            "lease_owner": "VARCHAR",
-            "lease_expires_at": "TIMESTAMP",
-        }),
+        (
+            "action_logs",
+            {
+                "connection_id": "INTEGER",
+                "role_arn": "VARCHAR",
+                "reason": "TEXT",
+                "expires_at": "TIMESTAMP",
+            },
+        ),
+        (
+            "aws_connections",
+            {
+                "webhook_token_hash": "VARCHAR",
+                "webhook_topic_arn": "VARCHAR",
+                "webhook_created_at": "TIMESTAMP",
+            },
+        ),
+        (
+            "notification_channels",
+            {
+                "connection_id": "INTEGER",
+                "role_arn": "VARCHAR",
+                "webhook_url_encrypted": "TEXT",
+                "webhook_url_preview": "VARCHAR",
+            },
+        ),
+        (
+            "user_subscriptions",
+            {
+                "ai_month": "VARCHAR",
+                "ai_used": "INTEGER",
+                "billing_plan_id": "VARCHAR",
+                "billing_tier": "VARCHAR",
+                "billing_currency": "VARCHAR",
+                "billing_cycle": "VARCHAR",
+                "billing_status": "VARCHAR",
+                "paid_cycles": "INTEGER",
+                "paid_until": "TIMESTAMP",
+                "cancel_requested": "BOOLEAN",
+                "razorpay_subscription_id": "VARCHAR",
+                "razorpay_customer_id": "VARCHAR",
+                "paypal_subscription_id": "VARCHAR",
+                "paypal_approval_url": "VARCHAR",
+            },
+        ),
+        (
+            "scan_schedules",
+            {
+                "lease_owner": "VARCHAR",
+                "lease_expires_at": "TIMESTAMP",
+            },
+        ),
     ):
         if not inspector.has_table(table):
             continue
         existing = {column["name"] for column in inspector.get_columns(table)}
         for name, kind in additions.items():
             if name not in existing:
-                guard = "IF NOT EXISTS " if connection.dialect.name == "postgresql" else ""
-                connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {guard}{name} {kind}"))
+                guard = (
+                    "IF NOT EXISTS " if connection.dialect.name == "postgresql" else ""
+                )
+                connection.execute(
+                    text(f"ALTER TABLE {table} ADD COLUMN {guard}{name} {kind}")
+                )
 
 
 def init_db(max_retries: int = 3, retry_delay: float = 1.5):

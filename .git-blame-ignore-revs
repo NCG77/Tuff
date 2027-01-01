@@ -1,0 +1,5 @@
+# Commits to ignore in `git blame` (e.g. bulk formatting passes).
+# Configure locally with: git config blame.ignoreRevsFile .git-blame-ignore-revs
+
+# style(backend): apply baseline Ruff lint and format cleanup
+cd1d4ed124c8136e71e87ee5438140739a4edfbd
