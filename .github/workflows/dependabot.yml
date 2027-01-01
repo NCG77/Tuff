@@ -48,6 +48,7 @@ jobs:
           required_ci_jobs = {
               "Frontend (Type-check, Lint, Build)",
               "Backend (Pytest)",
+              "Backend (Postgres Migrations & RLS)",
           }
 
           def api_get(path: str):
