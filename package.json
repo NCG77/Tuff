@@ -11,7 +11,8 @@
     "test:unit": "vitest run",
     "validate": "npm run type-check && npm run lint",
     "test": "npm run validate && npm run test:unit",
-    "check:public-bundles": "node scripts/check-public-bundles.mjs"
+    "check:public-bundles": "node scripts/check-public-bundles.mjs",
+    "check:workflow-pins": "node scripts/check-workflow-pins.mjs"
   },
   "dependencies": {
     "@firebase/app": "^0.14.12",
