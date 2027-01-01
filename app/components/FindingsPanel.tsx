@@ -747,22 +747,17 @@ export default function FindingsPanel({
           </div>
         ) : (
           filteredFindings.map((f) => (
-            <div
-              key={f.uid}
-              className={styles.findingRow}
-              onClick={() => handleSelectFinding(f)}
-              role="button"
-              tabIndex={0}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  handleSelectFinding(f);
-                }
-              }}
-              aria-label={`${f.type} on ${f.id}`}
-            >
+            <div key={f.uid} className={styles.findingRow}>
               <div className={styles.findingIdWrapper}>
-                <div className={styles.findingId}>{f.id}</div>
+                <button
+                  type="button"
+                  className={`${styles.findingId} ${styles.findingRowTrigger}`}
+                  onClick={() => handleSelectFinding(f)}
+                  aria-label={`${f.id}, ${f.type}`}
+                  aria-expanded={selectedFinding?.uid === f.uid}
+                >
+                  {f.id}
+                </button>
                 <div className={styles.findingInst}>{f.inst}</div>
               </div>
               <div>
@@ -772,7 +767,7 @@ export default function FindingsPanel({
               <div className={styles.findingCost} data-label="Cost">{f.cur}</div>
               <div className={styles.findingSave} data-label="Savings">{f.save}</div>
               <div className={styles.findingCpu} data-label="CPU">{f.cpu}</div>
-              <div className={styles.actionButtons} onClick={(e) => e.stopPropagation()}>
+              <div className={styles.actionButtons}>
                 {activeJobs?.[f.uid] ? (
                   <span className={styles.executingStatus}>
                     ⚙ {activeJobs[f.uid].status.toUpperCase()}…
