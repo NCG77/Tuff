@@ -156,7 +156,7 @@ describe("semantic contrast and control border tokens", () => {
 
   it("wires semantic contrast tokens and --border-control into target component stylesheets", () => {
     const mainCss = readFileSync(
-      path.join(repoRoot, "app/src/main_page/page.module.css"),
+      path.join(repoRoot, "app/src/(auth)/main_page/page.module.css"),
       "utf8"
     );
     expect(mainCss).toMatch(/\.confirmProceedBtn\s*\{[^}]*color:\s*var\(--danger-contrast\);/);
@@ -166,13 +166,13 @@ describe("semantic contrast and control border tokens", () => {
     expect(mainCss).toMatch(/\.awsInput\s*\{[^}]*border:\s*1px solid var\(--border-control\);/);
 
     const loginCss = readFileSync(
-      path.join(repoRoot, "app/src/login_page/login.module.css"),
+      path.join(repoRoot, "app/src/(auth)/login_page/login.module.css"),
       "utf8"
     );
     expect(loginCss).toMatch(/\.input\s*\{[^}]*border:\s*1\.5px solid var\(--border-control\);/);
 
     const signupCss = readFileSync(
-      path.join(repoRoot, "app/src/signup_page/index.module.css"),
+      path.join(repoRoot, "app/src/(auth)/signup_page/index.module.css"),
       "utf8"
     );
     expect(signupCss).toMatch(/\.input\s*\{[^}]*border:\s*1\.5px solid var\(--border-control\);/);
