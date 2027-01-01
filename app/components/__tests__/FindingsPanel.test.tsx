@@ -278,4 +278,62 @@ describe("FindingsPanel row accessibility and keyboard behavior", () => {
     expect(onSelectFinding).toHaveBeenNthCalledWith(3, infoFinding);
     expect(onSelectFinding).toHaveBeenNthCalledWith(4, manualFinding);
   });
+
+  it("renders Simulating... (never EXECUTING...) in both table row and detail panel during dry runs", () => {
+    const finding = makeFinding({ uid: "uid-dry-1", id: "i-dry-run-1" });
+    const { tree, html } = captureFindingsPanelTree(
+      baseProps({
+        findings: [finding],
+        approved: new Set<string>(),
+        dryRunning: new Set(["uid-dry-1"]),
+        selectedFinding: finding,
+      }),
+    );
+
+    expect(html).toContain("Simulating...");
+    expect(html).toContain("Read-only preview — no AWS resources modified");
+    expect(html).not.toContain("EXECUTING...");
+
+    const nodes = collectNodesWithAncestors(tree);
+    const tableStatus = nodes.find(
+      ({ element }) => element.type === "span" && hasClass(element, styles.dryRunStatus),
+    );
+    expect(tableStatus).toBeDefined();
+    expect(tableStatus?.element.props.children).toBe("Simulating...");
+
+    const detailSimulatingBtn = nodes.find(
+      ({ element }) =>
+        element.type === "button" &&
+        hasClass(element, styles.detailDryRunBtn) &&
+        element.props.disabled === true,
+    );
+    expect(detailSimulatingBtn).toBeDefined();
+    expect(detailSimulatingBtn?.element.props["aria-busy"]).toBe("true");
+    expect(detailSimulatingBtn?.element.props.children).toBe("Simulating...");
+  });
+
+  it("invokes onApprove with dryRun=true when clicking Dry Run in the detail panel", () => {
+    const finding = makeFinding({ uid: "uid-dry-2", id: "i-dry-run-2" });
+    const onApprove = vi.fn();
+    const { tree } = captureFindingsPanelTree(
+      baseProps({
+        findings: [finding],
+        approved: new Set<string>(),
+        dryRunning: new Set<string>(),
+        selectedFinding: finding,
+        onApprove,
+      }),
+    );
+
+    const nodes = collectNodesWithAncestors(tree);
+    const dryRunBtn = nodes.find(
+      ({ element }) => element.type === "button" && hasClass(element, styles.detailDryRunBtn),
+    );
+    expect(dryRunBtn).toBeDefined();
+    expect(dryRunBtn?.element.props.children).toBe("Dry Run");
+
+    (dryRunBtn?.element.props.onClick as () => void)();
+    expect(onApprove).toHaveBeenCalledTimes(1);
+    expect(onApprove).toHaveBeenCalledWith("uid-dry-2", undefined, undefined, true);
+  });
 });

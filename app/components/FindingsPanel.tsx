@@ -50,6 +50,7 @@ interface FindingsPanelProps {
   findings: Finding[];
   dismissed: Set<string>;
   approved: Set<string>;
+  dryRunning?: Set<string>;
   selectedFinding: Finding | null;
   activeTab: DashboardTab;
   onSelectFinding: (finding: Finding | null) => void;
@@ -232,6 +233,7 @@ export default function FindingsPanel({
   findings,
   dismissed,
   approved,
+  dryRunning,
   selectedFinding,
   activeTab,
   onSelectFinding,
@@ -884,6 +886,15 @@ export default function FindingsPanel({
                   <span className={styles.executingStatus}>
                     ⚙ {activeJobs[f.uid].status.toUpperCase()}…
                   </span>
+                ) : dryRunning?.has(f.uid) ? (
+                  <span
+                    className={styles.dryRunStatus}
+                    role="status"
+                    aria-live="polite"
+                    title="Read-only dry-run preview in progress — no AWS resources will be modified"
+                  >
+                    Simulating...
+                  </span>
                 ) : approved.has(f.uid) ? (
                   <span className={styles.executingStatus}>⚙ EXECUTING...</span>
                 ) : (
@@ -1288,6 +1299,20 @@ export default function FindingsPanel({
                 <span className={styles.executingStatus}>
                   ⚙ {activeJobs[selectedFinding.uid].status.toUpperCase()}…
                 </span>
+              ) : dryRunning?.has(selectedFinding.uid) ? (
+                <div className={styles.dryRunPendingGroup} role="status" aria-live="polite">
+                  <button
+                    type="button"
+                    disabled
+                    className={styles.detailDryRunBtn}
+                    aria-busy="true"
+                  >
+                    Simulating...
+                  </button>
+                  <span className={styles.dryRunReadOnlyLabel}>
+                    Read-only preview — no AWS resources modified
+                  </span>
+                </div>
               ) : approved.has(selectedFinding.uid) ? (
                 <span className={styles.executingStatus}>⚙ EXECUTING...</span>
               ) : (

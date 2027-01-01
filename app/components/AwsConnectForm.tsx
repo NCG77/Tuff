@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import AccessibleTabs, { type AccessibleTabItem } from "@/app/components/AccessibleTabs";
+import ConfirmDestructiveDialog from "@/app/components/ConfirmDestructiveDialog";
 import styles from "@/app/src/(auth)/main_page/page.module.css";
 import FormField from "@/app/components/FormField";
 import {
@@ -118,6 +119,8 @@ export default function AwsConnectForm({
     Boolean(initial.roleArn || initial.devAccessKey),
   );
   const [busyConnectionId, setBusyConnectionId] = useState<string | number | null>(null);
+  const [pendingRemovalConnection, setPendingRemovalConnection] =
+    useState<AwsConnectionItem | null>(null);
   const [iacTab, setIacTab] = useState<"cfn" | "terraform">("cfn");
   const [generatedWebhookToken, setGeneratedWebhookToken] = useState<{
     connectionLabel: string;
@@ -858,7 +861,7 @@ export default function AwsConnectForm({
                       <button
                         type="button"
                         disabled={scanning || busyConnectionId !== null || conn.id == null}
-                        onClick={() => handleRemoveConnection(conn)}
+                        onClick={() => setPendingRemovalConnection(conn)}
                         className={styles.connectionRemoveBtn}
                         aria-label={`Remove ${label}`}
                       >
@@ -1230,6 +1233,32 @@ export default function AwsConnectForm({
         Non-secret connection metadata (Role ARN, region, alias) is scoped to your
         browser tab and cleared automatically on sign-out.
       </p>
+
+      <ConfirmDestructiveDialog
+        isOpen={pendingRemovalConnection !== null}
+        title="Remove AWS Workspace?"
+        targetSummary={
+          pendingRemovalConnection
+            ? pendingRemovalConnection.account_alias
+              ? `${pendingRemovalConnection.account_alias} (${pendingRemovalConnection.role_arn})`
+              : pendingRemovalConnection.role_arn
+            : ""
+        }
+        description="This permanently removes this saved AWS workspace from Tuff. Your live AWS resources will not be modified, and you can reconnect this IAM role later."
+        confirmLabel="Remove workspace"
+        isConfirming={
+          pendingRemovalConnection !== null &&
+          busyConnectionId !== null &&
+          busyConnectionId === pendingRemovalConnection.id
+        }
+        onCancel={() => setPendingRemovalConnection(null)}
+        onConfirm={() => {
+          if (!pendingRemovalConnection) return;
+          const target = pendingRemovalConnection;
+          setPendingRemovalConnection(null);
+          void handleRemoveConnection(target);
+        }}
+      />
     </div>
   );
 }

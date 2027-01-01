@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/app/context/AuthContext";
+import { useLiveAnnouncer } from "@/app/context/LiveAnnouncerContext";
 import StatsPanel from "@/app/components/StatsPanel";
 import FindingsPanel from "@/app/components/FindingsPanel";
 import ThemeToggle from "@/app/components/ThemeToggle";
@@ -65,6 +66,12 @@ import {
   readDashboardCache,
   writeDashboardCache,
 } from "@/app/lib/sessionCache";
+import {
+  createDismissalUndoController,
+  DISMISS_UNDO_WINDOW_MS,
+  type DismissalUndoController,
+  type PendingDismissal,
+} from "@/app/lib/dismissalUndo";
 import type {
   ActionRecord,
   AlertConfig,
@@ -264,11 +271,14 @@ function matchesResourceCategory(findingType: string, category: string): boolean
 
 export default function MainPage() {
   const { user, loading, logout } = useAuth();
+  const { announce } = useLiveAnnouncer();
   const router = useRouter();
 
   const [findings, setFindings] = useState<Finding[]>([]);
   const [approved, setApproved] = useState(new Set<string>());
+  const [dryRunning, setDryRunning] = useState(new Set<string>());
   const [dismissed, setDismissed] = useState(new Set<string>());
+  const [pendingDismissal, setPendingDismissal] = useState<PendingDismissal<Finding> | null>(null);
   const [activeTab, setActiveTab] = useState<DashboardTab>("all");
   const [selectedFinding, setSelectedFinding] = useState<Finding | null>(null);
   const [showAwsForm, setShowAwsForm] = useState(false);
@@ -307,6 +317,8 @@ export default function MainPage() {
   const alertWorkerRef = useRef<Worker | null>(null);
   const jobTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const lastServerEvalKeyRef = useRef<string>("");
+  const mountedRef = useRef(true);
+  const dismissalUndoRef = useRef<DismissalUndoController<Finding> | null>(null);
 
   useEffect(() => {
     if (!loading && !user) router.replace("/src/login_page");
@@ -1020,14 +1032,28 @@ export default function MainPage() {
     const defaultRegion = conn?.region || devKeys?.region || getPreferredRegion();
 
     setError(null);
-    setApproved((prev) => new Set(prev).add(uid));
+    if (dryRun) {
+      if (dryRunning.has(uid)) return;
+      setDryRunning((prev) => new Set(prev).add(uid));
+    } else {
+      setApproved((prev) => new Set(prev).add(uid));
+    }
 
-    const revertApproval = () =>
-      setApproved((prev) => {
-        const next = new Set(prev);
-        next.delete(uid);
-        return next;
-      });
+    const clearInFlight = () => {
+      if (dryRun) {
+        setDryRunning((prev) => {
+          const next = new Set(prev);
+          next.delete(uid);
+          return next;
+        });
+      } else {
+        setApproved((prev) => {
+          const next = new Set(prev);
+          next.delete(uid);
+          return next;
+        });
+      }
+    };
 
     try {
       const response = await fetchWithTimeout(api.endpoints.execute, {
@@ -1053,13 +1079,13 @@ export default function MainPage() {
 
       if (!response.ok) {
         setError(await extractErrorMessage(response, "Failed to execute that action."));
-        revertApproval();
+        clearInFlight();
         return;
       }
 
       const result = await response.json();
       if (dryRun) {
-        revertApproval();
+        clearInFlight();
         const cliCmd = result.cli_command ?? result.artifacts?.cli_command;
         const tfDiff = result.terraform_diff ?? result.artifacts?.terraform_diff;
         setDryRunArtifacts((prev) => ({
@@ -1133,7 +1159,7 @@ export default function MainPage() {
     } catch (err) {
       devError("Remediation request failed", err);
       setError(networkErrorMessage());
-      revertApproval();
+      clearInFlight();
     }
   };
 
@@ -1315,43 +1341,96 @@ export default function MainPage() {
     }
   };
 
-  const handleDismissWithHistory = async (uid: string, finding: Finding) => {
+  const commitDismissalLog = useCallback(
+    async (finding: Finding) => {
+      const headers = await authHeaders();
+      if (!headers) return;
+
+      try {
+        const res = await fetch(api.endpoints.actionLogs, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            resource_id: finding.id,
+            action: "Dismissed",
+            resource_type: finding.type,
+          }),
+        });
+        if (res.ok && mountedRef.current) {
+          const data = await res.json();
+          setActionHistory((prev) => [
+            {
+              id: data.log_id,
+              resourceId: finding.id,
+              action: "Dismissed",
+              type: finding.type,
+              timestamp: data.timestamp,
+            },
+            ...prev,
+          ]);
+        }
+      } catch {
+        devLog("Could not record the dismissal");
+      }
+    },
+    [authHeaders],
+  );
+
+  const commitDismissalLogRef = useRef(commitDismissalLog);
+  useEffect(() => {
+    commitDismissalLogRef.current = commitDismissalLog;
+  }, [commitDismissalLog]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const controller = createDismissalUndoController<Finding>({
+      windowMs: DISMISS_UNDO_WINDOW_MS,
+      onCommit: ({ item }) => {
+        void commitDismissalLogRef.current(item);
+      },
+      onChange: (next) => {
+        if (mountedRef.current) {
+          setPendingDismissal(next);
+        }
+      },
+    });
+    dismissalUndoRef.current = controller;
+
+    return () => {
+      mountedRef.current = false;
+      controller.flush();
+      if (dismissalUndoRef.current === controller) {
+        dismissalUndoRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleDismissWithHistory = (uid: string, finding: Finding) => {
     setDismissed((prev) => new Set(prev).add(uid));
     setSelectedFinding((prev) => (prev?.uid === uid ? null : prev));
 
-    const headers = await authHeaders();
-    if (!headers) return;
-
-    try {
-      const res = await fetch(api.endpoints.actionLogs, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          resource_id: finding.id,
-          action: "Dismissed",
-          resource_type: finding.type,
-        }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setActionHistory((prev) => [
-          {
-            id: data.log_id,
-            resourceId: finding.id,
-            action: "Dismissed",
-            type: finding.type,
-            timestamp: data.timestamp,
-          },
-          ...prev,
-        ]);
-      }
-    } catch {
-      devLog("Could not record the dismissal");
+    if (dismissalUndoRef.current) {
+      dismissalUndoRef.current.schedule(uid, finding);
+    } else {
+      void commitDismissalLog(finding);
     }
+    announce(`Dismissed ${finding.id}. Press Undo to restore.`);
+  };
+
+  const handleUndoDismissal = () => {
+    const undone = dismissalUndoRef.current?.undo();
+    if (!undone) return;
+    setDismissed((prev) => {
+      const next = new Set(prev);
+      next.delete(undone.uid);
+      return next;
+    });
+    announce(`Restored ${undone.item.id}.`);
   };
 
   const handleLogout = async () => {
     try {
+      dismissalUndoRef.current?.flush();
       await logout();
       router.replace("/src/login_page");
     } catch (err) {
@@ -1580,6 +1659,31 @@ export default function MainPage() {
           </div>
         )}
 
+        {pendingDismissal && (
+          <div className={styles.noticeBanner} role="status" aria-live="polite">
+            <span>
+              Dismissed <strong>{pendingDismissal.item.id}</strong> ({pendingDismissal.item.type}).
+            </span>
+            <div className={styles.noticeActions}>
+              <button
+                type="button"
+                onClick={handleUndoDismissal}
+                className={styles.noticeUndoBtn}
+              >
+                Undo
+              </button>
+              <button
+                type="button"
+                onClick={() => dismissalUndoRef.current?.flush()}
+                aria-label="Finalize dismissal and close banner"
+                className={styles.noticeClose}
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        )}
+
         {notice && (
           <div className={styles.noticeBanner} role="status" aria-live="polite">
             <span>{notice}</span>
@@ -1686,6 +1790,7 @@ export default function MainPage() {
                 findings={findings}
                 dismissed={dismissed}
                 approved={approved}
+                dryRunning={dryRunning}
                 selectedFinding={selectedFinding}
                 activeTab={activeTab}
                 onSelectFinding={setSelectedFinding}
