@@ -16,6 +16,7 @@ concurrency:
 jobs:
   backup:
     name: Encrypted pg_dump Artifact
+    if: vars.ENABLE_DB_BACKUP == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -24,28 +25,26 @@ jobs:
       BACKUP_PASSPHRASE: ${{ secrets.BACKUP_ENCRYPTION_PASSPHRASE }}
     steps:
       - name: Check required secrets
-        id: check
         run: |
+          missing=0
           if [ -z "${DATABASE_URL_UNPOOLED:-$DATABASE_URL}" ]; then
-            echo "Skipping backup: DATABASE_URL_UNPOOLED / DATABASE_URL secret is not configured."
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "::error::DATABASE_URL_UNPOOLED or DATABASE_URL secret is not configured."
+            missing=1
           fi
           if [ -z "$BACKUP_PASSPHRASE" ]; then
-            echo "Skipping backup: BACKUP_ENCRYPTION_PASSPHRASE secret is not configured."
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "::error::BACKUP_ENCRYPTION_PASSPHRASE secret is not configured."
+            missing=1
           fi
-          echo "ready=true" >> "$GITHUB_OUTPUT"
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
 
       - name: Install PostgreSQL client tools
-        if: steps.check.outputs.ready == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends postgresql-client
 
       - name: Dump and encrypt database
-        if: steps.check.outputs.ready == 'true'
         id: dump
         run: |
           set -euo pipefail
@@ -59,7 +58,6 @@ jobs:
           ls -lh "$ARCHIVE"
 
       - name: Upload encrypted backup artifact
-        if: steps.check.outputs.ready == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: db-backup-${{ github.run_id }}
