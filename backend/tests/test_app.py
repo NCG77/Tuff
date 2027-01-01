@@ -31,9 +31,9 @@ from app import (
     ScanRequest,
     _validate_region,
     app,
-    finding_uid,
     format_datetime,
 )
+from confirmations import DESTRUCTIVE_ACTIONS
 from db import (
     AwsConnection,
     Base,
@@ -44,6 +44,7 @@ from db import (
     UserSubscription,
     get_db,
 )
+from scan_runner import finding_uid
 from security import get_current_user
 
 client = TestClient(app)
@@ -889,7 +890,7 @@ class TestAnalyzeExecuteAndIamRoutes:
         assert "aws ec2 delete-volume --volume-id vol-123456" in detail["artifacts"]["cli_command"]
 
         # release_eip is also in DESTRUCTIVE_ACTIONS
-        assert "release_eip" in app_module.DESTRUCTIVE_ACTIONS
+        assert "release_eip" in DESTRUCTIVE_ACTIONS
 
         # dry_run=True succeeds with preflight check and returns deterministic artifacts
         mock_engine = MagicMock(spec=app_module.AWSEngine)

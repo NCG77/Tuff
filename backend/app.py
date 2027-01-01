@@ -45,7 +45,6 @@ logger = logging.getLogger(__name__)
 from ai_insights import (
     CREDITS_PER_FINDING,
     ai_configured,
-    deterministic_explain_finding,
     explain_finding,
     humanize_insight,
 )
@@ -55,7 +54,6 @@ from aws_engine import (
     generate_remediation_artifacts,
 )
 from confirmations import (
-    DESTRUCTIVE_ACTIONS,
     ConfirmationError,
     consume_confirmation,
     is_destructive,
@@ -96,13 +94,11 @@ from email_service import send_email
 from paypal_billing import PayPalBilling, decimal_amount
 from scan_runner import (
     MAX_FINDINGS_PER_SCAN,
-    TIER_ENTITLEMENTS,
     AiUnavailableError,
     AllRegionsFailedError,
     QuotaExhaustedError,
     entitlements_for,
     execute_scan,
-    finding_uid,
     monthly_ai_remaining,
     normalize_tier,
     refund_ai_quota,
@@ -985,16 +981,6 @@ def _monthly_remaining(record: UserSubscription, month: str) -> int:
     return monthly_ai_remaining(record, month)
 
 
-def _ai_budget(record: UserSubscription, month: str) -> int:
-    remaining = _monthly_remaining(record, month)
-    if not remaining:
-        raise HTTPException(status_code=402, detail={
-            "code": "TUFF_CREDITS_EXHAUSTED",
-            "message": "Monthly AI limit reached. Run a scan with AI off or wait for the next UTC month.",
-        })
-    return remaining
-
-
 def _resolve_owned_connection(
     db: Session, user_id: str, connection_id: Optional[int]
 ) -> Optional[AwsConnection]:
@@ -1020,26 +1006,6 @@ def _safe_rollback(db: Session) -> None:
         db.rollback()
     except Exception:
         logger.exception("Failed to roll back session")
-
-
-def _log_scan_failure(db: Session, scan_id: str, user_id: str, region: str, message: str) -> None:
-    _safe_rollback(db)
-    try:
-        db.add(
-            InfrastructureLog(
-                scan_id=scan_id,
-                user_id=user_id,
-                region=region,
-                findings=[],
-                findings_count=0,
-                status="failed",
-                error_message=_redact_secrets_in_text(message)[:500],
-            )
-        )
-        db.commit()
-    except Exception:
-        logger.exception("Failed to persist scan failure for %s", scan_id)
-        _safe_rollback(db)
 
 
 def _decrypt_aws_credentials(request) -> tuple:
@@ -1551,12 +1517,6 @@ def _apply_razorpay_sub(user: UserSubscription, sub: dict) -> None:
         user.paid_cycles = count
 
 
-def _reconcile(user: UserSubscription) -> None:
-    """Fetch Razorpay state and apply it (only call outside row locks)."""
-    sub = _fetch_razorpay_sub(user.razorpay_subscription_id)
-    _apply_razorpay_sub(user, sub)
-
-
 _PAYPAL_STATE_MAP = {
     "APPROVAL_PENDING": "created", "APPROVED": "authenticated",
     "ACTIVE": "active", "SUSPENDED": "paused", "CANCELLED": "cancelled",
@@ -1579,11 +1539,6 @@ def _apply_paypal_sub(user: UserSubscription, sub: dict) -> None:
     user.billing_status = status
 
 
-def _reconcile_paypal(user: UserSubscription, paypal: PayPalBilling) -> None:
-    sub = _fetch_paypal_sub(user.paypal_subscription_id, paypal)
-    _apply_paypal_sub(user, sub)
-
-
 def _fetch_remote_subscription(user: UserSubscription) -> tuple[str, dict]:
     if user.paypal_subscription_id:
         return ("paypal", _fetch_paypal_sub(user.paypal_subscription_id))
@@ -1595,11 +1550,6 @@ def _apply_remote_subscription(user: UserSubscription, provider: str, payload: d
         _apply_paypal_sub(user, payload)
     else:
         _apply_razorpay_sub(user, payload)
-
-
-def _reconcile_billing(user: UserSubscription) -> None:
-    provider, payload = _fetch_remote_subscription(user)
-    _apply_remote_subscription(user, provider, payload)
 
 
 def _resolve_paypal_origin(origin: Optional[str]) -> str:
@@ -1646,29 +1596,6 @@ def _create_paypal_remote(
         raise HTTPException(502, "PayPal did not return a subscription.")
     approval_url = paypal.approval_url(sub)
     return plan, subscription_id, approval_url
-
-
-def _start_paypal_checkout(db, user, req, origin):
-    uid = user.user_id
-    old_pp_id = user.paypal_subscription_id
-    old_rzp_id = user.razorpay_subscription_id
-    db.commit()  # Release any open read tx before external HTTP.
-    plan, subscription_id, approval_url = _create_paypal_remote(
-        db, uid, old_pp_id, old_rzp_id, req.tier, req.plan, origin
-    )
-    locked = _lock_subscription(db, uid)
-    locked.paypal_subscription_id = subscription_id
-    locked.paypal_approval_url = approval_url
-    locked.razorpay_subscription_id = None
-    locked.billing_plan_id = plan
-    locked.billing_tier = req.tier
-    locked.billing_currency = "USD"
-    locked.billing_cycle = req.plan
-    locked.billing_status = "created"
-    locked.paid_cycles = 0
-    locked.cancel_requested = False
-    db.commit()
-    return {"provider": "paypal", "approval_url": approval_url}
 
 
 def _billing_info(user):
@@ -2821,12 +2748,6 @@ def _scan_global_resources(creds: dict) -> list:
     return findings
 
 
-def _list_enabled_regions(creds: dict) -> list:
-    from scan_runner import list_enabled_regions
-
-    return list_enabled_regions(creds, engine_builder=lambda c, r, db=None: _build_aws_engine(c, r))
-
-
 def _notify_critical_security_drift(db: Session, uid: str, role_arn: Optional[str]) -> None:
     """Best-effort dispatch to enabled channels when critical security drift appears."""
     try:
@@ -2970,18 +2891,6 @@ def analyze_infrastructure(
 
 _DEFAULT_SCAN_REGION_REF = _scan_region
 _DEFAULT_SCAN_GLOBAL_REF = _scan_global_resources
-
-
-def _build_finding_payload(finding: dict, analysis: dict, requested_region: str) -> dict:
-    from scan_runner import build_finding_payload
-
-    return build_finding_payload(finding, analysis, requested_region)
-
-
-def _build_minimal_finding(finding: dict, analysis: dict) -> dict:
-    from scan_runner import build_stored_finding
-
-    return build_stored_finding(finding, analysis)
 
 
 # ---------------------------------------------------------------------------
