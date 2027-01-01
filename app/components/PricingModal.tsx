@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useState, useSyncExternalStore } from 'r
 import { Check, Globe, IndianRupee, ShieldCheck, Sparkles, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api, devError, extractErrorMessage, extractSafeErrorMessageFromBody, networkErrorMessage, parseErrorDetail } from '../lib/config';
+import { buildSupportHref, createSupportReference, getSupportConfig } from '../lib/support';
 import AccessibleDialog from './AccessibleDialog';
 
 interface PricingModalProps {
@@ -222,8 +223,21 @@ function loadScript(src: string): Promise<boolean> {
 export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModalProps) {
   const { user } = useAuth();
   const [loadingTier, setLoadingTier] = useState<PaidTierId | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setErrorState] = useState<string | null>(null);
+  const [errorRef, setErrorRef] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  const setError = useCallback((message: string | null) => {
+    setErrorState(message);
+    setErrorRef(message ? createSupportReference('BILL') : null);
+  }, []);
+
+  const supportConfig = getSupportConfig();
+  const billingSupportHref = buildSupportHref({
+    subject: 'Tuff Billing Support',
+    reference: errorRef ?? undefined,
+  });
+  const isExternalSupport = Boolean(supportConfig.supportPortalUrl);
   const [billingCycle, setBillingCycle] = useState<BillingCycle>('monthly');
   const defaultCurrency = useSyncExternalStore(
     NOOP_SUBSCRIBE,
@@ -260,7 +274,7 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
     }).catch(() => {
       if (!signal?.aborted) setError('Could not refresh billing status. Reopen plans to retry.');
     });
-  }, [fetchBilling]);
+  }, [fetchBilling, setError]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -295,7 +309,7 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
     setError(null);
     setNotice(null);
     onClose();
-  }, [isLoading, onClose]);
+  }, [isLoading, onClose, setError]);
 
   if (!isOpen) return null;
 
@@ -626,7 +640,18 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
         )}
         {error && (
           <div className="tuff-pricing-error" role="alert">
-            {error}
+            <span>{error}</span>
+            <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap', marginTop: '6px', fontSize: '12px' }}>
+              {errorRef && <code>Reference: {errorRef}</code>}
+              <a
+                href={billingSupportHref}
+                target={isExternalSupport ? '_blank' : undefined}
+                rel={isExternalSupport ? 'noopener noreferrer' : undefined}
+                style={{ color: 'inherit', fontWeight: 600, textDecoration: 'underline' }}
+              >
+                Contact Support
+              </a>
+            </div>
           </div>
         )}
 

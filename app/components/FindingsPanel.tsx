@@ -271,6 +271,7 @@ export default function FindingsPanel({
     typedResourceId: string;
   } | null>(null);
   const [humanizedText, setHumanizedText] = useState<string | null>(null);
+  const [humanizeError, setHumanizeError] = useState<string | null>(null);
   const [isHumanizing, setIsHumanizing] = useState(false);
   const [toolbarError, setToolbarError] = useState<string | null>(null);
   const [showReportModal, setShowReportModal] = useState(false);
@@ -353,6 +354,7 @@ export default function FindingsPanel({
   }, [activeJobs, approved, findings, announce]);
   const handleSelectFinding = (finding: Finding | null) => {
     setHumanizedText(null);
+    setHumanizeError(null);
     setShowPrDrawer(false);
     setPrToken("");
     setPrError(null);
@@ -374,6 +376,7 @@ export default function FindingsPanel({
   const handleHumanize = async () => {
     if (!selectedFinding || !user) return;
     setIsHumanizing(true);
+    setHumanizeError(null);
     announce("Generating plain-English summary.");
     try {
       const token = await user.getIdToken();
@@ -389,13 +392,16 @@ export default function FindingsPanel({
       if (res.ok) {
         const data = await res.json();
         setHumanizedText(data.humanized_text);
+        setHumanizeError(null);
         announce("Plain-English summary ready.");
       } else {
-        setHumanizedText(await extractErrorMessage(res, "Could not generate a plain-English summary."));
+        setHumanizedText(null);
+        setHumanizeError(await extractErrorMessage(res, "Could not generate a plain-English summary."));
         announce("Could not generate plain-English summary.");
       }
     } catch {
-      setHumanizedText(networkErrorMessage());
+      setHumanizedText(null);
+      setHumanizeError(networkErrorMessage());
       announce("Could not generate plain-English summary.");
     } finally {
       setIsHumanizing(false);
@@ -1067,7 +1073,28 @@ export default function FindingsPanel({
                 </button>
               </div>
 
-              {humanizedText && (
+              {humanizeError && (
+                <div role="alert" className={`${styles.insightBox} ${styles.insightBoxDanger}`}>
+                  <div className={styles.inlineAlertHeader}>
+                    <div className={`${styles.insightLabel} ${styles.insightLabelDanger}`} style={{ marginBottom: 0 }}>
+                      Plain English Summary Failed
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleHumanize}
+                      disabled={isHumanizing}
+                      className={styles.inlineRetryBtn}
+                    >
+                      {isHumanizing ? "Retrying…" : "Retry"}
+                    </button>
+                  </div>
+                  <p className={styles.insightText} style={{ marginTop: "6px" }}>
+                    {humanizeError}
+                  </p>
+                </div>
+              )}
+
+              {humanizedText && !humanizeError && (
                 <div className={`${styles.insightBox} ${styles.insightBoxSuccess}`}>
                   <div className={`${styles.insightLabel} ${styles.insightLabelSuccess}`}>
                     Plain English Summary
@@ -1368,9 +1395,23 @@ export default function FindingsPanel({
               )}
 
               {confirmation.error && (
-                <p role="alert" className={styles.awsError}>
-                  {confirmation.error}
-                </p>
+                <div role="alert" className={`${styles.awsError} ${styles.inlineAlertRow}`}>
+                  <span>{confirmation.error}</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void requestConfirmationPreflight(
+                        confirmation.finding,
+                        confirmation.actionType,
+                        confirmation.targetType,
+                      )
+                    }
+                    disabled={confirmation.loading}
+                    className={styles.inlineRetryBtn}
+                  >
+                    {confirmation.loading ? "Retrying…" : "Retry"}
+                  </button>
+                </div>
               )}
 
               {preflight && (

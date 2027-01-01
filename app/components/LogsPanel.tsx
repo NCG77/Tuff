@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import AccessibleTabs, { type AccessibleTabItem } from "@/app/components/AccessibleTabs";
 import styles from "@/app/src/(auth)/main_page/page.module.css";
 import DataTable from "@/app/components/DataTable";
@@ -6,6 +6,7 @@ import { useAuth } from "@/app/context/AuthContext";
 import { useLiveAnnouncer } from "@/app/context/LiveAnnouncerContext";
 import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
 import { formatRelativeTime, formatTimestamp } from "@/app/lib/format";
+import { sanitizeLogErrorText } from "@/app/lib/support";
 import type { ActionRecord, ExecutionLogItem, InfrastructureLogItem } from "@/app/lib/types";
 
 interface LogsPanelProps {
@@ -66,6 +67,7 @@ export default function LogsPanel({
 }: LogsPanelProps) {
   const { user } = useAuth();
   const { announce } = useLiveAnnouncer();
+  const detailIdPrefix = useId();
   const [subTab, setSubTab] = useState<LogTab>(initialSubTab);
   const [scanLogs, setScanLogs] = useState<InfrastructureLogItem[]>(initialScanLogs);
   const [executionLogs, setExecutionLogs] = useState<ExecutionLogItem[]>(initialExecutionLogs);
@@ -73,6 +75,30 @@ export default function LogsPanel({
   const [loadedScans, setLoadedScans] = useState(false);
   const [loadedExecutions, setLoadedExecutions] = useState(false);
   const [tabError, setTabError] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const [expandedRows, setExpandedRows] = useState<Set<string>>(() => new Set());
+
+  const toggleExpandedRow = (rowKey: string) => {
+    setExpandedRows((prev) => {
+      const next = new Set(prev);
+      if (next.has(rowKey)) {
+        next.delete(rowKey);
+      } else {
+        next.add(rowKey);
+      }
+      return next;
+    });
+  };
+
+  const handleRetryTabLoad = () => {
+    setTabError(null);
+    if (subTab === "scans") {
+      setLoadedScans(false);
+    } else if (subTab === "executions") {
+      setLoadedExecutions(false);
+    }
+    setRetryNonce((prev) => prev + 1);
+  };
 
   useEffect(() => {
     if (!user) return;
@@ -141,7 +167,7 @@ export default function LogsPanel({
     return () => {
       cancelled = true;
     };
-  }, [user, subTab, loadedScans, loadedExecutions, announce]);
+  }, [user, subTab, loadedScans, loadedExecutions, retryNonce, announce]);
 
   const handleExportCsv = () => {
     const dateStamp = new Date().toISOString().slice(0, 10);
@@ -335,8 +361,46 @@ export default function LogsPanel({
                       {
                         id: "status",
                         header: "Status",
-                        cellTitle: (scan) => scan.error ?? undefined,
-                        renderCell: (scan) => scan.status,
+                        renderCell: (scan) => {
+                          const safeError = scan.error ? sanitizeLogErrorText(scan.error) : "";
+                          if (!safeError) {
+                            return <span>{scan.status}</span>;
+                          }
+                          const rowKey = `scan:${scan.scan_id}`;
+                          const isExpanded = expandedRows.has(rowKey);
+                          const detailId = `${detailIdPrefix}-scan-${scan.scan_id}`;
+                          return (
+                            <div className={styles.logStatusCell}>
+                              <div className={styles.logStatusHeader}>
+                                <span>{scan.status}</span>
+                                <button
+                                  type="button"
+                                  className={styles.logDetailToggle}
+                                  aria-expanded={isExpanded}
+                                  aria-controls={detailId}
+                                  aria-label={
+                                    isExpanded
+                                      ? `Hide error details for ${scan.region}`
+                                      : `Show error details for ${scan.region}`
+                                  }
+                                  onClick={() => toggleExpandedRow(rowKey)}
+                                >
+                                  {isExpanded ? "Hide error" : "View error"}
+                                </button>
+                              </div>
+                              {isExpanded && (
+                                <div
+                                  id={detailId}
+                                  role="region"
+                                  aria-label={`Error details for ${scan.region}`}
+                                  className={styles.logErrorDetail}
+                                >
+                                  {safeError}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        },
                       },
                     ]}
                   />
@@ -387,8 +451,54 @@ export default function LogsPanel({
                       {
                         id: "status",
                         header: "Status",
-                        cellTitle: (ex) => formatResultPreview(ex.result),
-                        renderCell: (ex) => ex.status,
+                        renderCell: (ex) => {
+                          const rawDetail = formatResultPreview(ex.result);
+                          const safeDetail = rawDetail !== "—" ? sanitizeLogErrorText(rawDetail) : "";
+                          if (!safeDetail) {
+                            return <span>{ex.status}</span>;
+                          }
+                          const isFailure = /fail|error|denied|partial/i.test(ex.status);
+                          const rowKey = `exec:${ex.id}`;
+                          const isExpanded = expandedRows.has(rowKey);
+                          const detailId = `${detailIdPrefix}-exec-${ex.id}`;
+                          return (
+                            <div className={styles.logStatusCell}>
+                              <div className={styles.logStatusHeader}>
+                                <span>{ex.status}</span>
+                                <button
+                                  type="button"
+                                  className={styles.logDetailToggle}
+                                  aria-expanded={isExpanded}
+                                  aria-controls={detailId}
+                                  aria-label={
+                                    isExpanded
+                                      ? `Hide ${isFailure ? "error" : "result"} details for ${ex.resource_id}`
+                                      : `Show ${isFailure ? "error" : "result"} details for ${ex.resource_id}`
+                                  }
+                                  onClick={() => toggleExpandedRow(rowKey)}
+                                >
+                                  {isExpanded
+                                    ? isFailure
+                                      ? "Hide error"
+                                      : "Hide details"
+                                    : isFailure
+                                      ? "View error"
+                                      : "View details"}
+                                </button>
+                              </div>
+                              {isExpanded && (
+                                <div
+                                  id={detailId}
+                                  role="region"
+                                  aria-label={`${isFailure ? "Error" : "Result"} details for ${ex.resource_id}`}
+                                  className={styles.logErrorDetail}
+                                >
+                                  {safeDetail}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        },
                       },
                     ]}
                   />
@@ -407,9 +517,17 @@ export default function LogsPanel({
         activeTabClassName={styles.tabFilterBtnActive}
         afterTabList={
           tabError ? (
-            <p role="alert" className={styles.awsError}>
-              {tabError}
-            </p>
+            <div role="alert" className={`${styles.awsError} ${styles.inlineAlertRow}`}>
+              <span>{tabError}</span>
+              <button
+                type="button"
+                onClick={handleRetryTabLoad}
+                disabled={loadingTab === subTab}
+                className={styles.inlineRetryBtn}
+              >
+                {loadingTab === subTab ? "Retrying…" : "Retry"}
+              </button>
+            </div>
           ) : null
         }
       />

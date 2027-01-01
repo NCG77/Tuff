@@ -1,17 +1,24 @@
 import React from 'react';
 import Link from 'next/link';
 import {
+  Activity,
   ArrowRight,
   BookOpen,
+  ExternalLink,
   Info,
   Key,
+  LifeBuoy,
   Shield,
   Terminal,
   Zap,
 } from 'lucide-react';
+import { buildSupportHref, getSupportConfig } from '@/app/lib/support';
 import styles from '@/app/src/(auth)/main_page/page.module.css';
 
 export default function HelpPanel({ onUpgradeClick }: { onUpgradeClick: () => void }) {
+  const supportConfig = getSupportConfig();
+  const supportHref = buildSupportHref({ subject: 'Tuff Support Request' });
+  const isExternalSupport = Boolean(supportConfig.supportPortalUrl);
   return (
     <div className={styles.helpContainer}>
       <div className={styles.helpInner}>
@@ -237,6 +244,83 @@ export default function HelpPanel({ onUpgradeClick }: { onUpgradeClick: () => vo
           >
             Compare Plans &amp; Upgrade <ArrowRight size={18} />
           </button>
+        </section>
+
+        <section className={styles.helpSection} aria-labelledby="help-support-heading">
+          <div className={styles.helpSectionHeader}>
+            <div className={styles.helpIconBox}>
+              <LifeBuoy size={22} />
+            </div>
+            <h3 id="help-support-heading" className={styles.helpSectionTitle}>
+              Support &amp; Troubleshooting
+            </h3>
+          </div>
+
+          <div className={styles.helpBody}>
+            <p>
+              Need help with an audit error, IAM role setup, or billing question? Reach our support
+              team directly or check live service health before retrying.
+            </p>
+
+            <div className={styles.helpSupportLinks}>
+              <a
+                href={supportHref}
+                target={isExternalSupport ? '_blank' : undefined}
+                rel={isExternalSupport ? 'noopener noreferrer' : undefined}
+                className={styles.helpSupportLinkPrimary}
+              >
+                <LifeBuoy size={16} aria-hidden="true" />
+                <span>
+                  {isExternalSupport
+                    ? 'Open Support Portal'
+                    : `Contact Support (${supportConfig.supportEmail})`}
+                </span>
+                {isExternalSupport && <ExternalLink size={14} aria-hidden="true" />}
+              </a>
+
+              <a
+                href={supportConfig.statusUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={styles.helpSupportLinkSecondary}
+              >
+                <Activity size={16} aria-hidden="true" />
+                <span>Service Status</span>
+                <ExternalLink size={14} aria-hidden="true" />
+              </a>
+            </div>
+
+            <div className={styles.helpManualGrid} style={{ marginTop: '1rem' }}>
+              <div className={styles.helpCard}>
+                <h4 className={styles.helpCardTitle}>IAM Permission Errors</h4>
+                <p className={styles.helpCardText}>
+                  Verify your cross-account role trust policy includes Tuff&apos;s AWS account ID
+                  and exact <code>ExternalId</code>, then confirm read-only audit permissions are
+                  attached. Re-apply the CloudFormation or Terraform stack from{' '}
+                  <strong>Connect AWS Account</strong> if policies drifted.
+                </p>
+              </div>
+
+              <div className={styles.helpCard}>
+                <h4 className={styles.helpCardTitle}>Region Scan Errors</h4>
+                <p className={styles.helpCardText}>
+                  Partial scans usually occur when an AWS region is opted-out, throttled, or
+                  temporarily unreachable. Use <strong>Retry Failed Regions</strong> in the warning
+                  banner to rescan only the missed regions, and expand failed rows in{' '}
+                  <strong>Logs → Scan History</strong> for full details.
+                </p>
+              </div>
+
+              <div className={styles.helpCard}>
+                <h4 className={styles.helpCardTitle}>Billing &amp; Payment Errors</h4>
+                <p className={styles.helpCardText}>
+                  If checkout confirmation is delayed, do not submit a second payment—wait 1–2
+                  minutes and refresh billing status. If you were charged without plan activation,
+                  contact support with your account email and the billing error reference ID.
+                </p>
+              </div>
+            </div>
+          </div>
         </section>
       </div>
     </div>

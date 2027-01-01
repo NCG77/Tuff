@@ -537,6 +537,8 @@ class ScanRequest(BaseModel):
     aws_secret_key: str = Field(default="", max_length=4096)
     role_arn: Optional[str] = Field(default=None, max_length=256)
     region: str = "us-east-1"
+    regions: Optional[list[str]] = Field(default=None, max_length=40)
+    include_global: bool = True
     use_ai: bool = True
     services: Optional[list[str]] = Field(default=None, max_length=20)
 
@@ -544,6 +546,20 @@ class ScanRequest(BaseModel):
     @classmethod
     def check_region(cls, value: str) -> str:
         return _validate_region(value, allow_all=True)
+
+    @field_validator("regions")
+    @classmethod
+    def check_regions(cls, value: Optional[list[str]]) -> Optional[list[str]]:
+        if value is None:
+            return None
+        seen: set[str] = set()
+        normalized: list[str] = []
+        for raw in value:
+            validated = _validate_region(raw, allow_all=False)
+            if validated not in seen:
+                seen.add(validated)
+                normalized.append(validated)
+        return normalized or None
 
 
 class ExecuteConfirmRequest(BaseModel):
@@ -2928,6 +2944,8 @@ def analyze_infrastructure(
             request.region,
             use_ai=request.use_ai,
             services=request.services,
+            regions=request.regions,
+            include_global=request.include_global,
             creds=creds,
             region_scanner=use_region_override,
             global_scanner=use_global_override,

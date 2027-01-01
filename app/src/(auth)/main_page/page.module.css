@@ -1353,6 +1353,240 @@
   flex-shrink: 0;
 }
 
+.bannerActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.bannerRetryBtn {
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--danger-border);
+  background: var(--bg-surface);
+  color: var(--danger);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.bannerRetryBtn:hover:not(:disabled) {
+  background: var(--danger);
+  color: var(--danger-contrast);
+}
+
+.bannerRetryBtn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+/* Persistent Partial-Scan Warning Banner */
+.warningBanner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 18px;
+  background: var(--warning-bg);
+  border: 1px solid var(--warning-border);
+  border-radius: 8px;
+  color: var(--text-primary);
+}
+
+.warningContent {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  flex: 1;
+  min-width: 0;
+}
+
+.warningIcon {
+  font-size: 18px;
+  color: var(--warning);
+  font-weight: bold;
+  line-height: 1.3;
+  flex-shrink: 0;
+}
+
+.warningBody {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.warningTitle {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--warning);
+}
+
+.warningDetails {
+  font-size: 13px;
+  color: var(--text-primary);
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.warningRetryBtn {
+  padding: 7px 14px;
+  border-radius: 6px;
+  border: 1px solid var(--warning-border);
+  background: var(--bg-surface);
+  color: var(--warning);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.warningRetryBtn:hover:not(:disabled) {
+  background: var(--bg-surface-elevated);
+  border-color: var(--warning);
+}
+
+.warningRetryBtn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.warningClose {
+  background: transparent;
+  border: none;
+  color: var(--warning);
+  cursor: pointer;
+  font-size: 16px;
+  padding: 4px 8px;
+  flex-shrink: 0;
+}
+
+.inlineAlertRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.inlineAlertHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.inlineRetryBtn {
+  padding: 5px 11px;
+  border-radius: 5px;
+  border: 1px solid var(--danger-border);
+  background: var(--bg-surface);
+  color: var(--danger);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.inlineRetryBtn:hover:not(:disabled) {
+  background: var(--danger);
+  color: var(--danger-contrast);
+}
+
+.inlineRetryBtn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.logStatusCell {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.logStatusHeader {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.logDetailToggle {
+  padding: 3px 9px;
+  border-radius: 5px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.logDetailToggle:hover {
+  background: var(--bg-subtle-strong);
+  border-color: var(--border-strong);
+}
+
+.logErrorDetail {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--danger-bg);
+  border: 1px solid var(--danger-border);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-width: 420px;
+}
+
+.helpSupportLinks {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+
+.helpSupportLinkPrimary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 16px;
+  border-radius: 6px;
+  background: var(--accent-gradient);
+  color: var(--accent-contrast);
+  font-size: 13.5px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.helpSupportLinkPrimary:hover {
+  background: var(--accent-gradient-hover);
+}
+
+.helpSupportLinkSecondary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 16px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  color: var(--text-primary);
+  font-size: 13.5px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.helpSupportLinkSecondary:hover {
+  background: var(--bg-subtle-strong);
+}
+
 /* Resource Cards Panel */
 .resourceCardsPanel {
   padding: 24px;
