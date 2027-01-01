@@ -3,6 +3,7 @@ import styles from "@/app/src/(auth)/main_page/page.module.css";
 import { useAuth } from "@/app/context/AuthContext";
 import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
 import { formatCurrency, formatTimestamp } from "@/app/lib/format";
+import { triageKey } from "@/app/lib/triage";
 import type { ScanDriftFindingItem, ScanDriftSummary } from "@/app/lib/types";
 import AccessibleDialog from "./AccessibleDialog";
 
@@ -10,6 +11,7 @@ interface DriftDrawerProps {
   isOpen: boolean;
   onClose: () => void;
   driftSummary: ScanDriftSummary | null;
+  handledTriageKeys?: Set<string>;
   onItemSnoozed?: (payload: {
     resourceId: string;
     resourceType: string;
@@ -54,6 +56,7 @@ export default function DriftDrawer({
   isOpen,
   onClose,
   driftSummary,
+  handledTriageKeys,
   onItemSnoozed,
 }: DriftDrawerProps) {
   const { user } = useAuth();
@@ -151,7 +154,8 @@ export default function DriftDrawer({
       <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
         {items.map((item, idx) => {
           const key = `${section}-${itemKey(item, idx)}`;
-          const isHandled = handledKeys.has(key);
+          const stableKey = triageKey(itemId(item), itemType(item));
+          const isHandled = handledKeys.has(key) || Boolean(handledTriageKeys?.has(stableKey));
           const isEditing = activeKey === key;
           const savingsValue = item.save !== undefined ? Number(String(item.save).replace(/[^0-9.-]/g, "")) : 0;
 
