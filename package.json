@@ -14,7 +14,6 @@
     "check:public-bundles": "node scripts/check-public-bundles.mjs"
   },
   "dependencies": {
-    "@firebase/app": "^0.14.12",
     "@tanstack/react-virtual": "^3.14.32",
     "firebase": "^12.13.0",
     "lucide-react": "^1.17.0",
@@ -24,8 +23,6 @@
   },
   "devDependencies": {
     "@neon/config": "^1.14.17",
-    "@neon/env": "^2.1.20",
-    "@next/bundle-analyzer": "^16.4.5",
     "@tailwindcss/postcss": "^4",
     "@types/node": "^20",
     "@types/react": "^19",
