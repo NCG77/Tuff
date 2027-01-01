@@ -1,0 +1,6 @@
+# Development and CI tooling dependencies.
+# Compile with:
+#   uv pip compile --universal --python-version 3.11 --constraint backend/requirements.lock backend/requirements-dev.in -o backend/requirements-dev.lock
+pytest
+pip-audit
+ruff

@@ -45,13 +45,11 @@ jobs:
         with:
           python-version: "3.11"
           cache: "pip"
-          cache-dependency-path: backend/requirements.txt
+          cache-dependency-path: backend/requirements.lock
 
       - name: Install backend dependencies
         if: steps.check.outputs.enabled == 'true'
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r backend/requirements.txt
+        run: pip install -r backend/requirements.lock
 
       - name: Create ephemeral Neon branch, run Alembic upgrade, and delete branch
         if: steps.check.outputs.enabled == 'true'
