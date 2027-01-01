@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/NCG77/Tuff/security/advisories/new
+    about: Please report security vulnerabilities privately — never in public issues.
+  - name: Tuff Security & Trust Pack
+    url: https://tuff-phi.vercel.app/security
+    about: Architecture overview, read-only defaults, ZDR AI routing, and sub-processors.

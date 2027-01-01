@@ -1,0 +1,53 @@
+name: Feature request
+description: Suggest an improvement, new AWS check, or workflow enhancement for Tuff.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an improvement to Tuff!
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - AWS Scanner / Cost Optimization
+        - Security & IAM Hardening
+        - Remediation / Terraform PRs
+        - MCP Server (tuff-mcp)
+        - Frontend / UX / Accessibility
+        - Backend API / Scheduling / Alerts
+        - Documentation
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What problem or use case does this solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: Describe the feature or behavior you would like to see.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any workarounds or alternative approaches you considered?
+
+  - type: textarea
+    id: security_notes
+    attributes:
+      label: IAM / Security considerations (optional)
+      description: Does this require new read-only or write IAM permissions, external APIs, or data storage?
