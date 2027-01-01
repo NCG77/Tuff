@@ -2653,7 +2653,3 @@ class TestCloudWatchBatchingAndScanCache:
             mcp_src = fh.read()
         assert '"cloudwatch:GetMetricData"' in mcp_src
         assert '"cloudwatch:GetMetricStatistics"' in mcp_src
-
-
-
-

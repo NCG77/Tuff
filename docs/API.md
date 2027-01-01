@@ -1,6 +1,6 @@
 # Tuff Backend REST API Reference
 
-Base URL (local): `http://localhost:8000`  
+Base URL (local): `http://localhost:8000`
 Interactive OpenAPI docs: `GET /docs` (disabled automatically when `ENVIRONMENT=production`).
 
 ## Authentication & Headers

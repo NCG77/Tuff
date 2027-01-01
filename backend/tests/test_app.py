@@ -2938,4 +2938,3 @@ class TestBootstrapHydration:
         drift_only = tc.get("/api/me/bootstrap", params={"include": "drift"})
         assert drift_only.status_code == 200
         assert drift_only.json()["drift"] == legacy_drift
-

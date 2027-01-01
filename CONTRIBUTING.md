@@ -61,10 +61,20 @@ details, see [SETUP.md](SETUP.md) and [MCP_SETUP.md](MCP_SETUP.md).
 
 ## Verification Before Opening a PR
 
-Run the checks relevant to your changes (or all of them for cross-stack PRs):
+Install the repository's pre-commit hooks once after cloning to run fast hygiene, Ruff, ESLint, and TypeScript checks automatically on `git commit`:
 
 ```bash
-# Backend unit & API tests
+pre-commit install
+```
+
+Run the full set of checks relevant to your changes (or all of them for cross-stack PRs) before pushing:
+
+```bash
+# Run all pre-commit hooks across the repository
+pre-commit run --all-files
+
+# Backend syntax/undefined-name check and unit & API tests
+ruff check backend --select E9,F63,F7,F82
 backend/.venv/bin/pytest backend/tests -q   # Windows: backend\.venv\Scripts\pytest.exe backend/tests -q
 
 # Frontend checks

@@ -203,12 +203,12 @@ def utcnow() -> datetime:
 
 class UserSubscription(Base):
     __tablename__ = "user_subscriptions"
-    
+
     user_id = Column(String, primary_key=True, index=True)
-    subscription_tier = Column(String, default="free", nullable=False)  
+    subscription_tier = Column(String, default="free", nullable=False)
     ai_month = Column(String, nullable=True)
     ai_used = Column(Integer, nullable=True)
-    razorpay_customer_id = Column(String, nullable=True)                  
+    razorpay_customer_id = Column(String, nullable=True)
     razorpay_subscription_id = Column(String, nullable=True)
     paypal_subscription_id = Column(String, nullable=True)
     paypal_approval_url = Column(String, nullable=True)
@@ -270,7 +270,7 @@ class PaymentOrder(Base):
 
 class AlertConfig(Base):
     __tablename__ = "alert_configs"
-    
+
     id = Column(String, primary_key=True)
     user_id = Column(String, nullable=False, index=True)
     connection_id = Column(Integer, nullable=True, index=True)
@@ -285,7 +285,7 @@ class AlertConfig(Base):
 
 class TriggeredAlert(Base):
     __tablename__ = "triggered_alerts"
-    
+
     id = Column(Integer, primary_key=True, autoincrement=True)
     user_id = Column(String, nullable=False, index=True)
     connection_id = Column(Integer, nullable=True, index=True)
@@ -307,7 +307,7 @@ class TriggeredAlert(Base):
 
 class InfrastructureLog(Base):
     __tablename__ = "infrastructure_logs"
-    
+
     id = Column(Integer, primary_key=True, autoincrement=True)
     scan_id = Column(String, nullable=False, unique=True, index=True)
     user_id = Column(String, nullable=False, index=True)
@@ -335,7 +335,7 @@ class InfrastructureLog(Base):
 
 class ExecutionLog(Base):
     __tablename__ = "execution_logs"
-    
+
     id = Column(Integer, primary_key=True, autoincrement=True)
     user_id = Column(String, nullable=False, index=True)
     connection_id = Column(Integer, nullable=True, index=True)
@@ -349,7 +349,7 @@ class ExecutionLog(Base):
 
 class ActionLog(Base):
     __tablename__ = "action_logs"
-    
+
     id = Column(String, primary_key=True)
     user_id = Column(String, nullable=False, index=True)
     connection_id = Column(Integer, nullable=True, index=True)
