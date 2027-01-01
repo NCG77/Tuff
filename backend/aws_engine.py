@@ -232,6 +232,49 @@ def suggest_smaller_type(instance_type: str) -> str:
     return f"{family}.{ladder[index - 1]}"
 
 
+READONLY_ONBOARDING_IAM_ACTIONS: tuple[str, ...] = (
+    "ec2:DescribeInstances",
+    "ec2:DescribeInstanceAttribute",
+    "ec2:DescribeRegions",
+    "ec2:DescribeVolumes",
+    "ec2:DescribeVpcs",
+    "ec2:DescribeSubnets",
+    "ec2:DescribeNetworkInterfaces",
+    "ec2:DescribeNatGateways",
+    "ec2:DescribeInternetGateways",
+    "ec2:DescribeEgressOnlyInternetGateways",
+    "ec2:DescribeRouteTables",
+    "ec2:DescribeSecurityGroups",
+    "ec2:DescribeNetworkAcls",
+    "ec2:DescribeVpcEndpoints",
+    "ec2:DescribeVpcPeeringConnections",
+    "ec2:DescribeVpnGateways",
+    "ec2:DescribeAddresses",
+    "ec2:DescribeSnapshots",
+    "rds:DescribeDBInstances",
+    "s3:ListAllMyBuckets",
+    "s3:GetBucketPublicAccessBlock",
+    "s3:GetBucketLocation",
+    "s3:GetBucketPolicy",
+    "s3:GetEncryptionConfiguration",
+    "s3:GetBucketVersioning",
+    "s3:GetLifecycleConfiguration",
+    "cloudwatch:GetMetricData",
+    "cloudwatch:GetMetricStatistics",
+    "cloudwatch:ListMetrics",
+    "logs:DescribeLogGroups",
+    "elasticloadbalancing:DescribeLoadBalancers",
+    "autoscaling:DescribeAutoScalingGroups",
+    "autoscaling:DescribeAutoScalingInstances",
+    "cloudtrail:LookupEvents",
+    "access-analyzer:ValidatePolicy",
+    "sagemaker:ListEndpoints",
+    "sagemaker:DescribeEndpoint",
+    "bedrock:ListProvisionedModelThroughputs",
+    "pricing:GetProducts",
+)
+
+
 def build_terraform_onboarding_module(external_id: str, tuff_account_id: str) -> str:
     """Return a copy-ready Terraform HCL module for ``TuffReadOnlyAuditRole``."""
     ext_clean = (external_id or "").strip()
@@ -243,6 +286,9 @@ def build_terraform_onboarding_module(external_id: str, tuff_account_id: str) ->
 
     safe_ext = _hcl_escape(ext_clean)
     safe_acct = _hcl_escape(acct_clean)
+    hcl_actions = "\n".join(
+        f'      "{_hcl_escape(action)}",' for action in READONLY_ONBOARDING_IAM_ACTIONS
+    )
 
     return f'''# Tuff minimal read-only cross-account IAM audit role (Terraform)
 data "aws_iam_policy_document" "tuff_assume_role" {{
@@ -274,45 +320,7 @@ data "aws_iam_policy_document" "tuff_readonly_audit" {{
     sid    = "TuffReadOnlyAccess"
     effect = "Allow"
     actions = [
-      "ec2:DescribeInstances",
-      "ec2:DescribeInstanceAttribute",
-      "ec2:DescribeRegions",
-      "ec2:DescribeVolumes",
-      "ec2:DescribeVpcs",
-      "ec2:DescribeSubnets",
-      "ec2:DescribeNetworkInterfaces",
-      "ec2:DescribeNatGateways",
-      "ec2:DescribeInternetGateways",
-      "ec2:DescribeEgressOnlyInternetGateways",
-      "ec2:DescribeRouteTables",
-      "ec2:DescribeSecurityGroups",
-      "ec2:DescribeNetworkAcls",
-      "ec2:DescribeVpcEndpoints",
-      "ec2:DescribeVpcPeeringConnections",
-      "ec2:DescribeVpnGateways",
-      "ec2:DescribeAddresses",
-      "ec2:DescribeSnapshots",
-      "rds:DescribeDBInstances",
-      "s3:ListAllMyBuckets",
-      "s3:GetBucketPublicAccessBlock",
-      "s3:GetBucketLocation",
-      "s3:GetBucketPolicy",
-      "s3:GetEncryptionConfiguration",
-      "s3:GetBucketVersioning",
-      "s3:GetLifecycleConfiguration",
-      "cloudwatch:GetMetricData",
-      "cloudwatch:GetMetricStatistics",
-      "cloudwatch:ListMetrics",
-      "logs:DescribeLogGroups",
-      "elasticloadbalancing:DescribeLoadBalancers",
-      "autoscaling:DescribeAutoScalingGroups",
-      "autoscaling:DescribeAutoScalingInstances",
-      "cloudtrail:LookupEvents",
-      "access-analyzer:ValidatePolicy",
-      "sagemaker:ListEndpoints",
-      "sagemaker:DescribeEndpoint",
-      "bedrock:ListProvisionedModelThroughputs",
-      "pricing:GetProducts",
+{hcl_actions}
     ]
     resources = ["*"]
   }}
