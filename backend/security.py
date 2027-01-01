@@ -18,7 +18,7 @@ from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import padding as sym_padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from dotenv import load_dotenv
-from fastapi import Depends, HTTPException, Request, Security, status
+from fastapi import Depends, HTTPException, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from crypto import CryptoError, decrypt_secret
@@ -34,7 +34,6 @@ logger = logging.getLogger(__name__)
 
 # Fail-closed default: anything other than explicit development/test runs as production.
 ENVIRONMENT = os.getenv("ENVIRONMENT", "production").strip().lower()
-ENVIRONMENT_MODE = ENVIRONMENT
 IS_PRODUCTION = ENVIRONMENT not in {"development", "test"}
 
 FIREBASE_PROJECT_ID = os.getenv("FIREBASE_PROJECT_ID", "").strip()
@@ -387,30 +386,10 @@ def verify_mcp_bearer_token(auth_header: str) -> dict:
 # Webhook authentication
 # ---------------------------------------------------------------------------
 
-AWS_WEBHOOK_SECRET = os.getenv("AWS_WEBHOOK_SECRET", "").strip()
-
 
 def is_trusted_sns_url(url: str) -> bool:
     """Guard SNS certificate fetches and callbacks against SSRF."""
     return is_strict_sns_url(url)
-
-
-def verify_webhook_secret(request: Request) -> None:
-    """Reject webhook deliveries that do not carry the shared secret."""
-    if not AWS_WEBHOOK_SECRET:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Webhook ingestion is not configured on this deployment.",
-        )
-
-    provided = request.headers.get("x-tuff-webhook-secret", "")
-    # Compare with a constant-time primitive so the secret cannot be recovered
-    # byte-by-byte through response timing.
-    if not hmac.compare_digest(provided, AWS_WEBHOOK_SECRET):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid webhook credentials.",
-        )
 
 
 def verify_razorpay_webhook_signature(
