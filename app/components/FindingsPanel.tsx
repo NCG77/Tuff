@@ -1,12 +1,25 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import styles from "@/app/src/main_page/page.module.css";
+"use client";
+
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import dynamic from "next/dynamic";
+import styles from "@/app/src/(auth)/main_page/page.module.css";
+import { getAccessibleTabId } from "@/app/components/AccessibleTabs";
 import TabFilters from "@/app/components/TabFilters";
-import CodeDrawer, { generateTerraformFallback } from "@/app/components/CodeDrawer";
-import ReportBuilderModal from "@/app/components/ReportBuilderModal";
-import DriftDrawer from "@/app/components/DriftDrawer";
 import AccessibleDialog from "@/app/components/AccessibleDialog";
 import { useFocusTrap } from "@/app/components/useFocusTrap";
+import DataTable from "@/app/components/DataTable";
+
+const CodeDrawer = dynamic(() => import("@/app/components/CodeDrawer"), {
+  ssr: false,
+});
+const ReportBuilderModal = dynamic(() => import("@/app/components/ReportBuilderModal"), {
+  ssr: false,
+});
+const DriftDrawer = dynamic(() => import("@/app/components/DriftDrawer"), {
+  ssr: false,
+});
 import { useAuth } from "@/app/context/AuthContext";
+import { useLiveAnnouncer } from "@/app/context/LiveAnnouncerContext";
 import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
 import { formatCurrency } from "@/app/lib/format";
 import {
@@ -215,11 +228,6 @@ function approveButtonLabel(finding: Finding): string {
   return "Approve";
 }
 
-function buildFallbackPrDiff(finding: Finding): string {
-  if (finding.terraform_diff?.trim()) return finding.terraform_diff.trim();
-  return generateTerraformFallback(finding);
-}
-
 export default function FindingsPanel({
   findings,
   dismissed,
@@ -241,6 +249,9 @@ export default function FindingsPanel({
   onDriftItemSnoozed,
 }: FindingsPanelProps) {
   const { user } = useAuth();
+  const { announce } = useLiveAnnouncer();
+  const filterTabsId = useId();
+  const findingsPanelId = `${filterTabsId}-panel`;
   const [regionFilter, setRegionFilter] = useState<string>("all");
 
   // Feature entitlement gates (stay unlocked while entitlements are still loading)
@@ -296,6 +307,50 @@ export default function FindingsPanel({
     };
   }, []);
 
+  // Announce remediation execution state transitions (activeJobs and approved sets).
+  const hasMountedExecutionRef = useRef(false);
+  const prevJobStatusesRef = useRef<Record<string, string>>({});
+  const prevApprovedRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const nextJobStatuses: Record<string, string> = {};
+    if (activeJobs) {
+      for (const [uid, job] of Object.entries(activeJobs)) {
+        nextJobStatuses[uid] = job.status;
+      }
+    }
+
+    if (!hasMountedExecutionRef.current) {
+      hasMountedExecutionRef.current = true;
+      prevJobStatusesRef.current = nextJobStatuses;
+      prevApprovedRef.current = new Set(approved);
+      return;
+    }
+
+    const findResourceLabel = (uid: string) =>
+      findings.find((item) => item.uid === uid)?.id ?? uid;
+
+    const announcements: string[] = [];
+
+    for (const [uid, status] of Object.entries(nextJobStatuses)) {
+      if (prevJobStatusesRef.current[uid] !== status) {
+        announcements.push(`Remediation for ${findResourceLabel(uid)} is ${status}.`);
+      }
+    }
+
+    for (const uid of approved) {
+      if (!prevApprovedRef.current.has(uid) && !nextJobStatuses[uid]) {
+        announcements.push(`Executing remediation for ${findResourceLabel(uid)}.`);
+      }
+    }
+
+    prevJobStatusesRef.current = nextJobStatuses;
+    prevApprovedRef.current = new Set(approved);
+
+    if (announcements.length > 0) {
+      announce(announcements[announcements.length - 1]);
+    }
+  }, [activeJobs, approved, findings, announce]);
   const handleSelectFinding = (finding: Finding | null) => {
     setHumanizedText(null);
     setShowPrDrawer(false);
@@ -319,6 +374,7 @@ export default function FindingsPanel({
   const handleHumanize = async () => {
     if (!selectedFinding || !user) return;
     setIsHumanizing(true);
+    announce("Generating plain-English summary.");
     try {
       const token = await user.getIdToken();
       const res = await fetch(api.endpoints.humanize, {
@@ -333,11 +389,14 @@ export default function FindingsPanel({
       if (res.ok) {
         const data = await res.json();
         setHumanizedText(data.humanized_text);
+        announce("Plain-English summary ready.");
       } else {
         setHumanizedText(await extractErrorMessage(res, "Could not generate a plain-English summary."));
+        announce("Could not generate plain-English summary.");
       }
     } catch {
       setHumanizedText(networkErrorMessage());
+      announce("Could not generate plain-English summary.");
     } finally {
       setIsHumanizing(false);
     }
@@ -435,6 +494,9 @@ export default function FindingsPanel({
 
     try {
       const token = await user.getIdToken();
+      const terraformDiff =
+        selectedFinding.terraform_diff?.trim() ||
+        (await import("@/app/components/CodeDrawer")).generateTerraformFallback(selectedFinding);
       const res = await fetch(api.endpoints.githubPr, {
         method: "POST",
         headers: {
@@ -445,7 +507,7 @@ export default function FindingsPanel({
           repo: prRepo.trim(),
           base_branch: prBaseBranch.trim() || "main",
           file_path: prFilePath.trim(),
-          terraform_diff: buildFallbackPrDiff(selectedFinding),
+          terraform_diff: terraformDiff,
           title: prTitle.trim() || `chore(tuff): remediate ${selectedFinding.id}`,
           github_token: prToken.trim(),
         }),
@@ -531,6 +593,7 @@ export default function FindingsPanel({
     try {
       await navigator.clipboard.writeText(JSON.stringify(iamResult.policy, null, 2));
       setIamCopied(true);
+      announce("IAM policy JSON copied to clipboard");
       setTimeout(() => setIamCopied(false), 2000);
     } catch {
       setIamError("Clipboard permission denied.");
@@ -601,7 +664,7 @@ export default function FindingsPanel({
     <div className={`${styles.largeCard} ${styles.findingsCard}`}>
       <div className={`${styles.cardHeader} ${styles.findingsHeader}`}>
         <div className={styles.findingsTopRow}>
-          <h3>Cloud Resources Requiring Action</h3>
+          <h2>Cloud Resources Requiring Action</h2>
           <div className={styles.findingsControls}>
             {availableRegions.length > 1 && (
               <select
@@ -722,56 +785,101 @@ export default function FindingsPanel({
           allCount={allCount}
           costCount={costCount}
           securityCount={securityCount}
+          idPrefix={filterTabsId}
+          panelId={findingsPanelId}
         />
       </div>
 
-      <div className={styles.queueCols}>
-        <span className={styles.colLabel}>Resource ID</span>
-        <span className={styles.colLabel}>Type</span>
-        <span className={styles.colLabel}>Region</span>
-        <span className={styles.colLabel}>Cost</span>
-        <span className={styles.colLabel}>Savings</span>
-        <span className={styles.colLabel}>CPU</span>
-        <span className={styles.colLabel}>Action</span>
-      </div>
-
-      <div id="findings" ref={findingsListRef} tabIndex={-1} className={styles.findingsContainer}>
-        {findings.length === 0 ? (
-          <div className={styles.emptyState}>
-            No scan results yet. Connect an AWS account and run a scan to see findings here.
-          </div>
-        ) : filteredFindings.length === 0 ? (
-          <div className={styles.emptyStateFiltered}>
-            Nothing matches the current filter.
-          </div>
-        ) : (
-          filteredFindings.map((f) => (
-            <div
-              key={f.uid}
-              className={styles.findingRow}
-              onClick={() => handleSelectFinding(f)}
-              role="button"
-              tabIndex={0}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  e.preventDefault();
-                  handleSelectFinding(f);
-                }
-              }}
-              aria-label={`${f.type} on ${f.id}`}
-            >
-              <div className={styles.findingIdWrapper}>
-                <div className={styles.findingId}>{f.id}</div>
+      <div
+        role="tabpanel"
+        id={findingsPanelId}
+        aria-labelledby={getAccessibleTabId(filterTabsId, effectiveTableFilter)}
+        ref={findingsListRef}
+        tabIndex={-1}
+      >
+      <DataTable
+        id="findings"
+        caption="Cloud findings queue"
+        rows={filteredFindings}
+        getRowKey={(f) => f.uid}
+        stickyHeader
+        onRowClick={(f) => handleSelectFinding(f)}
+        emptyState={
+          findings.length === 0 ? (
+            <div className={styles.emptyState}>
+              No scan results yet. Connect an AWS account and run a scan to see findings here.
+            </div>
+          ) : (
+            <div className={styles.emptyStateFiltered}>
+              Nothing matches the current filter.
+            </div>
+          )
+        }
+        classNames={{
+          region: `${styles.tableRegion} ${styles.findingsContainer}`,
+          table: `${styles.dataTable} ${styles.findingsTable}`,
+          thead: styles.tableHead,
+          th: styles.colLabel,
+          row: styles.findingRow,
+          cell: styles.tableCell,
+          rowHeader: styles.findingIdWrapper,
+        }}
+        columns={[
+          {
+            id: "resource-id",
+            header: "Resource ID",
+            isRowHeader: true,
+            renderCell: (f) => (
+              <div className={styles.findingIdCell}>
+                <button
+                  type="button"
+                  className={styles.findingIdBtn}
+                  onClick={() => handleSelectFinding(f)}
+                  aria-label={`Inspect ${f.type} on ${f.id}`}
+                  aria-expanded={selectedFinding?.uid === f.uid}
+                >
+                  {f.id}
+                </button>
                 <div className={styles.findingInst}>{f.inst}</div>
               </div>
-              <div>
-                <span className={styles.badge}>{f.type}</span>
-              </div>
-              <div className={styles.findingRegion} data-label="Region">{f.region}</div>
-              <div className={styles.findingCost} data-label="Cost">{f.cur}</div>
-              <div className={styles.findingSave} data-label="Savings">{f.save}</div>
-              <div className={styles.findingCpu} data-label="CPU">{f.cpu}</div>
-              <div className={styles.actionButtons} onClick={(e) => e.stopPropagation()}>
+            ),
+          },
+          {
+            id: "type",
+            header: "Type",
+            renderCell: (f) => <span className={styles.badge}>{f.type}</span>,
+          },
+          {
+            id: "region",
+            header: "Region",
+            className: styles.findingRegion,
+            renderCell: (f) => f.region,
+          },
+          {
+            id: "cost",
+            header: "Cost",
+            className: styles.findingCost,
+            renderCell: (f) => f.cur,
+          },
+          {
+            id: "savings",
+            header: "Savings",
+            className: styles.findingSave,
+            renderCell: (f) => f.save,
+          },
+          {
+            id: "cpu",
+            header: "CPU",
+            className: styles.findingCpu,
+            renderCell: (f) => f.cpu,
+          },
+          {
+            id: "action",
+            header: "Action",
+            align: "right",
+            onCellClick: (e) => e.stopPropagation(),
+            renderCell: (f) => (
+              <div className={styles.actionButtons}>
                 {activeJobs?.[f.uid] ? (
                   <span className={styles.executingStatus}>
                     ⚙ {activeJobs[f.uid].status.toUpperCase()}…
@@ -849,9 +957,10 @@ export default function FindingsPanel({
                   </>
                 )}
               </div>
-            </div>
-          ))
-        )}
+            ),
+          },
+        ]}
+      />
       </div>
 
       {selectedFinding && (
@@ -1345,23 +1454,27 @@ export default function FindingsPanel({
         );
       })()}
 
-      <ReportBuilderModal
-        isOpen={showReportModal}
-        onClose={() => setShowReportModal(false)}
-        entitlements={entitlements}
-        defaultAccountAlias={defaultAccountAlias}
-        onUpgradeClick={() => {
-          setShowReportModal(false);
-          onUpgradeClick?.();
-        }}
-      />
+      {showReportModal && (
+        <ReportBuilderModal
+          isOpen={showReportModal}
+          onClose={() => setShowReportModal(false)}
+          entitlements={entitlements}
+          defaultAccountAlias={defaultAccountAlias}
+          onUpgradeClick={() => {
+            setShowReportModal(false);
+            onUpgradeClick?.();
+          }}
+        />
+      )}
 
-      <DriftDrawer
-        isOpen={showDriftDrawer}
-        onClose={() => setShowDriftDrawer(false)}
-        driftSummary={driftSummary ?? null}
-        onItemSnoozed={onDriftItemSnoozed}
-      />
+      {showDriftDrawer && driftSummary && (
+        <DriftDrawer
+          isOpen={showDriftDrawer}
+          onClose={() => setShowDriftDrawer(false)}
+          driftSummary={driftSummary}
+          onItemSnoozed={onDriftItemSnoozed}
+        />
+      )}
 
       <AccessibleDialog
         isOpen={showIamModal}

@@ -74,7 +74,7 @@ TUFF_MCP_BEARER_TOKEN="$(openssl rand -hex 32)" uvx --from ./backend tuff-mcp --
 ## 🛠️ Tech Stack
 
 - **Frontend:** Next.js, React, TypeScript, Tailwind CSS, Firebase Auth, Vitest (`npm run test:unit`)
-- **Backend:** Python 3.11+ (`.python-version`), FastAPI, SQLAlchemy, Alembic (`0001_baseline`–`0003_saas_launch_tables`), `psycopg[binary]` v3, PostgreSQL (Neon Serverless PostgreSQL with Row-Level Security & non-owner `tuff_app` role; local SQLite fallback)
+- **Backend:** Python 3.11+ (`.python-version`), FastAPI, SQLAlchemy, Alembic (`0001_baseline`–`0004_scan_schedule_leases`), `psycopg[binary]` v3, PostgreSQL (Neon Serverless PostgreSQL with Row-Level Security & non-owner `tuff_app` role; local SQLite fallback)
 - **Cloud, Security & Observability:** AWS SDK (Boto3 STS `AssumeRole`, CloudTrail, IAM Access Analyzer, free cached Price List API), HKDF + AES-256-GCM (`v3.`), SSRF-pinned egress, fail-closed ZDR AI (OpenRouter ZDR / opt-in Groq ZDR), Upstash Redis REST rate limiting, Sentry, Resend Email, Cloudflare Turnstile, structured JSON logging
 - **Billing:** PayPal Subscriptions (USD) and Razorpay Subscriptions (INR)
 - **Tooling, Deployment & CI:** `uv` / `uvx` (`backend/pyproject.toml`), `backend/Dockerfile`, `render.yaml`, `.nvmrc`, Neon CLI (`neon.ts`), GitHub Actions (`ci.yml`, `scheduled-scans.yml`, `db-backup.yml`, `neon-pr-branch.yml`)

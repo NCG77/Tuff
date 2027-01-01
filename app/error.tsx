@@ -18,11 +18,14 @@ export default function GlobalError({
   reset: () => void;
 }) {
   useEffect(() => {
+    document.title = "Something Went Wrong | Tuff";
     logErrorForDebug(error, "app/error");
   }, [error]);
 
   return (
-    <div
+    <main
+      id="main-content"
+      tabIndex={-1}
       style={{
         minHeight: "100vh",
         display: "flex",
@@ -77,6 +80,6 @@ export default function GlobalError({
           Back to dashboard
         </Link>
       </div>
-    </div>
+    </main>
   );
 }

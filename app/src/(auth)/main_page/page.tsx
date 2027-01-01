@@ -3,9 +3,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
-import { useAuth } from "../../context/AuthContext";
+import { useAuth } from "@/app/context/AuthContext";
 import StatsPanel from "@/app/components/StatsPanel";
-import ResourceScanner from "@/app/components/ResourceScanner";
 import FindingsPanel from "@/app/components/FindingsPanel";
 import ThemeToggle from "@/app/components/ThemeToggle";
 import { useFocusTrap } from "@/app/components/useFocusTrap";
@@ -26,6 +25,10 @@ const AlertsPanel = dynamic(() => import("@/app/components/AlertsPanel"), {
   loading: LazyLoadingFallback,
 });
 const HelpPanel = dynamic(() => import("@/app/components/HelpPanel"), {
+  loading: LazyLoadingFallback,
+});
+const ResourceScanner = dynamic(() => import("@/app/components/ResourceScanner"), {
+  ssr: false,
   loading: LazyLoadingFallback,
 });
 const PricingModal = dynamic(() => import("@/app/components/PricingModal"), {
@@ -294,10 +297,12 @@ export default function MainPage() {
 
   // Bumped to force a profile refresh after checkout (bypasses session cache).
   const [profileVersion, setProfileVersion] = useState(0);
+  const [bootstrapDoneFor, setBootstrapDoneFor] = useState<string | null>(null);
   const [alertsLoadedFor, setAlertsLoadedFor] = useState<string | null>(null);
   const [logsLoadedFor, setLogsLoadedFor] = useState<string | null>(null);
   const [latestScanLoadedFor, setLatestScanLoadedFor] = useState<string | null>(null);
   const [scanSeq, setScanSeq] = useState(0);
+  const [alertRuleSeq, setAlertRuleSeq] = useState(0);
   const notifiedAlertIds = useRef(new Set<string>());
   const alertWorkerRef = useRef<Worker | null>(null);
   const jobTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
@@ -369,15 +374,17 @@ export default function MainPage() {
     };
   }, [user]);
 
-  // Landing: credits/tier only — one auth + one DB round-trip.
+  // Landing: hydrate profile, alerts, latest scan, and drift in one bootstrap call on mount;
+  // subsequent profileVersion bumps refresh profile only.
   useEffect(() => {
     if (!user) return;
 
     let cancelled = false;
     const uid = user.uid;
+    const isInitialMount = profileVersion === 0;
 
     const loadProfile = async () => {
-      if (profileVersion === 0) {
+      if (isInitialMount) {
         const cached = readDashboardCache<ProfileSlice>(uid, "profile");
         if (cached) {
           setTier(cached.tier);
@@ -389,6 +396,11 @@ export default function MainPage() {
             setAwsAccountsCount(cached.awsAccountsCount);
           }
         }
+        const cachedAlerts = readDashboardCache<AlertsSlice>(uid, "alerts");
+        if (cachedAlerts) {
+          setAlertConfigs(cachedAlerts.configs);
+          setTriggeredAlerts(cachedAlerts.triggered);
+        }
       }
 
       const token = await user.getIdToken();
@@ -399,9 +411,13 @@ export default function MainPage() {
         if (!cancelled) setIsColdStarting(true);
       }, COLD_START_HINT_MS);
 
+      const includeParam = isInitialMount
+        ? "profile,alerts,latest_scan,drift"
+        : "profile";
+
       try {
         const res = await fetchWithTimeout(
-          `${api.endpoints.meBootstrap}?include=profile`,
+          `${api.endpoints.meBootstrap}?include=${includeParam}`,
           {
             headers: {
               "Content-Type": "application/json",
@@ -438,8 +454,31 @@ export default function MainPage() {
             entitlements: entitlementsValue,
             awsAccountsCount: accountsCountValue,
           });
+
+          if (isInitialMount) {
+            if ("alerts" in data) {
+              const configs = mapAlertConfigs(data.alerts?.configs);
+              const triggered = mapTriggeredAlerts(data.alerts?.triggered);
+              setAlertConfigs(configs);
+              setTriggeredAlerts(triggered);
+              setAlertsLoadedFor(uid);
+              writeDashboardCache<AlertsSlice>(uid, "alerts", { configs, triggered });
+            }
+            if ("latest_scan" in data) {
+              const restored = normalizePersistedFindings(data.latest_scan?.findings);
+              if (restored.length > 0) {
+                setFindings((prev) => (prev.length > 0 ? prev : restored));
+              }
+              setLatestScanLoadedFor(uid);
+            }
+            if ("drift" in data) {
+              setDriftSummary((data.drift as ScanDriftSummary | null) ?? null);
+            }
+            setBootstrapDoneFor(uid);
+          }
+
           if (typeof data.timing_ms === "number") {
-            devLog(`bootstrap profile ${data.timing_ms}ms`);
+            devLog(`bootstrap ${includeParam} ${data.timing_ms}ms`);
           }
         } else {
           setError(
@@ -614,9 +653,10 @@ export default function MainPage() {
     dismissedRef.current = dismissed;
   }, [dismissed]);
 
-  // Load the most recent completed/partial scan on mount so refreshing preserves findings.
+  // Fallback only if the initial bootstrap response omitted latest_scan.
   useEffect(() => {
     if (!user) return;
+    if (bootstrapDoneFor !== user.uid) return;
     if (latestScanLoadedFor === user.uid) return;
     let cancelled = false;
     const uid = user.uid;
@@ -669,7 +709,7 @@ export default function MainPage() {
     return () => {
       cancelled = true;
     };
-  }, [user, latestScanLoadedFor]);
+  }, [user, bootstrapDoneFor, latestScanLoadedFor]);
 
   // Cleanup any active job polling timers on unmount.
   useEffect(() => {
@@ -695,7 +735,7 @@ export default function MainPage() {
 
     if (!alertWorkerRef.current) {
       try {
-        const worker = new Worker(new URL("../../workers/alertWorker.ts", import.meta.url));
+        const worker = new Worker(new URL("../../../workers/alertWorker.ts", import.meta.url));
         worker.onmessage = (event) => {
           const newAlerts: TriggeredAlert[] = event.data ?? [];
           setPendingAlerts(newAlerts);
@@ -734,12 +774,14 @@ export default function MainPage() {
     });
   }, [findings, alertConfigs]);
 
-  // Server-side alert evaluation runs once per new scan + config fingerprint to avoid duplicates.
+  // Server-side alert evaluation runs only after a fresh live scan (scanSeq > 0)
+  // or when the user adds a new alert rule while viewing findings (alertRuleSeq > 0).
   useEffect(() => {
     if (!user || alertConfigs.length === 0 || findings.length === 0) return;
     if (entitlements?.alerts === false) return;
+    if (scanSeq === 0 && alertRuleSeq === 0) return;
 
-    const evalKey = `${scanSeq}:${findings.length}:${alertConfigs.map((c) => c.id).sort().join(",")}`;
+    const evalKey = `${scanSeq}:${alertRuleSeq}:${findings.length}`;
     if (lastServerEvalKeyRef.current === evalKey) return;
     lastServerEvalKeyRef.current = evalKey;
 
@@ -763,7 +805,7 @@ export default function MainPage() {
       }
     };
     void evaluateOnServer();
-  }, [user, scanSeq, findings, alertConfigs, entitlements?.alerts, authHeaders]);
+  }, [user, scanSeq, alertRuleSeq, findings, alertConfigs, entitlements?.alerts, authHeaders]);
 
   useEffect(() => {
     if (!notice) return;
@@ -773,7 +815,7 @@ export default function MainPage() {
 
   const [driftVersion, setDriftVersion] = useState(0);
   useEffect(() => {
-    if (!user || entitlements?.drift_history !== true) {
+    if (!user || driftVersion === 0 || entitlements?.drift_history !== true) {
       return;
     }
     let cancelled = false;
@@ -1234,6 +1276,7 @@ export default function MainPage() {
 
       const data = await res.json();
       setAlertConfigs((prev) => [{ ...alertData, id: data.alert.id }, ...prev]);
+      setAlertRuleSeq((prev) => prev + 1);
       setError(null);
       setNotice("Alert created.");
 
@@ -1329,9 +1372,15 @@ export default function MainPage() {
 
   if (loading || !user) {
     return (
-      <div className={styles.loadingContainer} role="status" aria-live="polite">
+      <main
+        id="main-content"
+        tabIndex={-1}
+        className={styles.loadingContainer}
+        role="status"
+        aria-live="polite"
+      >
         Loading your secure operations console…
-      </div>
+      </main>
     );
   }
 
@@ -1362,7 +1411,7 @@ export default function MainPage() {
         className={`${styles.sidebar} ${isMobileMenuOpen ? styles.active : ""}`}
         role={isMobileViewport && isMobileMenuOpen ? "dialog" : undefined}
         aria-modal={isMobileViewport && isMobileMenuOpen ? "true" : undefined}
-        aria-label={isMobileViewport && isMobileMenuOpen ? "Dashboard navigation" : undefined}
+        aria-label={isMobileViewport && isMobileMenuOpen ? "Dashboard navigation" : "Console navigation"}
         tabIndex={isMobileViewport && isMobileMenuOpen ? -1 : undefined}
         inert={isMobileViewport && !isMobileMenuOpen ? true : undefined}
       >
@@ -1459,14 +1508,14 @@ export default function MainPage() {
         <div className={styles.userCard}>
           <div className={styles.avatar}>{user.email?.[0]?.toUpperCase() ?? "?"}</div>
           <div className={styles.userMeta}>
-            <h4>{user.email?.split("@")[0]}</h4>
+            <p className={styles.userName}>{user.email?.split("@")[0]}</p>
             <p>{user.email}</p>
           </div>
         </div>
       </aside>
 
-      <main className={styles.mainContent}>
-        <div className={styles.topbar}>
+      <div className={styles.contentColumn}>
+        <header className={styles.topbar}>
           <div className={styles.topbarTitleGroup}>
             <button
               type="button"
@@ -1501,7 +1550,9 @@ export default function MainPage() {
             </div>
             <ThemeToggle />
           </div>
-        </div>
+        </header>
+
+        <main id="main-content" tabIndex={-1} className={styles.mainContent}>
 
         {isColdStarting && (
           <div className={styles.noticeBanner} role="status" aria-live="polite">
@@ -1586,7 +1637,7 @@ export default function MainPage() {
         {showAwsForm && (
           <div className={styles.largeCard}>
             <div className={styles.cardHeader}>
-              <h3>Connect AWS Account</h3>
+              <h2>Connect AWS Account</h2>
               <button className={styles.closeBtn} onClick={() => setShowAwsForm(false)} aria-label="Close">
                 ✕
               </button>
@@ -1669,27 +1720,30 @@ export default function MainPage() {
             )
           )}
         </div>
-      </main>
+        </main>
+      </div>
 
-      <PricingModal
-        isOpen={isPricingModalOpen}
-        onClose={() => setIsPricingModalOpen(false)}
-        onSuccess={(newCredits, newTier) => {
-          setCredits(newCredits);
-          setTier(newTier);
-          setNotice(`Your Tuff ${newTier} plan is active.`);
-          if (user?.uid) {
-            clearDashboardCache(user.uid);
-            writeDashboardCache<ProfileSlice>(user.uid, "profile", {
-              tier: newTier,
-              credits: newCredits,
-            });
-          }
-          setAlertsLoadedFor(null);
-          setLogsLoadedFor(null);
-          setProfileVersion((v) => v + 1);
-        }}
-      />
+      {isPricingModalOpen && (
+        <PricingModal
+          isOpen={isPricingModalOpen}
+          onClose={() => setIsPricingModalOpen(false)}
+          onSuccess={(newCredits, newTier) => {
+            setCredits(newCredits);
+            setTier(newTier);
+            setNotice(`Your Tuff ${newTier} plan is active.`);
+            if (user?.uid) {
+              clearDashboardCache(user.uid);
+              writeDashboardCache<ProfileSlice>(user.uid, "profile", {
+                tier: newTier,
+                credits: newCredits,
+              });
+            }
+            setAlertsLoadedFor(null);
+            setLogsLoadedFor(null);
+            setProfileVersion((v) => v + 1);
+          }}
+        />
+      )}
     </div>
   );
 }
