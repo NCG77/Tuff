@@ -5,7 +5,6 @@ import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import { useAuth } from "../../context/AuthContext";
 import StatsPanel from "@/app/components/StatsPanel";
-import ResourceScanner from "@/app/components/ResourceScanner";
 import FindingsPanel from "@/app/components/FindingsPanel";
 import ThemeToggle from "@/app/components/ThemeToggle";
 
@@ -25,6 +24,10 @@ const AlertsPanel = dynamic(() => import("@/app/components/AlertsPanel"), {
   loading: LazyLoadingFallback,
 });
 const HelpPanel = dynamic(() => import("@/app/components/HelpPanel"), {
+  loading: LazyLoadingFallback,
+});
+const ResourceScanner = dynamic(() => import("@/app/components/ResourceScanner"), {
+  ssr: false,
   loading: LazyLoadingFallback,
 });
 const PricingModal = dynamic(() => import("@/app/components/PricingModal"), {
@@ -1696,25 +1699,27 @@ export default function MainPage() {
         </main>
       </div>
 
-      <PricingModal
-        isOpen={isPricingModalOpen}
-        onClose={() => setIsPricingModalOpen(false)}
-        onSuccess={(newCredits, newTier) => {
-          setCredits(newCredits);
-          setTier(newTier);
-          setNotice(`Your Tuff ${newTier} plan is active.`);
-          if (user?.uid) {
-            clearDashboardCache(user.uid);
-            writeDashboardCache<ProfileSlice>(user.uid, "profile", {
-              tier: newTier,
-              credits: newCredits,
-            });
-          }
-          setAlertsLoadedFor(null);
-          setLogsLoadedFor(null);
-          setProfileVersion((v) => v + 1);
-        }}
-      />
+      {isPricingModalOpen && (
+        <PricingModal
+          isOpen={isPricingModalOpen}
+          onClose={() => setIsPricingModalOpen(false)}
+          onSuccess={(newCredits, newTier) => {
+            setCredits(newCredits);
+            setTier(newTier);
+            setNotice(`Your Tuff ${newTier} plan is active.`);
+            if (user?.uid) {
+              clearDashboardCache(user.uid);
+              writeDashboardCache<ProfileSlice>(user.uid, "profile", {
+                tier: newTier,
+                credits: newCredits,
+              });
+            }
+            setAlertsLoadedFor(null);
+            setLogsLoadedFor(null);
+            setProfileVersion((v) => v + 1);
+          }}
+        />
+      )}
     </div>
   );
 }
