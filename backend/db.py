@@ -1,7 +1,6 @@
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
-    Column,
     DateTime,
     Float,
     Index,
@@ -15,8 +14,9 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.orm import Session, declarative_base, sessionmaker
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from datetime import datetime, timezone
+from typing import Any
 import logging
 import os
 import re
@@ -186,8 +186,11 @@ def _neon_connector():
 if engine.dialect.name == "postgresql" and os.getenv("TUFF_NEON_DNS_RETRY") == "1":
     event.listen(engine, "do_connect", _neon_connector())
 
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-Base = declarative_base()
+SessionLocal = sessionmaker(autoflush=False, bind=engine)
+
+
+class Base(DeclarativeBase):
+    pass
 
 
 def utcnow() -> datetime:
@@ -203,23 +206,23 @@ def utcnow() -> datetime:
 
 class UserSubscription(Base):
     __tablename__ = "user_subscriptions"
-    
-    user_id = Column(String, primary_key=True, index=True)
-    subscription_tier = Column(String, default="free", nullable=False)  
-    ai_month = Column(String, nullable=True)
-    ai_used = Column(Integer, nullable=True)
-    razorpay_customer_id = Column(String, nullable=True)                  
-    razorpay_subscription_id = Column(String, nullable=True)
-    paypal_subscription_id = Column(String, nullable=True)
-    paypal_approval_url = Column(String, nullable=True)
-    billing_plan_id = Column(String)
-    billing_tier = Column(String)
-    billing_currency = Column(String)
-    billing_cycle = Column(String)
-    billing_status = Column(String)
-    paid_cycles = Column(Integer)
-    paid_until = Column(DateTime)
-    cancel_requested = Column(Boolean)
+
+    user_id: Mapped[str] = mapped_column(String, primary_key=True, index=True)
+    subscription_tier: Mapped[str] = mapped_column(String, default="free", nullable=False)
+    ai_month: Mapped[str | None] = mapped_column(String, nullable=True)
+    ai_used: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    razorpay_customer_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    razorpay_subscription_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    paypal_subscription_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    paypal_approval_url: Mapped[str | None] = mapped_column(String, nullable=True)
+    billing_plan_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    billing_tier: Mapped[str | None] = mapped_column(String, nullable=True)
+    billing_currency: Mapped[str | None] = mapped_column(String, nullable=True)
+    billing_cycle: Mapped[str | None] = mapped_column(String, nullable=True)
+    billing_status: Mapped[str | None] = mapped_column(String, nullable=True)
+    paid_cycles: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    paid_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    cancel_requested: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
 
     @property
     def effective_tier(self):
@@ -227,24 +230,24 @@ class UserSubscription(Base):
             return "free"
         return self.subscription_tier
 
-    credits = Column(Integer, default=1000, nullable=False)
-    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
-    created_at = Column(DateTime, default=utcnow)
+    credits: Mapped[int] = mapped_column(Integer, default=1000, nullable=False)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+    created_at: Mapped[datetime | None] = mapped_column(DateTime, default=utcnow)
 
 
 class PayPalSale(Base):
     __tablename__ = "paypal_sales"
 
-    sale_id = Column(String, primary_key=True)
-    subscription_id = Column(String, nullable=False, index=True)
-    paid_until = Column(DateTime, nullable=False)
+    sale_id: Mapped[str] = mapped_column(String, primary_key=True)
+    subscription_id: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    paid_until: Mapped[datetime] = mapped_column(DateTime, nullable=False)
 
 
 class BillingPlan(Base):
     __tablename__ = "razorpay_plans"
 
-    catalog_key = Column(String, primary_key=True)
-    plan_id = Column(String, nullable=False)
+    catalog_key: Mapped[str] = mapped_column(String, primary_key=True)
+    plan_id: Mapped[str] = mapped_column(String, nullable=False)
 
 
 class PaymentOrder(Base):
@@ -257,47 +260,47 @@ class PaymentOrder(Base):
 
     __tablename__ = "payment_orders"
 
-    order_id = Column(String, primary_key=True)
-    user_id = Column(String, nullable=False, index=True)
-    plan = Column(String, nullable=False)
-    amount = Column(Integer, nullable=False)
-    currency = Column(String, nullable=False, default="INR")
-    status = Column(String, nullable=False, default="created")  # created | paid | failed
-    payment_id = Column(String, nullable=True)
-    created_at = Column(DateTime, default=utcnow)
-    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+    order_id: Mapped[str] = mapped_column(String, primary_key=True)
+    user_id: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    plan: Mapped[str] = mapped_column(String, nullable=False)
+    amount: Mapped[int] = mapped_column(Integer, nullable=False)
+    currency: Mapped[str] = mapped_column(String, nullable=False, default="INR")
+    status: Mapped[str] = mapped_column(String, nullable=False, default="created")  # created | paid | failed
+    payment_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime | None] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
 
 class AlertConfig(Base):
     __tablename__ = "alert_configs"
-    
-    id = Column(String, primary_key=True)
-    user_id = Column(String, nullable=False, index=True)
-    connection_id = Column(Integer, nullable=True, index=True)
-    role_arn = Column(String, nullable=True)
-    resource_type = Column(String, nullable=False)
-    metric = Column(String, nullable=False)
-    threshold = Column(Float, nullable=False)
-    threshold_type = Column(String, nullable=False)
-    created_at = Column(DateTime, default=utcnow)
-    active = Column(Boolean, default=True)
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    user_id: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    connection_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    role_arn: Mapped[str | None] = mapped_column(String, nullable=True)
+    resource_type: Mapped[str] = mapped_column(String, nullable=False)
+    metric: Mapped[str] = mapped_column(String, nullable=False)
+    threshold: Mapped[float] = mapped_column(Float, nullable=False)
+    threshold_type: Mapped[str] = mapped_column(String, nullable=False)
+    created_at: Mapped[datetime | None] = mapped_column(DateTime, default=utcnow)
+    active: Mapped[bool | None] = mapped_column(Boolean, default=True)
 
 
 class TriggeredAlert(Base):
     __tablename__ = "triggered_alerts"
-    
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    user_id = Column(String, nullable=False, index=True)
-    connection_id = Column(Integer, nullable=True, index=True)
-    role_arn = Column(String, nullable=True)
-    config_id = Column(String, nullable=False)
-    resource_id = Column(String, nullable=False)
-    resource_type = Column(String, nullable=False)
-    metric = Column(String, nullable=False)
-    value = Column(Float, nullable=False)
-    threshold = Column(Float, nullable=False)
-    condition = Column(String, nullable=False)
-    timestamp = Column(DateTime, default=utcnow)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    connection_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    role_arn: Mapped[str | None] = mapped_column(String, nullable=True)
+    config_id: Mapped[str] = mapped_column(String, nullable=False)
+    resource_id: Mapped[str] = mapped_column(String, nullable=False)
+    resource_type: Mapped[str] = mapped_column(String, nullable=False)
+    metric: Mapped[str] = mapped_column(String, nullable=False)
+    value: Mapped[float] = mapped_column(Float, nullable=False)
+    threshold: Mapped[float] = mapped_column(Float, nullable=False)
+    condition: Mapped[str] = mapped_column(String, nullable=False)
+    timestamp: Mapped[datetime | None] = mapped_column(DateTime, default=utcnow)
 
     # Supports the "was this exact alert already recorded recently?" lookup that
     # keeps repeated evaluations from filling the history with duplicates.
@@ -307,18 +310,18 @@ class TriggeredAlert(Base):
 
 class InfrastructureLog(Base):
     __tablename__ = "infrastructure_logs"
-    
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    scan_id = Column(String, nullable=False, unique=True, index=True)
-    user_id = Column(String, nullable=False, index=True)
-    region = Column(String, nullable=False)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    scan_id: Mapped[str] = mapped_column(String, nullable=False, unique=True, index=True)
+    user_id: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    region: Mapped[str] = mapped_column(String, nullable=False)
     # Older scans cannot be reliably assigned to a saved role.
-    role_arn = Column(String, nullable=True)
-    findings = Column(JSON, nullable=False)
-    findings_count = Column(Integer, default=0)
-    timestamp = Column(DateTime, default=utcnow)
-    status = Column(String, default="completed")
-    error_message = Column(String, nullable=True)
+    role_arn: Mapped[str | None] = mapped_column(String, nullable=True)
+    findings: Mapped[Any] = mapped_column(JSON, nullable=False)
+    findings_count: Mapped[int | None] = mapped_column(Integer, default=0)
+    timestamp: Mapped[datetime | None] = mapped_column(DateTime, default=utcnow)
+    status: Mapped[str | None] = mapped_column(String, default="completed")
+    error_message: Mapped[str | None] = mapped_column(String, nullable=True)
 
     __table_args__ = (
         Index(
@@ -335,31 +338,31 @@ class InfrastructureLog(Base):
 
 class ExecutionLog(Base):
     __tablename__ = "execution_logs"
-    
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    user_id = Column(String, nullable=False, index=True)
-    connection_id = Column(Integer, nullable=True, index=True)
-    role_arn = Column(String, nullable=True)
-    resource_id = Column(String, nullable=False)
-    action_type = Column(String, nullable=False)
-    result = Column(JSON, nullable=False)
-    timestamp = Column(DateTime, default=utcnow)
-    execution_status = Column(String, default="success")
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    connection_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    role_arn: Mapped[str | None] = mapped_column(String, nullable=True)
+    resource_id: Mapped[str] = mapped_column(String, nullable=False)
+    action_type: Mapped[str] = mapped_column(String, nullable=False)
+    result: Mapped[Any] = mapped_column(JSON, nullable=False)
+    timestamp: Mapped[datetime | None] = mapped_column(DateTime, default=utcnow)
+    execution_status: Mapped[str | None] = mapped_column(String, default="success")
 
 
 class ActionLog(Base):
     __tablename__ = "action_logs"
-    
-    id = Column(String, primary_key=True)
-    user_id = Column(String, nullable=False, index=True)
-    connection_id = Column(Integer, nullable=True, index=True)
-    role_arn = Column(String, nullable=True)
-    resource_id = Column(String, nullable=False)
-    action = Column(String, nullable=False)
-    resource_type = Column(String, nullable=False)
-    reason = Column(Text, nullable=True)
-    expires_at = Column(DateTime, nullable=True)
-    timestamp = Column(DateTime, default=utcnow)
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    user_id: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    connection_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    role_arn: Mapped[str | None] = mapped_column(String, nullable=True)
+    resource_id: Mapped[str] = mapped_column(String, nullable=False)
+    action: Mapped[str] = mapped_column(String, nullable=False)
+    resource_type: Mapped[str] = mapped_column(String, nullable=False)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    timestamp: Mapped[datetime | None] = mapped_column(DateTime, default=utcnow)
 
 
 class AwsConnection(Base):
@@ -367,18 +370,18 @@ class AwsConnection(Base):
 
     __tablename__ = "aws_connections"
 
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    user_id = Column(String, index=True, nullable=False)
-    external_id = Column(String, unique=True, index=True, nullable=False)
-    role_arn = Column(String, nullable=True)
-    region = Column(String, default="us-east-1", nullable=False)
-    account_alias = Column(String, nullable=True)
-    is_default = Column(Boolean, default=True, nullable=False)
-    webhook_token_hash = Column(String, unique=True, index=True, nullable=True)
-    webhook_topic_arn = Column(String, nullable=True)
-    webhook_created_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=utcnow)
-    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String, index=True, nullable=False)
+    external_id: Mapped[str] = mapped_column(String, unique=True, index=True, nullable=False)
+    role_arn: Mapped[str | None] = mapped_column(String, nullable=True)
+    region: Mapped[str] = mapped_column(String, default="us-east-1", nullable=False)
+    account_alias: Mapped[str | None] = mapped_column(String, nullable=True)
+    is_default: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    webhook_token_hash: Mapped[str | None] = mapped_column(String, unique=True, index=True, nullable=True)
+    webhook_topic_arn: Mapped[str | None] = mapped_column(String, nullable=True)
+    webhook_created_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime | None] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
 
 class AwsWebhookEvent(Base):
@@ -386,9 +389,9 @@ class AwsWebhookEvent(Base):
 
     __tablename__ = "aws_webhook_events"
 
-    message_id = Column(String, primary_key=True)
-    user_id = Column(String, index=True, nullable=False)
-    processed_at = Column(DateTime, default=utcnow)
+    message_id: Mapped[str] = mapped_column(String, primary_key=True)
+    user_id: Mapped[str] = mapped_column(String, index=True, nullable=False)
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime, default=utcnow)
 
 
 class PaymentWebhookEvent(Base):
@@ -396,13 +399,13 @@ class PaymentWebhookEvent(Base):
 
     __tablename__ = "payment_webhook_events"
 
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    provider = Column(String, nullable=False)
-    provider_event_id = Column(String, unique=True, index=True, nullable=False)
-    event_type = Column(String, nullable=False)
-    user_id = Column(String, index=True, nullable=True)
-    payload_hash = Column(String, nullable=False)
-    processed_at = Column(DateTime, default=utcnow)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    provider: Mapped[str] = mapped_column(String, nullable=False)
+    provider_event_id: Mapped[str] = mapped_column(String, unique=True, index=True, nullable=False)
+    event_type: Mapped[str] = mapped_column(String, nullable=False)
+    user_id: Mapped[str | None] = mapped_column(String, index=True, nullable=True)
+    payload_hash: Mapped[str] = mapped_column(String, nullable=False)
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime, default=utcnow)
 
 
 class NotificationChannel(Base):
@@ -416,16 +419,16 @@ class NotificationChannel(Base):
         ),
     )
 
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    user_id = Column(String, index=True, nullable=False)
-    connection_id = Column(Integer, index=True, nullable=True)
-    role_arn = Column(String, nullable=True)
-    channel_type = Column(String, nullable=False)  # "slack" | "discord" | "email"
-    webhook_url = Column(String, nullable=True)
-    webhook_url_encrypted = Column(Text, nullable=True)
-    webhook_url_preview = Column(String, nullable=True)
-    enabled = Column(Boolean, default=True, nullable=False)
-    created_at = Column(DateTime, default=utcnow)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[str] = mapped_column(String, index=True, nullable=False)
+    connection_id: Mapped[int | None] = mapped_column(Integer, index=True, nullable=True)
+    role_arn: Mapped[str | None] = mapped_column(String, nullable=True)
+    channel_type: Mapped[str] = mapped_column(String, nullable=False)  # "slack" | "discord" | "email"
+    webhook_url: Mapped[str | None] = mapped_column(String, nullable=True)
+    webhook_url_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    webhook_url_preview: Mapped[str | None] = mapped_column(String, nullable=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime | None] = mapped_column(DateTime, default=utcnow)
 
 
 class ActionConfirmation(Base):
@@ -433,19 +436,19 @@ class ActionConfirmation(Base):
 
     __tablename__ = "action_confirmations"
 
-    token_hash = Column(String, primary_key=True)
-    user_id = Column(String, index=True, nullable=False)
-    connection_id = Column(Integer, nullable=True)
-    scan_id = Column(String, nullable=True)
-    resource_id = Column(String, nullable=False)
-    region = Column(String, nullable=False)
-    action_type = Column(String, nullable=False)
-    target_type = Column(String, nullable=True)
-    is_destructive = Column(Boolean, nullable=False, default=False)
-    rollback_note = Column(Text, nullable=True)
-    expires_at = Column(DateTime, nullable=False)
-    consumed_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=utcnow)
+    token_hash: Mapped[str] = mapped_column(String, primary_key=True)
+    user_id: Mapped[str] = mapped_column(String, index=True, nullable=False)
+    connection_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    scan_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    resource_id: Mapped[str] = mapped_column(String, nullable=False)
+    region: Mapped[str] = mapped_column(String, nullable=False)
+    action_type: Mapped[str] = mapped_column(String, nullable=False)
+    target_type: Mapped[str | None] = mapped_column(String, nullable=True)
+    is_destructive: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    rollback_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime | None] = mapped_column(DateTime, default=utcnow)
 
 
 class RemediationJob(Base):
@@ -453,17 +456,17 @@ class RemediationJob(Base):
 
     __tablename__ = "remediation_jobs"
 
-    id = Column(String, primary_key=True)
-    user_id = Column(String, index=True, nullable=False)
-    connection_id = Column(Integer, nullable=True)
-    resource_id = Column(String, nullable=False)
-    region = Column(String, nullable=False)
-    action_type = Column(String, nullable=False)
-    target_type = Column(String, nullable=True)
-    status = Column(String, nullable=False)
-    message = Column(Text, nullable=True)
-    created_at = Column(DateTime, default=utcnow)
-    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    user_id: Mapped[str] = mapped_column(String, index=True, nullable=False)
+    connection_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    resource_id: Mapped[str] = mapped_column(String, nullable=False)
+    region: Mapped[str] = mapped_column(String, nullable=False)
+    action_type: Mapped[str] = mapped_column(String, nullable=False)
+    target_type: Mapped[str | None] = mapped_column(String, nullable=True)
+    status: Mapped[str] = mapped_column(String, nullable=False)
+    message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime | None] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
 
 class ScanSchedule(Base):
@@ -471,22 +474,22 @@ class ScanSchedule(Base):
 
     __tablename__ = "scan_schedules"
 
-    id = Column(String, primary_key=True)
-    user_id = Column(String, index=True, nullable=False)
-    connection_id = Column(Integer, index=True, nullable=True)
-    cadence = Column(String, nullable=False)
-    regions = Column(JSON, nullable=False)
-    use_ai = Column(Boolean, nullable=False, default=False)
-    send_digest = Column(Boolean, nullable=False, default=True)
-    enabled = Column(Boolean, nullable=False, default=True)
-    last_run_at = Column(DateTime, nullable=True)
-    next_run_at = Column(DateTime, index=True, nullable=True)
-    last_status = Column(String, nullable=True)
-    last_error = Column(Text, nullable=True)
-    lease_owner = Column(String, nullable=True)
-    lease_expires_at = Column(DateTime, index=True, nullable=True)
-    created_at = Column(DateTime, default=utcnow)
-    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    user_id: Mapped[str] = mapped_column(String, index=True, nullable=False)
+    connection_id: Mapped[int | None] = mapped_column(Integer, index=True, nullable=True)
+    cadence: Mapped[str] = mapped_column(String, nullable=False)
+    regions: Mapped[Any] = mapped_column(JSON, nullable=False)
+    use_ai: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    send_digest: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    next_run_at: Mapped[datetime | None] = mapped_column(DateTime, index=True, nullable=True)
+    last_status: Mapped[str | None] = mapped_column(String, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    lease_owner: Mapped[str | None] = mapped_column(String, nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime, index=True, nullable=True)
+    created_at: Mapped[datetime | None] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
 
 class AwsPriceCache(Base):
@@ -494,12 +497,12 @@ class AwsPriceCache(Base):
 
     __tablename__ = "aws_price_cache"
 
-    service = Column(String, primary_key=True)
-    region = Column(String, primary_key=True)
-    sku_key = Column(String, primary_key=True)
-    hourly_usd = Column(Float, nullable=True)
-    monthly_usd = Column(Float, nullable=True)
-    fetched_at = Column(DateTime, nullable=False, default=utcnow)
+    service: Mapped[str] = mapped_column(String, primary_key=True)
+    region: Mapped[str] = mapped_column(String, primary_key=True)
+    sku_key: Mapped[str] = mapped_column(String, primary_key=True)
+    hourly_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    monthly_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    fetched_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
 
 
 def _get_session_dialect_name(db: Session) -> str | None:

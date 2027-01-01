@@ -11,7 +11,7 @@ import os
 import sys
 
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, delete, select, text
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import sessionmaker
 
@@ -50,13 +50,13 @@ def pg_app_session_factory(pg_owner_engine):
     app_url = os.getenv("TEST_POSTGRES_APP_URL", "").strip()
     if app_url:
         app_engine = create_engine(db_module.normalize_database_url(app_url), pool_pre_ping=True)
-        factory = sessionmaker(autocommit=False, autoflush=False, bind=app_engine)
+        factory = sessionmaker(autoflush=False, bind=app_engine)
         try:
             yield factory, False
         finally:
             app_engine.dispose()
     else:
-        factory = sessionmaker(autocommit=False, autoflush=False, bind=pg_owner_engine)
+        factory = sessionmaker(autoflush=False, bind=pg_owner_engine)
         yield factory, True
 
 
@@ -64,7 +64,7 @@ def pg_app_session_factory(pg_owner_engine):
 def seeded_tenants(pg_owner_engine):
     """Seed rows for tenant-a and tenant-b using the owner role, then clean up."""
     now = db_module.utcnow()
-    OwnerSession = sessionmaker(autocommit=False, autoflush=False, bind=pg_owner_engine)
+    OwnerSession = sessionmaker(autoflush=False, bind=pg_owner_engine)
     db = OwnerSession()
     try:
         db.add_all(
@@ -191,10 +191,18 @@ def seeded_tenants(pg_owner_engine):
             (db_module.PaymentOrder, db_module.PaymentOrder.user_id.in_(["rls-tenant-a", "rls-tenant-b"])),
             (db_module.UserSubscription, db_module.UserSubscription.user_id.in_(["rls-tenant-a", "rls-tenant-b"])),
         ):
-            db.query(model).filter(filter_expr).delete(synchronize_session=False)
-        db.query(db_module.AwsPriceCache).filter_by(
-            service="ec2", region="us-east-1", sku_key="t3.micro"
-        ).delete(synchronize_session=False)
+            db.execute(
+                delete(model).where(filter_expr).execution_options(synchronize_session=False)
+            )
+        db.execute(
+            delete(db_module.AwsPriceCache)
+            .where(
+                db_module.AwsPriceCache.service == "ec2",
+                db_module.AwsPriceCache.region == "us-east-1",
+                db_module.AwsPriceCache.sku_key == "t3.micro",
+            )
+            .execution_options(synchronize_session=False)
+        )
         db.commit()
         db.close()
 
@@ -240,15 +248,17 @@ def test_unset_tenant_sees_no_rows_but_reads_global_price_cache(
     db = SessionCls()
     try:
         _enter_app_role(db, use_set_role)
-        assert db.query(db_module.ActionLog).all() == []
-        assert db.query(db_module.ActionConfirmation).all() == []
-        assert db.query(db_module.RemediationJob).all() == []
-        assert db.query(db_module.ScanSchedule).all() == []
-        assert db.query(db_module.AwsWebhookEvent).all() == []
+        assert db.scalars(select(db_module.ActionLog)).all() == []
+        assert db.scalars(select(db_module.ActionConfirmation)).all() == []
+        assert db.scalars(select(db_module.RemediationJob)).all() == []
+        assert db.scalars(select(db_module.ScanSchedule)).all() == []
+        assert db.scalars(select(db_module.AwsWebhookEvent)).all() == []
         assert (
-            db.query(db_module.AwsPriceCache)
-            .filter_by(service="ec2", region="us-east-1", sku_key="t3.micro")
-            .first()
+            db.scalars(
+                select(db_module.AwsPriceCache).filter_by(
+                    service="ec2", region="us-east-1", sku_key="t3.micro"
+                )
+            ).first()
             is not None
         )
     finally:
@@ -262,27 +272,27 @@ def test_rls_isolates_tenants_across_commit_and_rollback(pg_app_session_factory,
         db_module.bind_rls_user(db, "rls-tenant-a")
         _enter_app_role(db, use_set_role)
 
-        assert [r.id for r in db.query(db_module.ActionLog).all()] == ["act-rls-a"]
-        assert [r.token_hash for r in db.query(db_module.ActionConfirmation).all()] == ["conf-rls-a"]
-        assert [r.id for r in db.query(db_module.RemediationJob).all()] == ["job-rls-a"]
-        assert [r.id for r in db.query(db_module.ScanSchedule).all()] == ["sched-rls-a"]
-        assert [r.message_id for r in db.query(db_module.AwsWebhookEvent).all()] == ["msg-rls-a"]
+        assert [r.id for r in db.scalars(select(db_module.ActionLog)).all()] == ["act-rls-a"]
+        assert [r.token_hash for r in db.scalars(select(db_module.ActionConfirmation)).all()] == ["conf-rls-a"]
+        assert [r.id for r in db.scalars(select(db_module.RemediationJob)).all()] == ["job-rls-a"]
+        assert [r.id for r in db.scalars(select(db_module.ScanSchedule)).all()] == ["sched-rls-a"]
+        assert [r.message_id for r in db.scalars(select(db_module.AwsWebhookEvent)).all()] == ["msg-rls-a"]
 
         # Persist across commit()
         db.commit()
         _enter_app_role(db, use_set_role)
-        assert [r.id for r in db.query(db_module.ActionLog).all()] == ["act-rls-a"]
-        assert [r.id for r in db.query(db_module.ScanSchedule).all()] == ["sched-rls-a"]
+        assert [r.id for r in db.scalars(select(db_module.ActionLog)).all()] == ["act-rls-a"]
+        assert [r.id for r in db.scalars(select(db_module.ScanSchedule)).all()] == ["sched-rls-a"]
 
         # Persist across rollback()
         db.rollback()
         _enter_app_role(db, use_set_role)
-        assert [r.id for r in db.query(db_module.ActionLog).all()] == ["act-rls-a"]
-        assert [r.message_id for r in db.query(db_module.AwsWebhookEvent).all()] == ["msg-rls-a"]
+        assert [r.id for r in db.scalars(select(db_module.ActionLog)).all()] == ["act-rls-a"]
+        assert [r.message_id for r in db.scalars(select(db_module.AwsWebhookEvent)).all()] == ["msg-rls-a"]
 
         # Clearing context revokes visibility again
         db_module.clear_rls_user_context(db)
-        assert db.query(db_module.ActionLog).all() == []
+        assert db.scalars(select(db_module.ActionLog)).all() == []
     finally:
         db.close()
 

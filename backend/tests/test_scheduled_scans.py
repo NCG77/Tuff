@@ -9,7 +9,7 @@ import uuid
 from unittest.mock import MagicMock, patch
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -38,7 +38,7 @@ def db_factory():
         poolclass=StaticPool,
     )
     Base.metadata.create_all(bind=engine)
-    SessionCls = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    SessionCls = sessionmaker(autoflush=False, bind=engine)
     try:
         yield SessionCls
     finally:
@@ -82,7 +82,7 @@ def test_single_scheduled_scan_requires_paid_tier_and_default_role(db_factory):
         with patch("scan_runner.AWSEngine", return_value=mock_engine):
             scan_id = scheduled_scan.run_scheduled_scan(db, uid, send_digest=False)
 
-        log = db.query(InfrastructureLog).filter_by(scan_id=scan_id).one()
+        log = db.scalars(select(InfrastructureLog).filter_by(scan_id=scan_id)).one()
         assert log.role_arn == role
         assert log.findings_count == 1
         stored = log.findings[0]
@@ -194,7 +194,7 @@ def _make_file_db_factory(tmp_path, name: str = "schedules.db"):
         connect_args={"check_same_thread": False, "timeout": 30},
     )
     Base.metadata.create_all(bind=engine)
-    SessionCls = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    SessionCls = sessionmaker(autoflush=False, bind=engine)
     return engine, SessionCls
 
 
@@ -506,15 +506,13 @@ def test_postgres_claim_query_uses_for_update_skip_locked():
         use_ai=False,
         send_digest=True,
     )
-    mock_query = MagicMock()
-    mock_query.filter.return_value = mock_query
-    mock_query.order_by.return_value = mock_query
-    mock_query.with_for_update.return_value = mock_query
-    mock_query.all.return_value = [mock_row]
+    mock_scalars = MagicMock()
+    mock_scalars.all.return_value = [mock_row]
 
+    pg_dialect = postgresql.dialect()
     mock_db = MagicMock()
-    mock_db.get_bind.return_value = MagicMock(dialect=postgresql.dialect())
-    mock_db.query.return_value = mock_query
+    mock_db.get_bind.return_value = MagicMock(dialect=pg_dialect)
+    mock_db.scalars.return_value = mock_scalars
 
     now = utcnow()
     expires = now + timedelta(minutes=15)
@@ -525,7 +523,10 @@ def test_postgres_claim_query_uses_for_update_skip_locked():
         lease_expires_at=expires,
     )
 
-    mock_query.with_for_update.assert_called_once_with(skip_locked=True)
+    mock_db.scalars.assert_called_once()
+    stmt = mock_db.scalars.call_args.args[0]
+    compiled_sql = str(stmt.compile(dialect=pg_dialect))
+    assert "FOR UPDATE SKIP LOCKED" in compiled_sql
     assert mock_row.lease_owner == "batch-pg-test"
     assert mock_row.lease_expires_at == expires
     mock_db.commit.assert_called_once()

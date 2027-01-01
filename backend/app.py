@@ -24,7 +24,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import bindparam, desc, func, text
+from sqlalchemy import bindparam, desc, func, select, text, update
 from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 from sqlalchemy.orm import Session
 
@@ -842,12 +842,9 @@ def _lookup_subscription_owner(db: Session, rzp_sub_id: str) -> Optional[str]:
             text("SELECT lookup_subscription_owner(:sid)"), {"sid": rzp_sub_id}
         ).scalar()
         return row or None
-    user = (
-        db.query(UserSubscription.user_id)
-        .filter_by(razorpay_subscription_id=rzp_sub_id)
-        .first()
+    return db.scalar(
+        select(UserSubscription.user_id).filter_by(razorpay_subscription_id=rzp_sub_id)
     )
-    return user[0] if user else None
 
 
 def _lookup_order_owner(db: Session, rzp_order_id: str) -> Optional[str]:
@@ -856,8 +853,7 @@ def _lookup_order_owner(db: Session, rzp_order_id: str) -> Optional[str]:
             text("SELECT lookup_order_owner(:oid)"), {"oid": rzp_order_id}
         ).scalar()
         return row or None
-    order = db.query(PaymentOrder.user_id).filter_by(order_id=rzp_order_id).first()
-    return order[0] if order else None
+    return db.scalar(select(PaymentOrder.user_id).filter_by(order_id=rzp_order_id))
 
 
 def _lookup_paypal_subscription_owner(db: Session, pp_sub_id: str) -> Optional[str]:
@@ -866,12 +862,9 @@ def _lookup_paypal_subscription_owner(db: Session, pp_sub_id: str) -> Optional[s
             text("SELECT lookup_paypal_subscription_owner(:sid)"), {"sid": pp_sub_id}
         ).scalar()
         return row or None
-    user = (
-        db.query(UserSubscription.user_id)
-        .filter_by(paypal_subscription_id=pp_sub_id)
-        .first()
+    return db.scalar(
+        select(UserSubscription.user_id).filter_by(paypal_subscription_id=pp_sub_id)
     )
-    return user[0] if user else None
 
 
 def _lookup_webhook_token(
@@ -888,11 +881,9 @@ def _lookup_webhook_token(
         if not row:
             return None
         return (row[0], int(row[1]), row[2])
-    conn = (
-        db.query(AwsConnection)
-        .filter(AwsConnection.webhook_token_hash == token_hash)
-        .first()
-    )
+    conn = db.scalars(
+        select(AwsConnection).where(AwsConnection.webhook_token_hash == token_hash)
+    ).first()
     if not conn:
         return None
     return (conn.user_id, conn.id, conn.webhook_topic_arn)
@@ -944,7 +935,7 @@ async def _read_body_capped(request: Request, max_bytes: int = MAX_WEBHOOK_BODY_
 
 def _ensure_user(db: Session, user_id: str) -> UserSubscription:
     """Fetch the caller's subscription row, provisioning it on first use."""
-    record = db.query(UserSubscription).filter(UserSubscription.user_id == user_id).first()
+    record = db.scalars(select(UserSubscription).where(UserSubscription.user_id == user_id)).first()
     if record is None:
         record = UserSubscription(user_id=user_id, subscription_tier="free", credits=1000)
         db.add(record)
@@ -972,13 +963,12 @@ def _require_feature(db: Session, uid: str, feature: str) -> None:
 
 
 def _lock_subscription(db: Session, uid: str) -> UserSubscription:
-    return (
-        db.query(UserSubscription)
+    return db.scalars(
+        select(UserSubscription)
         .filter_by(user_id=uid)
-        .populate_existing()
+        .execution_options(populate_existing=True)
         .with_for_update()
-        .one()
-    )
+    ).one()
 
 
 def _monthly_remaining(record: UserSubscription, month: str) -> int:
@@ -1000,11 +990,11 @@ def _resolve_owned_connection(
 ) -> Optional[AwsConnection]:
     if connection_id is None:
         return None
-    conn = (
-        db.query(AwsConnection)
-        .filter(AwsConnection.id == connection_id, AwsConnection.user_id == user_id)
-        .first()
-    )
+    conn = db.scalars(
+        select(AwsConnection).where(
+            AwsConnection.id == connection_id, AwsConnection.user_id == user_id
+        )
+    ).first()
     if conn is None:
         raise HTTPException(status_code=404, detail="AWS connection not found.")
     return conn
@@ -1073,14 +1063,12 @@ def _resolve_aws_credentials(db: Session, user_id: str, request) -> dict:
                 status_code=400,
                 detail="Invalid IAM Role ARN. Expected arn:aws:iam::<12-digit-account-id>:role/<role-name>.",
             )
-        conn = (
-            db.query(AwsConnection)
-            .filter(
+        conn = db.scalars(
+            select(AwsConnection).where(
                 AwsConnection.user_id == user_id,
                 AwsConnection.role_arn == explicit_role,
             )
-            .first()
-        )
+        ).first()
         if conn is None:
             raise HTTPException(status_code=403, detail="Connect this IAM role before using it.")
         return {
@@ -1091,17 +1079,16 @@ def _resolve_aws_credentials(db: Session, user_id: str, request) -> dict:
             "aws_secret_key": "",
         }
 
-    saved_conn = (
-        db.query(AwsConnection)
-        .filter(
+    saved_conn = db.scalars(
+        select(AwsConnection)
+        .where(
             AwsConnection.user_id == user_id,
             AwsConnection.is_default == True,  # noqa: E712
             AwsConnection.role_arn.isnot(None),
             AwsConnection.role_arn != "",
         )
         .order_by(AwsConnection.updated_at.desc())
-        .first()
-    )
+    ).first()
     if saved_conn and saved_conn.role_arn:
         return {
             "role_arn": saved_conn.role_arn,
@@ -1159,13 +1146,16 @@ def _serialize_aws_connection(conn: AwsConnection) -> dict:
 def _count_connected_aws_accounts(db: Session, user_id: str) -> int:
     """Count AwsConnection rows with a non-empty IAM Role ARN for ``user_id``."""
     return (
-        db.query(AwsConnection)
-        .filter(
-            AwsConnection.user_id == user_id,
-            AwsConnection.role_arn.isnot(None),
-            AwsConnection.role_arn != "",
+        db.scalar(
+            select(func.count())
+            .select_from(AwsConnection)
+            .where(
+                AwsConnection.user_id == user_id,
+                AwsConnection.role_arn.isnot(None),
+                AwsConnection.role_arn != "",
+            )
         )
-        .count()
+        or 0
     )
 
 
@@ -1369,19 +1359,17 @@ def bootstrap_me(
             }
 
         if "alerts" in requested:
-            configs = (
-                db.query(AlertConfig)
-                .filter(AlertConfig.active == True, AlertConfig.user_id == uid)  # noqa: E712
+            configs = db.scalars(
+                select(AlertConfig)
+                .where(AlertConfig.active == True, AlertConfig.user_id == uid)  # noqa: E712
                 .order_by(AlertConfig.created_at.desc())
-                .all()
-            )
-            alerts = (
-                db.query(TriggeredAlert)
-                .filter(TriggeredAlert.user_id == uid)
+            ).all()
+            alerts = db.scalars(
+                select(TriggeredAlert)
+                .where(TriggeredAlert.user_id == uid)
                 .order_by(TriggeredAlert.timestamp.desc())
                 .limit(alerts_limit)
-                .all()
-            )
+            ).all()
             payload["alerts"] = {
                 "configs": [
                     {
@@ -1414,13 +1402,12 @@ def bootstrap_me(
             }
 
         if "logs" in requested:
-            logs = (
-                db.query(ActionLog)
-                .filter(ActionLog.user_id == uid)
+            logs = db.scalars(
+                select(ActionLog)
+                .where(ActionLog.user_id == uid)
                 .order_by(ActionLog.timestamp.desc())
                 .limit(logs_limit)
-                .all()
-            )
+            ).all()
             payload["logs"] = [
                 {
                     "id": log.id,
@@ -1436,15 +1423,14 @@ def bootstrap_me(
             ]
 
         if "latest_scan" in requested:
-            latest_log = (
-                db.query(InfrastructureLog)
-                .filter(
+            latest_log = db.scalars(
+                select(InfrastructureLog)
+                .where(
                     InfrastructureLog.user_id == uid,
                     InfrastructureLog.status.in_(["completed", "partial"]),
                 )
                 .order_by(InfrastructureLog.timestamp.desc(), InfrastructureLog.id.desc())
-                .first()
-            )
+            ).first()
             payload["latest_scan"] = (
                 {
                     "scan_id": latest_log.scan_id,
@@ -1460,7 +1446,9 @@ def bootstrap_me(
 
         if "drift" in requested:
             if entitlements and entitlements.get("drift_history"):
-                drift_logs = _workspace_scans(db, uid, _active_connection(db, uid)).limit(2).all()
+                drift_logs = db.scalars(
+                    _workspace_scans(db, uid, _active_connection(db, uid)).limit(2)
+                ).all()
                 payload["drift"] = _compute_scan_drift(drift_logs)
             else:
                 payload["drift"] = None
@@ -1878,7 +1866,7 @@ def _verify_legacy_order(req: LegacyOrderVerifyRequest, current_user: dict, db: 
         raise HTTPException(status_code=503, detail="Payments are not configured on this deployment.")
 
     user_id = current_user["uid"]
-    order = db.query(PaymentOrder).filter(PaymentOrder.order_id == req.razorpay_order_id).first()
+    order = db.scalars(select(PaymentOrder).where(PaymentOrder.order_id == req.razorpay_order_id)).first()
     if order is None:
         raise HTTPException(status_code=404, detail="Unknown payment order.")
     if order.user_id != user_id:
@@ -1937,12 +1925,11 @@ def _verify_legacy_order(req: LegacyOrderVerifyRequest, current_user: dict, db: 
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     try:
-        locked_order = (
-            db.query(PaymentOrder)
-            .filter(PaymentOrder.order_id == expected_order_id)
+        locked_order = db.scalars(
+            select(PaymentOrder)
+            .where(PaymentOrder.order_id == expected_order_id)
             .with_for_update()
-            .first()
-        )
+        ).first()
         if locked_order is None or locked_order.user_id != user_id:
             raise HTTPException(status_code=404, detail="Unknown payment order.")
         if locked_order.status == "paid":
@@ -1984,7 +1971,7 @@ def verify_payment(req: PaymentVerifyRequest | LegacyOrderVerifyRequest,
     if not razorpay_client:
         raise HTTPException(503, "Payments are not configured.")
     uid = current_user["uid"]
-    user = db.query(UserSubscription).filter_by(user_id=uid).first()
+    user = db.scalars(select(UserSubscription).filter_by(user_id=uid)).first()
     if not user or not user.billing_plan_id or user.razorpay_subscription_id != req.razorpay_subscription_id:
         raise HTTPException(404, "Subscription not found.")
     try:
@@ -2009,7 +1996,7 @@ def verify_payment(req: PaymentVerifyRequest | LegacyOrderVerifyRequest,
 def cancel_subscription(current_user: dict = Depends(rate_limit(10, 300, "cancel")),
                         db: Session = Depends(get_tenant_db)):
     uid = current_user["uid"]
-    user = db.query(UserSubscription).filter_by(user_id=uid).first()
+    user = db.scalars(select(UserSubscription).filter_by(user_id=uid)).first()
     if not user or not user.billing_plan_id:
         raise HTTPException(404, "Subscription not found.")
     if user.paypal_subscription_id:
@@ -2144,7 +2131,9 @@ def paypal_webhook(
     bind_rls_user(db, owner_uid)
 
     if sale:
-        user = db.query(UserSubscription).filter_by(paypal_subscription_id=sub_id).with_for_update().first()
+        user = db.scalars(
+            select(UserSubscription).filter_by(paypal_subscription_id=sub_id).with_for_update()
+        ).first()
         if not user:
             return {"status": "ignored"}
         _grant_paypal_payment(db, user, resource)
@@ -2153,7 +2142,9 @@ def paypal_webhook(
 
     # Fetch remote subscription state outside the row lock.
     remote = _fetch_paypal_sub(sub_id, paypal)
-    user = db.query(UserSubscription).filter_by(paypal_subscription_id=sub_id).with_for_update().first()
+    user = db.scalars(
+        select(UserSubscription).filter_by(paypal_subscription_id=sub_id).with_for_update()
+    ).first()
     if not user:
         return {"status": "ignored"}
     _apply_paypal_sub(user, remote)
@@ -2202,11 +2193,11 @@ def razorpay_webhook(
         notes = order_entity.get("notes")
     event_user_id = notes.get("user_id") if isinstance(notes.get("user_id"), str) else None
 
-    existing = (
-        db.query(PaymentWebhookEvent)
-        .filter(PaymentWebhookEvent.provider_event_id == provider_event_id)
-        .first()
-    )
+    existing = db.scalars(
+        select(PaymentWebhookEvent).where(
+            PaymentWebhookEvent.provider_event_id == provider_event_id
+        )
+    ).first()
     if existing is not None:
         return {"status": "duplicate", "event_id": provider_event_id}
 
@@ -2241,18 +2232,21 @@ def razorpay_webhook(
         db.add(webhook_event)
 
         if event_type.startswith("subscription.") and remote_sub is not None and sub_id:
-            user = db.query(UserSubscription).filter_by(razorpay_subscription_id=sub_id).with_for_update().one_or_none()
+            user = db.scalars(
+                select(UserSubscription)
+                .filter_by(razorpay_subscription_id=sub_id)
+                .with_for_update()
+            ).one_or_none()
             if user and user.billing_plan_id:
                 webhook_event.user_id = user.user_id
                 _apply_razorpay_sub(user, remote_sub)
 
         elif event_type in {"payment.captured", "order.paid"} and order_id and owner_uid:
-            order = (
-                db.query(PaymentOrder)
-                .filter(PaymentOrder.order_id == order_id)
+            order = db.scalars(
+                select(PaymentOrder)
+                .where(PaymentOrder.order_id == order_id)
                 .with_for_update()
-                .first()
-            )
+            ).first()
             if order is not None and order.status != "paid":
                 raw_amount = payment_entity.get("amount")
                 if raw_amount is None:
@@ -2285,12 +2279,11 @@ def razorpay_webhook(
                 order.updated_at = utcnow()
                 webhook_event.user_id = order.user_id
 
-                user_record = (
-                    db.query(UserSubscription)
-                    .filter(UserSubscription.user_id == order.user_id)
+                user_record = db.scalars(
+                    select(UserSubscription)
+                    .where(UserSubscription.user_id == order.user_id)
                     .with_for_update()
-                    .first()
-                )
+                ).first()
                 if user_record is None:
                     user_record = UserSubscription(
                         user_id=order.user_id,
@@ -2316,7 +2309,9 @@ def razorpay_webhook(
         raise
     except IntegrityError:
         _safe_rollback(db)
-        if not db.query(PaymentWebhookEvent).filter_by(provider_event_id=provider_event_id).first():
+        if not db.scalars(
+            select(PaymentWebhookEvent).filter_by(provider_event_id=provider_event_id)
+        ).first():
             raise
         return {"status": "duplicate", "event_id": provider_event_id}
     except Exception:
@@ -2371,11 +2366,11 @@ def aws_eventbridge_webhook(
     if pinned_topic_arn and pinned_topic_arn != topic_arn:
         raise HTTPException(status_code=403, detail="SNS TopicArn does not match this connection.")
 
-    conn = (
-        db.query(AwsConnection)
-        .filter(AwsConnection.id == connection_id, AwsConnection.user_id == owner_uid)
-        .first()
-    )
+    conn = db.scalars(
+        select(AwsConnection).where(
+            AwsConnection.id == connection_id, AwsConnection.user_id == owner_uid
+        )
+    ).first()
     if conn is None:
         raise HTTPException(status_code=401, detail="Invalid webhook token.")
 
@@ -2449,10 +2444,12 @@ def aws_eventbridge_webhook(
 
         logger.info("Resources %s deleted in AWS; pruning findings for %s", deleted_resource_ids, owner_uid)
 
-        log_query = db.query(InfrastructureLog).filter(InfrastructureLog.user_id == owner_uid)
+        log_stmt = select(InfrastructureLog).where(InfrastructureLog.user_id == owner_uid)
         if conn.role_arn:
-            log_query = log_query.filter(InfrastructureLog.role_arn == conn.role_arn)
-        recent_logs = log_query.order_by(desc(InfrastructureLog.timestamp)).limit(50).all()
+            log_stmt = log_stmt.where(InfrastructureLog.role_arn == conn.role_arn)
+        recent_logs = db.scalars(
+            log_stmt.order_by(desc(InfrastructureLog.timestamp)).limit(50)
+        ).all()
 
         deleted = set(deleted_resource_ids)
         updated_count = 0
@@ -2499,12 +2496,11 @@ def get_aws_onboarding(
         # Concurrent onboarding requests must return the same ExternalId.
         _ensure_user(db, uid)
         _lock_subscription(db, uid)
-        connections = (
-            db.query(AwsConnection)
-            .filter(AwsConnection.user_id == uid)
+        connections = db.scalars(
+            select(AwsConnection)
+            .where(AwsConnection.user_id == uid)
             .order_by(AwsConnection.is_default.desc(), AwsConnection.created_at.desc())
-            .all()
-        )
+        ).all()
         placeholder = next((c for c in connections if not c.role_arn), None)
         if placeholder is None:
             has_configured = any(bool(c.role_arn) for c in connections)
@@ -2582,11 +2578,11 @@ def save_aws_connection(
     user_record = _lock_subscription(db, uid)
 
     try:
-        conn = (
-            db.query(AwsConnection)
-            .filter(AwsConnection.user_id == uid, AwsConnection.role_arn == role_arn)
-            .first()
-        )
+        conn = db.scalars(
+            select(AwsConnection).where(
+                AwsConnection.user_id == uid, AwsConnection.role_arn == role_arn
+            )
+        ).first()
         if conn is None:
             tier = (user_record.effective_tier or "free").strip().lower()
             limit = _entitlements_for(tier)["max_aws_accounts"]
@@ -2601,12 +2597,11 @@ def save_aws_connection(
                         ),
                     },
                 )
-            conn = (
-                db.query(AwsConnection)
-                .filter(AwsConnection.user_id == uid, AwsConnection.role_arn.is_(None))
+            conn = db.scalars(
+                select(AwsConnection)
+                .where(AwsConnection.user_id == uid, AwsConnection.role_arn.is_(None))
                 .order_by(AwsConnection.created_at.desc())
-                .first()
-            )
+            ).first()
         is_new = conn is None
         if is_new:
             conn = AwsConnection(
@@ -2648,10 +2643,15 @@ def save_aws_connection(
             db.add(conn)
             db.flush()
 
-        db.query(AwsConnection).filter(
-            AwsConnection.user_id == uid,
-            AwsConnection.id != conn.id,
-        ).update({"is_default": False}, synchronize_session=False)
+        db.execute(
+            update(AwsConnection)
+            .where(
+                AwsConnection.user_id == uid,
+                AwsConnection.id != conn.id,
+            )
+            .values(is_default=False)
+            .execution_options(synchronize_session=False)
+        )
 
         db.commit()
         db.refresh(conn)
@@ -2681,11 +2681,11 @@ def delete_aws_connection(
     """Delete a saved AWS IAM connection owned by the caller and promote a fallback default if needed."""
     uid = current_user["uid"]
     try:
-        conn = (
-            db.query(AwsConnection)
-            .filter(AwsConnection.id == connection_id, AwsConnection.user_id == uid)
-            .first()
-        )
+        conn = db.scalars(
+            select(AwsConnection).where(
+                AwsConnection.id == connection_id, AwsConnection.user_id == uid
+            )
+        ).first()
         if conn is None:
             raise HTTPException(status_code=404, detail="AWS connection not found.")
 
@@ -2694,16 +2694,15 @@ def delete_aws_connection(
         db.flush()
 
         if was_default:
-            replacement = (
-                db.query(AwsConnection)
-                .filter(
+            replacement = db.scalars(
+                select(AwsConnection)
+                .where(
                     AwsConnection.user_id == uid,
                     AwsConnection.role_arn.isnot(None),
                     AwsConnection.role_arn != "",
                 )
                 .order_by(AwsConnection.updated_at.desc())
-                .first()
-            )
+            ).first()
             if replacement is not None:
                 replacement.is_default = True
 
@@ -2726,20 +2725,25 @@ def set_default_aws_connection(
     """Promote an existing configured AWS connection owned by the caller to be the default."""
     uid = current_user["uid"]
     try:
-        conn = (
-            db.query(AwsConnection)
-            .filter(AwsConnection.id == connection_id, AwsConnection.user_id == uid)
-            .first()
-        )
+        conn = db.scalars(
+            select(AwsConnection).where(
+                AwsConnection.id == connection_id, AwsConnection.user_id == uid
+            )
+        ).first()
         if conn is None:
             raise HTTPException(status_code=404, detail="AWS connection not found.")
         if not (conn.role_arn or "").strip():
             raise HTTPException(status_code=400, detail="AWS connection does not have a Role ARN configured.")
 
-        db.query(AwsConnection).filter(
-            AwsConnection.user_id == uid,
-            AwsConnection.id != conn.id,
-        ).update({"is_default": False}, synchronize_session=False)
+        db.execute(
+            update(AwsConnection)
+            .where(
+                AwsConnection.user_id == uid,
+                AwsConnection.id != conn.id,
+            )
+            .values(is_default=False)
+            .execution_options(synchronize_session=False)
+        )
         conn.is_default = True
         conn.updated_at = utcnow()
         db.commit()
@@ -2765,11 +2769,11 @@ def rotate_aws_webhook_token(
     """Generate (or rotate) a per-connection SNS webhook token; returns the raw token once."""
     uid = current_user["uid"]
     try:
-        conn = (
-            db.query(AwsConnection)
-            .filter(AwsConnection.id == connection_id, AwsConnection.user_id == uid)
-            .first()
-        )
+        conn = db.scalars(
+            select(AwsConnection).where(
+                AwsConnection.id == connection_id, AwsConnection.user_id == uid
+            )
+        ).first()
         if conn is None:
             raise HTTPException(status_code=404, detail="AWS connection not found.")
         raw_token = secrets.token_urlsafe(32)
@@ -2830,17 +2834,16 @@ def _list_enabled_regions(creds: dict) -> list:
 def _notify_critical_security_drift(db: Session, uid: str, role_arn: Optional[str]) -> None:
     """Best-effort dispatch to enabled channels when critical security drift appears."""
     try:
-        logs = (
-            db.query(InfrastructureLog)
-            .filter(
+        logs = db.scalars(
+            select(InfrastructureLog)
+            .where(
                 InfrastructureLog.user_id == uid,
                 InfrastructureLog.role_arn == role_arn,
                 InfrastructureLog.status.in_(["completed", "partial"]),
             )
             .order_by(InfrastructureLog.timestamp.desc(), InfrastructureLog.id.desc())
             .limit(2)
-            .all()
-        )
+        ).all()
         if len(logs) < 2:
             return
         drift = _compute_scan_drift(logs)
@@ -2852,11 +2855,11 @@ def _notify_critical_security_drift(db: Session, uid: str, role_arn: Optional[st
         ]
         if not critical_drifts:
             return
-        channels = (
-            db.query(NotificationChannel)
-            .filter(NotificationChannel.user_id == uid, NotificationChannel.enabled == True)  # noqa: E712
-            .all()
-        )
+        channels = db.scalars(
+            select(NotificationChannel).where(
+                NotificationChannel.user_id == uid, NotificationChannel.enabled == True  # noqa: E712
+            )
+        ).all()
         if not channels:
             return
         summary = (
@@ -3341,22 +3344,22 @@ def get_remediation_job(
 ):
     """Poll and advance an asynchronous remediation job (e.g. EC2 resize)."""
     uid = current_user["uid"]
-    job = (
-        db.query(RemediationJob)
-        .filter(RemediationJob.id == job_id, RemediationJob.user_id == uid)
-        .first()
-    )
+    job = db.scalars(
+        select(RemediationJob).where(
+            RemediationJob.id == job_id, RemediationJob.user_id == uid
+        )
+    ).first()
     if job is None:
         raise HTTPException(status_code=404, detail="Remediation job not found.")
 
     if job.status not in {"completed", "failed"} and job.action_type == "scale_instance":
         conn = None
         if job.connection_id is not None:
-            conn = (
-                db.query(AwsConnection)
-                .filter(AwsConnection.id == job.connection_id, AwsConnection.user_id == uid)
-                .first()
-            )
+            conn = db.scalars(
+                select(AwsConnection).where(
+                    AwsConnection.id == job.connection_id, AwsConnection.user_id == uid
+                )
+            ).first()
         if conn is None:
             conn = _active_connection(db, uid)
         if conn is not None and conn.role_arn:
@@ -3472,8 +3475,8 @@ def get_infrastructure_logs(
     db: Session = Depends(get_tenant_db),
 ):
     try:
-        logs = (
-            db.query(
+        logs = db.execute(
+            select(
                 InfrastructureLog.scan_id,
                 InfrastructureLog.region,
                 InfrastructureLog.findings_count,
@@ -3481,11 +3484,10 @@ def get_infrastructure_logs(
                 InfrastructureLog.timestamp,
                 InfrastructureLog.error_message,
             )
-            .filter(InfrastructureLog.user_id == current_user["uid"])
+            .where(InfrastructureLog.user_id == current_user["uid"])
             .order_by(InfrastructureLog.timestamp.desc())
             .limit(limit)
-            .all()
-        )
+        ).all()
         return JSONResponse(content={
             "status": "success",
             "logs": [
@@ -3512,14 +3514,12 @@ def get_scan_details(
     db: Session = Depends(get_tenant_db),
 ):
     try:
-        log = (
-            db.query(InfrastructureLog)
-            .filter(
+        log = db.scalars(
+            select(InfrastructureLog).where(
                 InfrastructureLog.scan_id == scan_id,
                 InfrastructureLog.user_id == current_user["uid"],
             )
-            .first()
-        )
+        ).first()
         if not log:
             raise HTTPException(status_code=404, detail="Scan not found.")
 
@@ -3577,19 +3577,18 @@ def _finding_monthly_waste(finding: dict) -> float:
 
 
 def _active_connection(db: Session, uid: str):
-    return (
-        db.query(AwsConnection)
+    return db.scalars(
+        select(AwsConnection)
         .filter_by(user_id=uid, is_default=True)
-        .filter(AwsConnection.role_arn.isnot(None), AwsConnection.role_arn != "")
+        .where(AwsConnection.role_arn.isnot(None), AwsConnection.role_arn != "")
         .order_by(AwsConnection.updated_at.desc())
-        .first()
-    )
+    ).first()
 
 
 def _workspace_scans(db: Session, uid: str, connection):
     return (
-        db.query(InfrastructureLog)
-        .filter(
+        select(InfrastructureLog)
+        .where(
             InfrastructureLog.user_id == uid,
             InfrastructureLog.role_arn == (connection.role_arn if connection else None),
             InfrastructureLog.status.in_(["completed", "partial"]),
@@ -3675,7 +3674,9 @@ def get_scan_drift(
     uid = current_user["uid"]
     _require_feature(db, uid, "drift_history")
     try:
-        logs = _workspace_scans(db, uid, _active_connection(db, uid)).limit(2).all()
+        logs = db.scalars(
+            _workspace_scans(db, uid, _active_connection(db, uid)).limit(2)
+        ).all()
         drift = _compute_scan_drift(logs)
         return JSONResponse(content={"status": "success", **drift})
     except HTTPException:
@@ -3806,7 +3807,7 @@ def _latest_portfolio_rollups(db: Session, uid: str, role_arns: list[str]) -> di
         }
 
     ranked = (
-        db.query(
+        select(
             InfrastructureLog.id.label("id"),
             func.row_number()
             .over(
@@ -3815,15 +3816,15 @@ def _latest_portfolio_rollups(db: Session, uid: str, role_arns: list[str]) -> di
             )
             .label("rn"),
         )
-        .filter(
+        .where(
             InfrastructureLog.user_id == uid,
             InfrastructureLog.role_arn.in_(unique_roles),
             InfrastructureLog.status.in_(["completed", "partial"]),
         )
         .subquery()
     )
-    rows = (
-        db.query(
+    rows = db.execute(
+        select(
             InfrastructureLog.role_arn,
             InfrastructureLog.scan_id,
             InfrastructureLog.timestamp,
@@ -3831,9 +3832,8 @@ def _latest_portfolio_rollups(db: Session, uid: str, role_arns: list[str]) -> di
             InfrastructureLog.findings,
         )
         .join(ranked, InfrastructureLog.id == ranked.c.id)
-        .filter(ranked.c.rn == 1)
-        .all()
-    )
+        .where(ranked.c.rn == 1)
+    ).all()
 
     rollups: dict[str, dict] = {}
     for row in rows:
@@ -3861,16 +3861,15 @@ def get_portfolio_summary(
     """Aggregate latest findings and savings across every connected AWS account (Agency)."""
     uid = current_user["uid"]
     _require_feature(db, uid, "portfolio_rollup")
-    connections = (
-        db.query(AwsConnection)
-        .filter(
+    connections = db.scalars(
+        select(AwsConnection)
+        .where(
             AwsConnection.user_id == uid,
             AwsConnection.role_arn.isnot(None),
             AwsConnection.role_arn != "",
         )
         .order_by(AwsConnection.is_default.desc(), AwsConnection.created_at.asc())
-        .all()
-    )
+    ).all()
     rollups_by_role = (
         _latest_portfolio_rollups(db, uid, [conn.role_arn for conn in connections])
         if connections
@@ -3942,12 +3941,11 @@ def list_scan_schedules(
 ):
     uid = current_user["uid"]
     _require_feature(db, uid, "scheduled_scans")
-    rows = (
-        db.query(ScanSchedule)
-        .filter(ScanSchedule.user_id == uid)
+    rows = db.scalars(
+        select(ScanSchedule)
+        .where(ScanSchedule.user_id == uid)
         .order_by(ScanSchedule.created_at.desc())
-        .all()
-    )
+    ).all()
     return {"status": "success", "schedules": [_serialize_schedule(r) for r in rows]}
 
 
@@ -3963,7 +3961,10 @@ def create_scan_schedule(
     if not conn or not (conn.role_arn or "").strip():
         raise HTTPException(status_code=400, detail="A connected AWS IAM role is required for scheduled scans.")
 
-    count = db.query(ScanSchedule).filter(ScanSchedule.user_id == uid).count()
+    count = (
+        db.scalar(select(func.count()).select_from(ScanSchedule).where(ScanSchedule.user_id == uid))
+        or 0
+    )
     if count >= 25:
         raise HTTPException(status_code=400, detail="You have reached the limit of 25 scan schedules.")
 
@@ -3994,11 +3995,9 @@ def delete_scan_schedule(
 ):
     uid = current_user["uid"]
     _require_feature(db, uid, "scheduled_scans")
-    schedule = (
-        db.query(ScanSchedule)
-        .filter(ScanSchedule.id == schedule_id, ScanSchedule.user_id == uid)
-        .first()
-    )
+    schedule = db.scalars(
+        select(ScanSchedule).where(ScanSchedule.id == schedule_id, ScanSchedule.user_id == uid)
+    ).first()
     if schedule is None:
         raise HTTPException(status_code=404, detail="Schedule not found.")
     db.delete(schedule)
@@ -4025,10 +4024,10 @@ def get_execution_logs(
     db: Session = Depends(get_tenant_db),
 ):
     try:
-        query = db.query(ExecutionLog).filter(ExecutionLog.user_id == current_user["uid"])
+        stmt = select(ExecutionLog).where(ExecutionLog.user_id == current_user["uid"])
         if connection_id is not None:
-            query = query.filter(ExecutionLog.connection_id == connection_id)
-        logs = query.order_by(ExecutionLog.timestamp.desc()).limit(limit).all()
+            stmt = stmt.where(ExecutionLog.connection_id == connection_id)
+        logs = db.scalars(stmt.order_by(ExecutionLog.timestamp.desc()).limit(limit)).all()
         return JSONResponse(content={
             "status": "success",
             "logs": [
@@ -4178,9 +4177,12 @@ def create_alert_config(
     conn = _resolve_owned_connection(db, user_id, request.connection_id)
     try:
         active_count = (
-            db.query(AlertConfig)
-            .filter(AlertConfig.user_id == user_id, AlertConfig.active == True)  # noqa: E712
-            .count()
+            db.scalar(
+                select(func.count())
+                .select_from(AlertConfig)
+                .where(AlertConfig.user_id == user_id, AlertConfig.active == True)  # noqa: E712
+            )
+            or 0
         )
         if active_count >= 50:
             raise HTTPException(status_code=400, detail="You have reached the limit of 50 active alerts.")
@@ -4230,12 +4232,12 @@ def get_alert_configs(
     uid = current_user["uid"]
     _require_feature(db, uid, "alerts")
     try:
-        query = db.query(AlertConfig).filter(
+        stmt = select(AlertConfig).where(
             AlertConfig.active == True, AlertConfig.user_id == uid  # noqa: E712
         )
         if connection_id is not None:
-            query = query.filter(AlertConfig.connection_id == connection_id)
-        configs = query.order_by(AlertConfig.created_at.desc()).all()
+            stmt = stmt.where(AlertConfig.connection_id == connection_id)
+        configs = db.scalars(stmt.order_by(AlertConfig.created_at.desc())).all()
         return JSONResponse(content={
             "status": "success",
             "configs": [
@@ -4268,11 +4270,9 @@ def delete_alert_config(
     uid = current_user["uid"]
     _require_feature(db, uid, "alerts")
     try:
-        config = (
-            db.query(AlertConfig)
-            .filter(AlertConfig.id == config_id, AlertConfig.user_id == uid)
-            .first()
-        )
+        config = db.scalars(
+            select(AlertConfig).where(AlertConfig.id == config_id, AlertConfig.user_id == uid)
+        ).first()
         if not config:
             raise HTTPException(status_code=404, detail="Alert not found.")
 
@@ -4292,11 +4292,11 @@ def _notify_alert_breaches(db: Session, uid: str, triggered: list[TriggeredAlert
     if not triggered:
         return
     try:
-        channels = (
-            db.query(NotificationChannel)
-            .filter(NotificationChannel.user_id == uid, NotificationChannel.enabled == True)  # noqa: E712
-            .all()
-        )
+        channels = db.scalars(
+            select(NotificationChannel).where(
+                NotificationChannel.user_id == uid, NotificationChannel.enabled == True  # noqa: E712
+            )
+        ).all()
         if not channels:
             return
         summary = f"Tuff Alert: {len(triggered)} threshold breach(es) triggered."
@@ -4340,24 +4340,24 @@ def evaluate_alerts(
     _require_feature(db, user_id, "alerts")
     conn = _resolve_owned_connection(db, user_id, request.connection_id)
     try:
-        query = db.query(AlertConfig).filter(
+        stmt = select(AlertConfig).where(
             AlertConfig.user_id == user_id, AlertConfig.active == True  # noqa: E712
         )
         if conn is not None:
-            query = query.filter(AlertConfig.connection_id == conn.id)
-        configs = query.all()
+            stmt = stmt.where(AlertConfig.connection_id == conn.id)
+        configs = db.scalars(stmt).all()
         if not configs:
             return JSONResponse(content={"status": "success", "alerts": []})
 
         dedupe_window_start = utcnow() - timedelta(hours=1)
         recent_keys = {
             (row.config_id, row.resource_id)
-            for row in db.query(TriggeredAlert.config_id, TriggeredAlert.resource_id)
-            .filter(
-                TriggeredAlert.user_id == user_id,
-                TriggeredAlert.timestamp >= dedupe_window_start,
-            )
-            .all()
+            for row in db.execute(
+                select(TriggeredAlert.config_id, TriggeredAlert.resource_id).where(
+                    TriggeredAlert.user_id == user_id,
+                    TriggeredAlert.timestamp >= dedupe_window_start,
+                )
+            ).all()
         }
 
         triggered_alerts = []
@@ -4440,10 +4440,10 @@ def get_triggered_alerts(
     uid = current_user["uid"]
     _require_feature(db, uid, "alerts")
     try:
-        query = db.query(TriggeredAlert).filter(TriggeredAlert.user_id == uid)
+        stmt = select(TriggeredAlert).where(TriggeredAlert.user_id == uid)
         if connection_id is not None:
-            query = query.filter(TriggeredAlert.connection_id == connection_id)
-        alerts = query.order_by(TriggeredAlert.timestamp.desc()).limit(limit).all()
+            stmt = stmt.where(TriggeredAlert.connection_id == connection_id)
+        alerts = db.scalars(stmt.order_by(TriggeredAlert.timestamp.desc()).limit(limit)).all()
         return JSONResponse(content={
             "status": "success",
             "alerts": [
@@ -4535,7 +4535,10 @@ def save_action_log(
     user_id = current_user["uid"]
     conn = _resolve_owned_connection(db, user_id, request.connection_id)
     try:
-        existing_count = db.query(ActionLog).filter(ActionLog.user_id == user_id).count()
+        existing_count = (
+            db.scalar(select(func.count()).select_from(ActionLog).where(ActionLog.user_id == user_id))
+            or 0
+        )
         if existing_count >= MAX_ACTION_LOGS_PER_USER:
             raise HTTPException(
                 status_code=400,
@@ -4581,10 +4584,10 @@ def get_action_logs(
     db: Session = Depends(get_tenant_db),
 ):
     try:
-        query = db.query(ActionLog).filter(ActionLog.user_id == current_user["uid"])
+        stmt = select(ActionLog).where(ActionLog.user_id == current_user["uid"])
         if connection_id is not None:
-            query = query.filter(ActionLog.connection_id == connection_id)
-        logs = query.order_by(ActionLog.timestamp.desc()).limit(limit).all()
+            stmt = stmt.where(ActionLog.connection_id == connection_id)
+        logs = db.scalars(stmt.order_by(ActionLog.timestamp.desc()).limit(limit)).all()
         return JSONResponse(content={
             "status": "success",
             "logs": [
@@ -4826,10 +4829,10 @@ def list_notification_channels(
     """List outbound Slack, Discord, and email notification channels configured by the user."""
     uid = current_user["uid"]
     _require_feature(db, uid, "notifications")
-    query = db.query(NotificationChannel).filter(NotificationChannel.user_id == uid)
+    stmt = select(NotificationChannel).where(NotificationChannel.user_id == uid)
     if connection_id is not None:
-        query = query.filter(NotificationChannel.connection_id == connection_id)
-    channels = query.order_by(NotificationChannel.created_at.desc()).all()
+        stmt = stmt.where(NotificationChannel.connection_id == connection_id)
+    channels = db.scalars(stmt.order_by(NotificationChannel.created_at.desc())).all()
     return JSONResponse(content={
         "status": "success",
         "channels": [_serialize_notification_channel(c) for c in channels],
@@ -4857,7 +4860,14 @@ def create_notification_channel(
     if not raw_target:
         raise HTTPException(status_code=400, detail="webhook_url (or target) is required.")
 
-    existing_count = db.query(NotificationChannel).filter(NotificationChannel.user_id == uid).count()
+    existing_count = (
+        db.scalar(
+            select(func.count())
+            .select_from(NotificationChannel)
+            .where(NotificationChannel.user_id == uid)
+        )
+        or 0
+    )
     if existing_count >= MAX_NOTIFICATION_CHANNELS:
         raise HTTPException(
             status_code=400,
@@ -4921,11 +4931,11 @@ def delete_notification_channel(
     uid = current_user["uid"]
     _require_feature(db, uid, "notifications")
     try:
-        channel = (
-            db.query(NotificationChannel)
-            .filter(NotificationChannel.id == channel_id, NotificationChannel.user_id == uid)
-            .first()
-        )
+        channel = db.scalars(
+            select(NotificationChannel).where(
+                NotificationChannel.id == channel_id, NotificationChannel.user_id == uid
+            )
+        ).first()
         if channel is None:
             raise HTTPException(status_code=404, detail="Notification channel not found.")
         db.delete(channel)
@@ -4951,15 +4961,17 @@ def send_notification_digest(
 
 def _dispatch_digest(db: Session, uid: str, expected_scan_id: Optional[str] = None) -> dict:
     """Deliver scan digest to enabled channels; returns plain dict (no JSONResponse)."""
-    logs = _workspace_scans(db, uid, _active_connection(db, uid)).limit(2).all()
+    logs = db.scalars(
+        _workspace_scans(db, uid, _active_connection(db, uid)).limit(2)
+    ).all()
     latest_log = logs[0] if logs else None
     if expected_scan_id and (not latest_log or latest_log.scan_id != expected_scan_id):
         raise RuntimeError("Workspace changed before digest delivery.")
-    channels = (
-        db.query(NotificationChannel)
-        .filter(NotificationChannel.user_id == uid, NotificationChannel.enabled == True)  # noqa: E712
-        .all()
-    )
+    channels = db.scalars(
+        select(NotificationChannel).where(
+            NotificationChannel.user_id == uid, NotificationChannel.enabled == True  # noqa: E712
+        )
+    ).all()
     if not channels:
         return {
             "status": "skipped",
@@ -5225,7 +5237,7 @@ def export_audit_report(
     resolved_account_alias = (account_alias or "").strip() or (
         connection.account_alias if connection else None
     )
-    latest_log = _workspace_scans(db, uid, connection).first()
+    latest_log = db.scalars(_workspace_scans(db, uid, connection)).first()
     findings = (
         [f for f in (latest_log.findings or []) if isinstance(f, dict)]
         if latest_log

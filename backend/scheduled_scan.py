@@ -10,7 +10,7 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Optional
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
@@ -83,18 +83,17 @@ def _end_read_transaction(db: Session) -> None:
 
 
 def _active_connection(db: Session, uid: str, connection_id: Optional[int] = None) -> Optional[AwsConnection]:
-    query = db.query(AwsConnection).filter(
+    stmt = select(AwsConnection).where(
         AwsConnection.user_id == uid,
         AwsConnection.role_arn.isnot(None),
         AwsConnection.role_arn != "",
     )
     if connection_id is not None:
-        return query.filter(AwsConnection.id == connection_id).first()
-    return (
-        query.filter(AwsConnection.is_default == True)  # noqa: E712
+        return db.scalars(stmt.where(AwsConnection.id == connection_id)).first()
+    return db.scalars(
+        stmt.where(AwsConnection.is_default == True)  # noqa: E712
         .order_by(AwsConnection.updated_at.desc())
-        .first()
-    )
+    ).first()
 
 
 def _dispatch_user_digest(db: Session, uid: str, expected_scan_id: str) -> dict:
@@ -114,7 +113,7 @@ def run_scheduled_scan(
 ) -> str:
     """Run a single workspace scan via ``scan_runner`` without invoking FastAPI routes."""
     bind_rls_user(db, uid)
-    subscription = db.query(UserSubscription).filter_by(user_id=uid).first()
+    subscription = db.scalars(select(UserSubscription).filter_by(user_id=uid)).first()
     effective = normalize_tier(subscription.effective_tier if subscription else "free")
     if effective not in _PAID_SCHEDULE_TIERS:
         raise ValueError("Scheduled scans require an active paid plan.")
@@ -170,13 +169,12 @@ def _claim_due_schedules(
     )
 
     if _session_dialect_name(db) == "postgresql":
-        rows = (
-            db.query(ScanSchedule)
-            .filter(*due_conditions)
+        rows = db.scalars(
+            select(ScanSchedule)
+            .where(*due_conditions)
             .order_by(ScanSchedule.next_run_at.asc())
             .with_for_update(skip_locked=True)
-            .all()
-        )
+        ).all()
         for row in rows:
             row.lease_owner = lease_owner
             row.lease_expires_at = lease_expires_at
@@ -192,12 +190,11 @@ def _claim_due_schedules(
         if update_result.rowcount == 0:
             db.commit()
             return []
-        rows = (
-            db.query(ScanSchedule)
-            .filter(ScanSchedule.lease_owner == lease_owner)
+        rows = db.scalars(
+            select(ScanSchedule)
+            .where(ScanSchedule.lease_owner == lease_owner)
             .order_by(ScanSchedule.next_run_at.asc())
-            .all()
-        )
+        ).all()
 
     claimed_items = [
         {

@@ -33,6 +33,7 @@ load_dotenv(os.path.join(_HERE, ".env"))
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
+from sqlalchemy import select
 
 import ai_insights
 from aws_engine import AWSEngine, generate_remediation_artifacts
@@ -222,11 +223,9 @@ def _get_tenant_tier(tenant_id: str) -> str:
     db = SessionLocal()
     try:
         bind_rls_user(db, tenant_id)
-        record = (
-            db.query(UserSubscription)
-            .filter(UserSubscription.user_id == tenant_id)
-            .first()
-        )
+        record = db.scalars(
+            select(UserSubscription).where(UserSubscription.user_id == tenant_id)
+        ).first()
         if record is None:
             return "free"
         return _normalize_tier(record.effective_tier)
@@ -251,12 +250,11 @@ def _reserve_ai_quota(
     db = SessionLocal()
     try:
         bind_rls_user(db, tenant_id)
-        record = (
-            db.query(UserSubscription)
-            .filter(UserSubscription.user_id == tenant_id)
+        record = db.scalars(
+            select(UserSubscription)
+            .where(UserSubscription.user_id == tenant_id)
             .with_for_update()
-            .first()
-        )
+        ).first()
         if record is None:
             record = UserSubscription(
                 user_id=tenant_id,
@@ -295,12 +293,11 @@ def _refund_ai_quota(tenant_id: str, month: str, count: int) -> None:
     db = SessionLocal()
     try:
         bind_rls_user(db, tenant_id)
-        record = (
-            db.query(UserSubscription)
-            .filter(UserSubscription.user_id == tenant_id)
+        record = db.scalars(
+            select(UserSubscription)
+            .where(UserSubscription.user_id == tenant_id)
             .with_for_update()
-            .first()
-        )
+        ).first()
         if record is not None and record.ai_month == month:
             record.ai_used = max(0, int(record.ai_used or 0) - count)
             db.commit()
@@ -458,12 +455,12 @@ def _resolve_tenant_aws_connection(
     db = SessionLocal()
     try:
         bind_rls_user(db, tenant_id)
-        query = db.query(AwsConnection).filter(AwsConnection.user_id == tenant_id)
+        stmt = select(AwsConnection).where(AwsConnection.user_id == tenant_id)
         if connection_id is not None:
-            query = query.filter(AwsConnection.id == connection_id)
+            stmt = stmt.where(AwsConnection.id == connection_id)
         else:
-            query = query.order_by(AwsConnection.is_default.desc(), AwsConnection.id.asc())
-        conn = query.first()
+            stmt = stmt.order_by(AwsConnection.is_default.desc(), AwsConnection.id.asc())
+        conn = db.scalars(stmt).first()
         if conn is None:
             raise PermissionError("No saved AWS connection found for this tenant.")
 
@@ -1254,8 +1251,8 @@ def tuff_get_scan_history(limit: int = 5) -> List[Dict[str, Any]]:
         db = SessionLocal()
         try:
             bind_rls_user(db, tenant_id)
-            logs = (
-                db.query(
+            logs = db.execute(
+                select(
                     InfrastructureLog.scan_id,
                     InfrastructureLog.region,
                     InfrastructureLog.timestamp,
@@ -1263,11 +1260,10 @@ def tuff_get_scan_history(limit: int = 5) -> List[Dict[str, Any]]:
                     InfrastructureLog.status,
                     InfrastructureLog.error_message,
                 )
-                .filter(InfrastructureLog.user_id == tenant_id)
+                .where(InfrastructureLog.user_id == tenant_id)
                 .order_by(InfrastructureLog.timestamp.desc())
                 .limit(bounded_limit)
-                .all()
-            )
+            ).all()
             return [
                 {
                     "scan_id": log.scan_id,

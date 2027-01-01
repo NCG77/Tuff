@@ -8,8 +8,8 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import Boolean, Column, DateTime, Integer, String, Text, create_engine
-from sqlalchemy.orm import declarative_base, sessionmaker
+from sqlalchemy import Boolean, DateTime, Integer, String, Text, create_engine, select
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 _BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _BACKEND_DIR not in sys.path:
@@ -19,25 +19,26 @@ import confirmations
 import crypto
 import redaction
 
-_TestBase = declarative_base()
+class _TestBase(DeclarativeBase):
+    pass
 
 
 class DummyConfirmation(_TestBase):
     __tablename__ = "action_confirmations"
 
-    token_hash = Column(String, primary_key=True)
-    user_id = Column(String, nullable=False, index=True)
-    connection_id = Column(Integer, nullable=True)
-    scan_id = Column(String, nullable=True)
-    resource_id = Column(String, nullable=False)
-    region = Column(String, nullable=False)
-    action_type = Column(String, nullable=False)
-    target_type = Column(String, nullable=True)
-    is_destructive = Column(Boolean, nullable=False, default=False)
-    rollback_note = Column(Text, nullable=True)
-    expires_at = Column(DateTime, nullable=False)
-    consumed_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, nullable=False)
+    token_hash: Mapped[str] = mapped_column(String, primary_key=True)
+    user_id: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    connection_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    scan_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    resource_id: Mapped[str] = mapped_column(String, nullable=False)
+    region: Mapped[str] = mapped_column(String, nullable=False)
+    action_type: Mapped[str] = mapped_column(String, nullable=False)
+    target_type: Mapped[str | None] = mapped_column(String, nullable=True)
+    is_destructive: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    rollback_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
 
 
 class TestCryptoV3:
@@ -194,7 +195,7 @@ class TestConfirmations:
         assert "NO snapshot rollback" in issued["rollback_note"]
 
         # Only SHA-256 hash stored, never plaintext token.
-        stored = db_session.query(DummyConfirmation).one()
+        stored = db_session.scalars(select(DummyConfirmation)).one()
         assert stored.token_hash == confirmations.hash_confirmation_token(token)
         assert stored.token_hash != token
         assert stored.consumed_at is None
@@ -251,7 +252,7 @@ class TestConfirmations:
             model=DummyConfirmation,
         )
         token = issued["confirmation_token"]
-        stored = db_session.query(DummyConfirmation).one()
+        stored = db_session.scalars(select(DummyConfirmation)).one()
 
         # Non-None connection_id must not match a None-bound token and must leave it unconsumed.
         with pytest.raises(confirmations.ConfirmationError):

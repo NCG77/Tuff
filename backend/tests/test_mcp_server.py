@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from sqlalchemy import select, update
 from starlette.testclient import TestClient
 
 # Ensure backend directory is in python path
@@ -679,9 +680,7 @@ class TestMCPToolsInvocation:
         mock_log.status = "completed"
         mock_log.error_message = None
 
-        query_mock = mock_db.query.return_value
-        filter_mock = query_mock.filter.return_value
-        filter_mock.order_by.return_value.limit.return_value.all.return_value = [mock_log]
+        mock_db.execute.return_value.all.return_value = [mock_log]
 
         token = _current_tenant_id.set("tenant-xyz")
         try:
@@ -693,8 +692,10 @@ class TestMCPToolsInvocation:
         assert history[0]["scan_id"] == "test-scan-123"
         assert history[0]["status"] == "completed"
         mock_bind_rls.assert_called_once_with(mock_db, "tenant-xyz")
-        query_mock.filter.assert_called_once()
-        filter_expr = query_mock.filter.call_args[0][0]
+        mock_db.execute.assert_called_once()
+        stmt = mock_db.execute.call_args[0][0]
+        assert len(stmt._where_criteria) == 1
+        filter_expr = stmt._where_criteria[0]
         assert filter_expr.left.key == "user_id"
         assert filter_expr.right.value == "tenant-xyz"
 
@@ -719,7 +720,7 @@ class TestMCPToolsInvocation:
             poolclass=StaticPool,
         )
         Base.metadata.create_all(bind=eng)
-        SessionCls = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+        SessionCls = sessionmaker(autoflush=False, bind=eng)
         now = datetime.now(timezone.utc).replace(tzinfo=None)
 
         with SessionCls() as db:
@@ -1589,7 +1590,7 @@ class TestMCPHttpMultiTenantHardening:
         db = http_db()
         try:
             from db import UserSubscription
-            sub = db.query(UserSubscription).filter_by(user_id="tenant-tier").one()
+            sub = db.scalars(select(UserSubscription).filter_by(user_id="tenant-tier")).one()
             sub.subscription_tier = "free"
             db.commit()
         finally:
@@ -1606,7 +1607,7 @@ class TestMCPHttpMultiTenantHardening:
         db = http_db()
         try:
             from db import UserSubscription
-            sub = db.query(UserSubscription).filter_by(user_id="tenant-tier").one()
+            sub = db.scalars(select(UserSubscription).filter_by(user_id="tenant-tier")).one()
             sub.subscription_tier = "indie"
             db.commit()
         finally:
@@ -1738,8 +1739,12 @@ class TestMCPHttpMultiTenantHardening:
 
             db = http_db()
             try:
-                db.query(AwsConnection).filter_by(id=staging_id).update({"is_default": False})
-                db.query(AwsConnection).filter_by(id=prod_id).update({"is_default": True})
+                db.execute(
+                    update(AwsConnection).where(AwsConnection.id == staging_id).values(is_default=False)
+                )
+                db.execute(
+                    update(AwsConnection).where(AwsConnection.id == prod_id).values(is_default=True)
+                )
                 db.commit()
             finally:
                 db.close()
@@ -1757,7 +1762,7 @@ class TestMCPHttpMultiTenantHardening:
         # Verify ExecutionLog recorded the resolved staging connection_id.
         db = http_db()
         try:
-            logs = db.query(ExecutionLog).filter_by(user_id="tenant-multi").all()
+            logs = db.scalars(select(ExecutionLog).filter_by(user_id="tenant-multi")).all()
             assert len(logs) == 1
             assert logs[0].connection_id == staging_id
         finally:
@@ -1842,7 +1847,7 @@ class TestMCPHttpMultiTenantHardening:
         from db import UserSubscription
         db = http_db()
         try:
-            sub = db.query(UserSubscription).filter_by(user_id="tenant-ai-refund").one()
+            sub = db.scalars(select(UserSubscription).filter_by(user_id="tenant-ai-refund")).one()
             assert sub.ai_used == 14
         finally:
             db.close()

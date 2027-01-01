@@ -5,7 +5,7 @@ import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import create_engine, inspect, select
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import sessionmaker
 
@@ -147,7 +147,7 @@ class TestNewModelsAndRlsContext:
     def memory_session(self):
         eng = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
         db_module.Base.metadata.create_all(bind=eng)
-        SessionCls = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+        SessionCls = sessionmaker(autoflush=False, bind=eng)
         db = SessionCls()
         try:
             yield db
@@ -191,11 +191,9 @@ class TestNewModelsAndRlsContext:
         memory_session.add(ev)
         memory_session.commit()
 
-        fetched = (
-            memory_session.query(db_module.PaymentWebhookEvent)
-            .filter_by(provider_event_id="evt_abc_123")
-            .first()
-        )
+        fetched = memory_session.scalars(
+            select(db_module.PaymentWebhookEvent).filter_by(provider_event_id="evt_abc_123")
+        ).first()
         assert fetched is not None
         assert fetched.provider == "razorpay"
 
