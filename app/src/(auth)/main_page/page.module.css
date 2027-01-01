@@ -525,6 +525,163 @@
   border-color: var(--accent);
 }
 
+.findingsFilterRow {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  width: 100%;
+}
+
+.findingsSearchInput {
+  flex: 1 1 240px;
+  min-width: 180px;
+  min-height: 36px;
+  padding: 7px 12px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-control);
+  border-radius: 6px;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  font-family: "Jost", sans-serif;
+}
+
+.findingsSearchInput::placeholder {
+  color: var(--text-muted);
+}
+
+.findingsSearchInput:focus {
+  border-color: var(--accent);
+}
+
+.sortHeaderBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: transparent;
+  border: none;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border-radius: 4px;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  color: inherit;
+  cursor: pointer;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.sortHeaderBtn:hover {
+  color: var(--text-primary);
+  background: var(--bg-subtle-strong);
+}
+
+.sortHeaderBtn:focus-visible {
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: 2px;
+}
+
+.sortHeaderIndicator {
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.selectColHeader,
+.selectColCell {
+  width: 40px;
+  padding-left: 12px;
+  padding-right: 8px;
+  text-align: center;
+}
+
+.rowSelectCheckbox {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+  cursor: pointer;
+  vertical-align: middle;
+}
+
+.bulkActionBar {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 10px 14px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--accent);
+}
+
+.bulkActionSummary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.bulkActionSavings {
+  font-family: var(--font-geist-mono), monospace;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--success);
+}
+
+.bulkActionButtons {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.bulkDismissBtn {
+  background: var(--danger-bg);
+  border: 1px solid var(--danger-border);
+  color: var(--danger);
+  padding: 7px 12px;
+  min-height: 36px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  font-family: "Jost", sans-serif;
+}
+
+.bulkDismissBtn:hover {
+  background: var(--danger);
+  color: var(--danger-contrast);
+}
+
+.bulkClearBtn {
+  background: transparent;
+  border: 1px solid var(--border-control);
+  color: var(--text-secondary);
+  padding: 7px 12px;
+  min-height: 36px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  font-family: "Jost", sans-serif;
+}
+
+.bulkClearBtn:hover {
+  color: var(--text-primary);
+  background: var(--bg-subtle);
+}
+
 .scanAgainBtn {
   background: var(--accent-gradient);
   color: var(--accent-contrast);

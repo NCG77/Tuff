@@ -171,6 +171,45 @@ describe("DataTable component", () => {
     expect(html).toContain('role="rowheader"');
     expect(html).toContain('role="cell"');
   });
+
+  it("renders native sort buttons and aria-sort on sortable columns in standard and virtualized modes", () => {
+    const sortableColumns: DataTableColumn<SampleRow>[] = [
+      { id: "name", header: "Resource", sortable: true, isRowHeader: true, renderCell: (r) => r.name },
+      { id: "cost", header: "Cost", sortable: true, align: "right", renderCell: (r) => r.cost },
+    ];
+    const onSortChange = vi.fn();
+
+    const html = renderToStaticMarkup(
+      <DataTable
+        caption="Sortable findings"
+        rows={rows}
+        columns={sortableColumns}
+        getRowKey={(r) => r.id}
+        sort={{ columnId: "cost", direction: "desc" }}
+        onSortChange={onSortChange}
+      />,
+    );
+
+    expect(html).toContain('aria-sort="none"');
+    expect(html).toContain('aria-sort="descending"');
+    expect(html).toMatch(/<th\b[^>]*aria-sort="descending"[^>]*>[\s\S]*?<button\b[^>]*type="button"[^>]*>/);
+
+    const virtHtml = renderToStaticMarkup(
+      <DataTable
+        caption="Sortable virtualized findings"
+        rows={rows}
+        columns={sortableColumns}
+        getRowKey={(r) => r.id}
+        sort={{ columnId: "name", direction: "asc" }}
+        onSortChange={onSortChange}
+        virtualized={{ estimateSize: 48, maxHeight: 300 }}
+      />,
+    );
+
+    expect(virtHtml).toContain('role="columnheader" aria-colindex="1" aria-sort="ascending"');
+    expect(virtHtml).toContain('role="columnheader" aria-colindex="2" aria-sort="none"');
+    expect(virtHtml).toContain('<button type="button"');
+  });
 });
 
 describe("Migrated public page tables", () => {
@@ -243,6 +282,7 @@ describe("Migrated dashboard tables", () => {
     expect(tables).toHaveLength(1);
     expect(extractCaption(tables[0])).toBe("Cloud findings queue");
     expect(extractColHeaders(tables[0])).toEqual([
+      "",
       "Resource ID",
       "Type",
       "Region",

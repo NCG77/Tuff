@@ -5197,6 +5197,8 @@ def export_audit_report(
     brand_name: str = Query("Tuff FinOps", min_length=1, max_length=100),
     logo_url: Optional[str] = Query(None, max_length=512),
     account_alias: Optional[str] = Query(None, max_length=100),
+    include_executive_summary: bool = Query(True),
+    include_drift_delta: bool = Query(True),
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_tenant_db),
 ):
@@ -5225,7 +5227,8 @@ def export_audit_report(
     resolved_account_alias = (account_alias or "").strip() or (
         connection.account_alias if connection else None
     )
-    latest_log = _workspace_scans(db, uid, connection).first()
+    recent_logs = _workspace_scans(db, uid, connection).limit(2).all()
+    latest_log = recent_logs[0] if recent_logs else None
     findings = (
         [f for f in (latest_log.findings or []) if isinstance(f, dict)]
         if latest_log
@@ -5238,24 +5241,30 @@ def export_audit_report(
         sev = str(f.get("severity") or "medium").strip().lower()
         severity_breakdown[sev] = severity_breakdown.get(sev, 0) + 1
 
+    drift = _compute_scan_drift(recent_logs) if include_drift_delta else None
+
     generated_at = format_datetime(utcnow())
     scan_id = latest_log.scan_id if latest_log else None
     region = latest_log.region if latest_log else "N/A"
 
     if fmt == "json":
-        return JSONResponse(content={
+        payload: dict = {
             "brand_name": brand_name,
             "logo_url": validated_logo_url,
             "account_alias": resolved_account_alias,
             "generated_at": generated_at,
             "scan_id": scan_id,
             "region": region,
-            "total_findings": len(findings),
-            "total_monthly_cost": total_cost,
-            "total_monthly_savings": total_savings,
-            "severity_breakdown": severity_breakdown,
-            "findings": findings,
-        })
+        }
+        if include_executive_summary:
+            payload["total_findings"] = len(findings)
+            payload["total_monthly_cost"] = total_cost
+            payload["total_monthly_savings"] = total_savings
+            payload["severity_breakdown"] = severity_breakdown
+        if include_drift_delta and drift is not None:
+            payload["drift_delta"] = drift
+        payload["findings"] = findings
+        return JSONResponse(content=payload)
 
     if fmt == "markdown":
         lines = [
@@ -5268,9 +5277,30 @@ def export_audit_report(
         lines.extend([
             f"- **Scan ID:** `{scan_id or 'none'}`",
             f"- **Region:** `{region}`",
-            f"- **Total Findings:** {len(findings)}",
-            f"- **Total Monthly Cost:** ${total_cost:.2f}/mo",
-            f"- **Estimated Monthly Savings:** ${total_savings:.2f}/mo",
+        ])
+        if include_executive_summary:
+            sev_summary = ", ".join(f"{k}: {v}" for k, v in severity_breakdown.items())
+            lines.extend([
+                f"- **Total Findings:** {len(findings)}",
+                f"- **Total Monthly Cost:** ${total_cost:.2f}/mo",
+                f"- **Estimated Monthly Savings:** ${total_savings:.2f}/mo",
+                f"- **Severity Breakdown:** {sev_summary}",
+            ])
+        if include_drift_delta and drift is not None:
+            lines.extend(["", "## Scan-over-Scan Drift", ""])
+            if drift.get("has_comparison"):
+                waste_delta = float(drift.get("waste_delta") or 0.0)
+                delta_sign = "+" if waste_delta > 0 else ""
+                lines.extend([
+                    f"- **Previous Scan ID:** `{_md_cell(drift.get('previous_scan_id') or 'none')}`",
+                    f"- **New Findings:** +{drift.get('new_findings_count', 0)}",
+                    f"- **Resolved Findings:** -{drift.get('resolved_findings_count', 0)}",
+                    f"- **New Security Drift:** {drift.get('new_security_drift_count', 0)}",
+                    f"- **Monthly Waste Delta:** {delta_sign}${waste_delta:.2f}/mo",
+                ])
+            else:
+                lines.append("_At least two scans are required to compute scan-over-scan drift._")
+        lines.extend([
             "",
             "## Findings",
             "",
@@ -5301,6 +5331,39 @@ def export_audit_report(
         if validated_logo_url
         else ""
     )
+    executive_summary_html = ""
+    if include_executive_summary:
+        sev_items = " | ".join(
+            f"{esc(k.capitalize())}: {int(v)}" for k, v in severity_breakdown.items()
+        )
+        executive_summary_html = (
+            f"  <p><strong>Total Findings:</strong> {len(findings)} | "
+            f"<strong>Current Monthly Cost:</strong> ${total_cost:.2f}/mo | "
+            f"<strong>Estimated Monthly Savings:</strong> ${total_savings:.2f}/mo</p>\n"
+            f"  <p><strong>Severity Breakdown:</strong> {sev_items}</p>"
+        )
+    drift_section_html = ""
+    if include_drift_delta and drift is not None:
+        if drift.get("has_comparison"):
+            waste_delta = float(drift.get("waste_delta") or 0.0)
+            delta_sign = "+" if waste_delta > 0 else ""
+            drift_section_html = (
+                "  <section>\n"
+                "    <h2>Scan-over-Scan Drift</h2>\n"
+                f"    <p><strong>Previous Scan ID:</strong> <code>{esc(drift.get('previous_scan_id') or 'none')}</code> | "
+                f"<strong>New Findings:</strong> +{int(drift.get('new_findings_count') or 0)} | "
+                f"<strong>Resolved Findings:</strong> -{int(drift.get('resolved_findings_count') or 0)} | "
+                f"<strong>New Security Drift:</strong> {int(drift.get('new_security_drift_count') or 0)} | "
+                f"<strong>Monthly Waste Delta:</strong> {delta_sign}${waste_delta:.2f}/mo</p>\n"
+                "  </section>"
+            )
+        else:
+            drift_section_html = (
+                "  <section>\n"
+                "    <h2>Scan-over-Scan Drift</h2>\n"
+                "    <p>At least two scans are required to compute scan-over-scan drift.</p>\n"
+                "  </section>"
+            )
     rows_html = []
     for f in findings:
         rows_html.append(
@@ -5334,7 +5397,8 @@ def export_audit_report(
   {logo_html}
   <h1>{esc(brand_name)} — Cloud FinOps Audit Report</h1>
   <p><strong>Generated:</strong> {esc(generated_at)}{account_header} | <strong>Scan ID:</strong> <code>{esc(scan_id or 'none')}</code> | <strong>Region:</strong> {esc(region)}</p>
-  <p><strong>Total Findings:</strong> {len(findings)} | <strong>Current Monthly Cost:</strong> ${total_cost:.2f}/mo | <strong>Estimated Monthly Savings:</strong> ${total_savings:.2f}/mo</p>
+{executive_summary_html}
+{drift_section_html}
   <table>
     <thead>
       <tr>

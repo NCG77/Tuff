@@ -7,7 +7,7 @@ import { getAccessibleTabId } from "@/app/components/AccessibleTabs";
 import TabFilters from "@/app/components/TabFilters";
 import AccessibleDialog from "@/app/components/AccessibleDialog";
 import { useFocusTrap } from "@/app/components/useFocusTrap";
-import DataTable from "@/app/components/DataTable";
+import DataTable, { type DataTableSortState } from "@/app/components/DataTable";
 
 const CodeDrawer = dynamic(() => import("@/app/components/CodeDrawer"), {
   ssr: false,
@@ -21,7 +21,22 @@ const DriftDrawer = dynamic(() => import("@/app/components/DriftDrawer"), {
 import { useAuth } from "@/app/context/AuthContext";
 import { useLiveAnnouncer } from "@/app/context/LiveAnnouncerContext";
 import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
-import { formatCurrency } from "@/app/lib/format";
+import { downloadCsv } from "@/app/lib/csv";
+import {
+  buildFindingsQueryString,
+  cycleSortState,
+  deriveFindingService,
+  filterFindings,
+  FINDINGS_CSV_HEADERS,
+  findingsToCsvRows,
+  isCostFinding,
+  isSecurityFinding,
+  parseFindingsQueryParams,
+  sortFindings,
+  VALID_SEVERITIES,
+  type FindingsSeverityFilter,
+} from "@/app/lib/findingsQueue";
+import { formatCurrency, sumSavings } from "@/app/lib/format";
 import {
   getDevSessionKeys,
   getPreferredRegion,
@@ -80,40 +95,9 @@ interface FindingsPanelProps {
   }) => void;
 }
 
-const COST_TYPE_MARKERS = [
-  "ec2",
-  "volume",
-  "rds",
-  "scaling",
-  "vpc",
-  "nat",
-  "elastic ip",
-  "elastic_ip",
-  "snapshot",
-  "load balancer",
-  "load_balancer",
-  "log",
-  "log_group",
-  "sagemaker",
-  "bedrock",
-  "ai endpoint",
-  "ai_endpoint",
-];
-const SECURITY_TYPE_MARKERS = ["s3", "iam", "security group", "security_group"];
-
 function isSecurityGroupFinding(finding: Finding): boolean {
   const lower = finding.type.toLowerCase();
   return lower.includes("security group") || lower.includes("security_group");
-}
-
-function isCostFinding(finding: Finding): boolean {
-  const lower = finding.type.toLowerCase();
-  return COST_TYPE_MARKERS.some((t) => lower.includes(t));
-}
-
-function isSecurityFinding(finding: Finding): boolean {
-  const lower = finding.type.toLowerCase();
-  return SECURITY_TYPE_MARKERS.some((t) => lower.includes(t));
 }
 
 /** Human-readable description of what approving a finding will actually do. */
@@ -252,7 +236,30 @@ export default function FindingsPanel({
   const { announce } = useLiveAnnouncer();
   const filterTabsId = useId();
   const findingsPanelId = `${filterTabsId}-panel`;
-  const [regionFilter, setRegionFilter] = useState<string>("all");
+  const initialUrlState = useMemo(
+    () =>
+      typeof window !== "undefined"
+        ? parseFindingsQueryParams(window.location.search)
+        : null,
+    [],
+  );
+  const [regionFilter, setRegionFilter] = useState<string>(
+    () => initialUrlState?.region ?? "all",
+  );
+  const [searchQuery, setSearchQuery] = useState<string>(
+    () => initialUrlState?.search ?? "",
+  );
+  const [severityFilter, setSeverityFilter] = useState<FindingsSeverityFilter>(
+    () => initialUrlState?.severity ?? "all",
+  );
+  const [serviceFilter, setServiceFilter] = useState<string>(
+    () => initialUrlState?.service ?? "all",
+  );
+  const [sortState, setSortState] = useState<DataTableSortState | null>(
+    () => initialUrlState?.sort ?? null,
+  );
+  const [selectedUids, setSelectedUids] = useState<Set<string>>(() => new Set());
+  const selectAllCheckboxRef = useRef<HTMLInputElement | null>(null);
 
   // Feature entitlement gates (stay unlocked while entitlements are still loading)
   const canUseCloudTrailIam = entitlements?.cloudtrail_iam !== false;
@@ -603,7 +610,11 @@ export default function FindingsPanel({
   const [localFilterOverride, setLocalFilterOverride] = useState<{
     tab: DashboardTab;
     filter: "all" | "cost" | "security";
-  } | null>(null);
+  } | null>(() =>
+    initialUrlState?.tab
+      ? { tab: activeTab, filter: initialUrlState.tab }
+      : null,
+  );
   const effectiveTableFilter: "all" | "cost" | "security" =
     localFilterOverride && localFilterOverride.tab === activeTab
       ? localFilterOverride.filter
@@ -616,20 +627,141 @@ export default function FindingsPanel({
     [findings, dismissed],
   );
 
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const nextSearch = buildFindingsQueryString(window.location.search, {
+      search: searchQuery,
+      tab: effectiveTableFilter,
+      region: regionFilter,
+      severity: severityFilter,
+      service: serviceFilter,
+      sort: sortState,
+    });
+    if (nextSearch !== window.location.search) {
+      const nextUrl = `${window.location.pathname}${nextSearch}${window.location.hash}`;
+      window.history.replaceState(window.history.state, "", nextUrl);
+    }
+  }, [
+    searchQuery,
+    effectiveTableFilter,
+    regionFilter,
+    severityFilter,
+    serviceFilter,
+    sortState,
+  ]);
+
   const filteredFindings = useMemo(
     () =>
-      visibleFindings.filter((f) => {
-        if (regionFilter !== "all" && f.region !== regionFilter && f.region !== "global") return false;
-        if (effectiveTableFilter === "cost") return isCostFinding(f);
-        if (effectiveTableFilter === "security") return isSecurityFinding(f);
-        return true;
+      filterFindings(visibleFindings, {
+        search: searchQuery,
+        tab: effectiveTableFilter,
+        region: regionFilter,
+        severity: severityFilter,
+        service: serviceFilter,
       }),
-    [visibleFindings, regionFilter, effectiveTableFilter],
+    [
+      visibleFindings,
+      searchQuery,
+      effectiveTableFilter,
+      regionFilter,
+      severityFilter,
+      serviceFilter,
+    ],
   );
 
-  const availableRegions = useMemo(
-    () => Array.from(new Set(findings.map((f) => f.region).filter((r) => r && r !== "global"))),
-    [findings],
+  const sortedFilteredFindings = useMemo(
+    () => sortFindings(filteredFindings, sortState),
+    [filteredFindings, sortState],
+  );
+
+  const availableRegions = useMemo(() => {
+    const regions = new Set(findings.map((f) => f.region).filter((r) => r && r !== "global"));
+    if (regionFilter !== "all") regions.add(regionFilter);
+    return Array.from(regions).sort();
+  }, [findings, regionFilter]);
+
+  const availableServices = useMemo(() => {
+    const services = new Set(visibleFindings.map((f) => deriveFindingService(f.type)));
+    if (serviceFilter !== "all") services.add(serviceFilter);
+    return Array.from(services).sort();
+  }, [visibleFindings, serviceFilter]);
+
+  const activeSelectedFindings = useMemo(
+    () => sortedFilteredFindings.filter((f) => selectedUids.has(f.uid)),
+    [sortedFilteredFindings, selectedUids],
+  );
+
+  const activeSelectedUidSet = useMemo(
+    () => new Set(activeSelectedFindings.map((f) => f.uid)),
+    [activeSelectedFindings],
+  );
+
+  const selectedMonthlySavings = useMemo(
+    () => sumSavings(activeSelectedFindings),
+    [activeSelectedFindings],
+  );
+
+  const allVisibleSelected =
+    sortedFilteredFindings.length > 0 &&
+    activeSelectedFindings.length === sortedFilteredFindings.length;
+  const someVisibleSelected = activeSelectedFindings.length > 0 && !allVisibleSelected;
+
+  useEffect(() => {
+    if (selectAllCheckboxRef.current) {
+      selectAllCheckboxRef.current.indeterminate = someVisibleSelected;
+    }
+  }, [someVisibleSelected]);
+
+  const handleSortChange = useCallback((columnId: string) => {
+    setSortState((prev) => cycleSortState(prev, columnId));
+  }, []);
+
+  const toggleSelectAll = useCallback(() => {
+    if (allVisibleSelected) {
+      setSelectedUids(new Set());
+    } else {
+      setSelectedUids(new Set(sortedFilteredFindings.map((f) => f.uid)));
+    }
+  }, [allVisibleSelected, sortedFilteredFindings]);
+
+  const toggleSelectRow = useCallback(
+    (uid: string) => {
+      setSelectedUids(() => {
+        const next = new Set(activeSelectedUidSet);
+        if (next.has(uid)) {
+          next.delete(uid);
+        } else {
+          next.add(uid);
+        }
+        return next;
+      });
+    },
+    [activeSelectedUidSet],
+  );
+
+  const handleBulkDismiss = useCallback(() => {
+    const targets = activeSelectedFindings;
+    if (targets.length === 0) return;
+    for (const f of targets) {
+      onDismiss(f.uid, f);
+    }
+    setSelectedUids(new Set());
+    announce(`Dismissed ${targets.length} finding${targets.length === 1 ? "" : "s"}.`);
+  }, [activeSelectedFindings, onDismiss, announce]);
+
+  const handleExportCsv = useCallback(
+    (rowsToExport: Finding[], selectedOnly = false) => {
+      if (rowsToExport.length === 0) return;
+      const dateStr = new Date().toISOString().slice(0, 10);
+      const filename = selectedOnly
+        ? `tuff-findings-selected-${dateStr}.csv`
+        : `tuff-findings-${dateStr}.csv`;
+      downloadCsv(filename, FINDINGS_CSV_HEADERS, findingsToCsvRows(rowsToExport));
+      announce(
+        `Exported ${rowsToExport.length} ${selectedOnly ? "selected " : ""}finding${rowsToExport.length === 1 ? "" : "s"} to CSV.`,
+      );
+    },
+    [announce],
   );
 
   const costCount = visibleFindings.filter(isCostFinding).length;
@@ -666,21 +798,21 @@ export default function FindingsPanel({
         <div className={styles.findingsTopRow}>
           <h2>Cloud Resources Requiring Action</h2>
           <div className={styles.findingsControls}>
-            {availableRegions.length > 1 && (
-              <select
-                aria-label="Filter by region"
-                value={regionFilter}
-                onChange={(e) => setRegionFilter(e.target.value)}
-                className={styles.regionSelect}
-              >
-                <option value="all">All Regions</option>
-                {availableRegions.map((r) => (
-                  <option key={r} value={r}>
-                    {r}
-                  </option>
-                ))}
-              </select>
-            )}
+            <button
+              type="button"
+              onClick={() =>
+                handleExportCsv(
+                  activeSelectedFindings.length > 0
+                    ? activeSelectedFindings
+                    : sortedFilteredFindings,
+                  activeSelectedFindings.length > 0,
+                )
+              }
+              disabled={sortedFilteredFindings.length === 0}
+              className={styles.secondaryActionBtn}
+            >
+              Export CSV
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -714,6 +846,69 @@ export default function FindingsPanel({
               </button>
             )}
           </div>
+        </div>
+        <div className={styles.findingsFilterRow}>
+          <input
+            type="search"
+            aria-label="Search findings"
+            value={searchQuery}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              setSelectedUids(new Set());
+            }}
+            placeholder="Search ID, instance, type, region, severity, explanation…"
+            className={styles.findingsSearchInput}
+          />
+          <select
+            aria-label="Filter by severity"
+            value={severityFilter}
+            onChange={(e) => {
+              setSeverityFilter(e.target.value as FindingsSeverityFilter);
+              setSelectedUids(new Set());
+            }}
+            className={styles.regionSelect}
+          >
+            <option value="all">All Severities</option>
+            {VALID_SEVERITIES.map((sev) => (
+              <option key={sev} value={sev}>
+                {sev.charAt(0).toUpperCase() + sev.slice(1)}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="Filter by service"
+            value={serviceFilter}
+            onChange={(e) => {
+              setServiceFilter(e.target.value);
+              setSelectedUids(new Set());
+            }}
+            className={styles.regionSelect}
+          >
+            <option value="all">All Services</option>
+            {availableServices.map((svc) => (
+              <option key={svc} value={svc}>
+                {svc}
+              </option>
+            ))}
+          </select>
+          {(availableRegions.length > 1 || regionFilter !== "all") && (
+            <select
+              aria-label="Filter by region"
+              value={regionFilter}
+              onChange={(e) => {
+                setRegionFilter(e.target.value);
+                setSelectedUids(new Set());
+              }}
+              className={styles.regionSelect}
+            >
+              <option value="all">All Regions</option>
+              {availableRegions.map((r) => (
+                <option key={r} value={r}>
+                  {r}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
         {toolbarError && (
           <p role="alert" className={styles.awsError}>
@@ -776,6 +971,7 @@ export default function FindingsPanel({
         <TabFilters
           activeTab={effectiveTableFilter}
           setActiveTab={(next) => {
+            setSelectedUids(new Set());
             if (next === "all" || next === "cost" || next === "security") {
               setLocalFilterOverride({ tab: activeTab, filter: next });
             } else {
@@ -797,12 +993,53 @@ export default function FindingsPanel({
         ref={findingsListRef}
         tabIndex={-1}
       >
+      {activeSelectedFindings.length > 0 && (
+        <div
+          role="region"
+          aria-label="Bulk actions for selected findings"
+          className={styles.bulkActionBar}
+        >
+          <div className={styles.bulkActionSummary}>
+            <strong>
+              {activeSelectedFindings.length} selected
+            </strong>
+            <span className={styles.bulkActionSavings}>
+              Est. savings: {formatCurrency(selectedMonthlySavings)}/mo
+            </span>
+          </div>
+          <div className={styles.bulkActionButtons}>
+            <button
+              type="button"
+              onClick={handleBulkDismiss}
+              className={styles.bulkDismissBtn}
+            >
+              Dismiss Selected
+            </button>
+            <button
+              type="button"
+              onClick={() => handleExportCsv(activeSelectedFindings, true)}
+              className={styles.secondaryActionBtn}
+            >
+              Export Selected CSV
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedUids(new Set())}
+              className={styles.bulkClearBtn}
+            >
+              Clear Selection
+            </button>
+          </div>
+        </div>
+      )}
       <DataTable
         id="findings"
         caption="Cloud findings queue"
-        rows={filteredFindings}
+        rows={sortedFilteredFindings}
         getRowKey={(f) => f.uid}
         stickyHeader
+        sort={sortState}
+        onSortChange={handleSortChange}
         onRowClick={(f) => handleSelectFinding(f)}
         emptyState={
           findings.length === 0 ? (
@@ -820,14 +1057,42 @@ export default function FindingsPanel({
           table: `${styles.dataTable} ${styles.findingsTable}`,
           thead: styles.tableHead,
           th: styles.colLabel,
+          sortButton: styles.sortHeaderBtn,
+          sortIndicator: styles.sortHeaderIndicator,
           row: styles.findingRow,
           cell: styles.tableCell,
           rowHeader: styles.findingIdWrapper,
         }}
         columns={[
           {
+            id: "select",
+            header: (
+              <input
+                ref={selectAllCheckboxRef}
+                type="checkbox"
+                aria-label="Select all visible findings"
+                checked={allVisibleSelected}
+                onChange={toggleSelectAll}
+                className={styles.rowSelectCheckbox}
+              />
+            ),
+            headerClassName: styles.selectColHeader,
+            className: styles.selectColCell,
+            onCellClick: (e) => e.stopPropagation(),
+            renderCell: (f) => (
+              <input
+                type="checkbox"
+                aria-label={`Select ${f.id}`}
+                checked={activeSelectedUidSet.has(f.uid)}
+                onChange={() => toggleSelectRow(f.uid)}
+                className={styles.rowSelectCheckbox}
+              />
+            ),
+          },
+          {
             id: "resource-id",
             header: "Resource ID",
+            sortable: true,
             isRowHeader: true,
             renderCell: (f) => (
               <div className={styles.findingIdCell}>
@@ -847,29 +1112,34 @@ export default function FindingsPanel({
           {
             id: "type",
             header: "Type",
+            sortable: true,
             renderCell: (f) => <span className={styles.badge}>{f.type}</span>,
           },
           {
             id: "region",
             header: "Region",
+            sortable: true,
             className: styles.findingRegion,
             renderCell: (f) => f.region,
           },
           {
             id: "cost",
             header: "Cost",
+            sortable: true,
             className: styles.findingCost,
             renderCell: (f) => f.cur,
           },
           {
             id: "savings",
             header: "Savings",
+            sortable: true,
             className: styles.findingSave,
             renderCell: (f) => f.save,
           },
           {
             id: "cpu",
             header: "CPU",
+            sortable: true,
             className: styles.findingCpu,
             renderCell: (f) => f.cpu,
           },

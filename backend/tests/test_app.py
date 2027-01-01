@@ -2069,6 +2069,161 @@ class TestNotificationsGitHubAndAuditReports:
         assert "<script>" not in html_res.text
         assert "&lt;script&gt;alert(&quot;alias&quot;)&lt;/script&gt;" in html_res.text
 
+    def test_audit_report_honors_executive_summary_and_drift_delta_toggles(self, startup_api):
+        tc = startup_api["client"]
+        uid = startup_api["uid"]
+        SessionCls = startup_api["session_cls"]
+
+        with SessionCls() as db:
+            db.add(
+                InfrastructureLog(
+                    scan_id="scan-prev-1",
+                    user_id=uid,
+                    region="us-east-1",
+                    findings=[
+                        {
+                            "id": "i-resolved-1",
+                            "res_type": "ec2",
+                            "issue": "Idle EC2",
+                            "severity": "medium",
+                            "cost": 50.0,
+                            "save": 50.0,
+                        }
+                    ],
+                    findings_count=1,
+                    status="completed",
+                )
+            )
+            db.flush()
+            db.add(
+                InfrastructureLog(
+                    scan_id="scan-latest-2",
+                    user_id=uid,
+                    region="us-east-1",
+                    findings=[
+                        {
+                            "id": "sg-new-1",
+                            "res_type": "security_group",
+                            "issue": "Open Security Group",
+                            "severity": "critical",
+                            "cost": 0.0,
+                            "save": 0.0,
+                        },
+                        {
+                            "id": "i-new-2",
+                            "res_type": "ec2",
+                            "issue": "Over-provisioned EC2",
+                            "severity": "high",
+                            "cost": 200.0,
+                            "save": 120.0,
+                        },
+                    ],
+                    findings_count=2,
+                    status="completed",
+                )
+            )
+            db.commit()
+
+        # 1. Both toggles enabled (default / explicit true) across JSON, Markdown, HTML
+        json_both = tc.get(
+            "/api/reports/audit",
+            params={
+                "format": "json",
+                "include_executive_summary": "true",
+                "include_drift_delta": "true",
+            },
+        )
+        assert json_both.status_code == 200
+        jb = json_both.json()
+        assert jb["total_findings"] == 2
+        assert jb["total_monthly_cost"] == 200.0
+        assert jb["total_monthly_savings"] == 120.0
+        assert jb["severity_breakdown"]["critical"] == 1
+        assert jb["severity_breakdown"]["high"] == 1
+        assert jb["drift_delta"]["has_comparison"] is True
+        assert jb["drift_delta"]["previous_scan_id"] == "scan-prev-1"
+        assert jb["drift_delta"]["new_findings_count"] == 2
+        assert jb["drift_delta"]["resolved_findings_count"] == 1
+        assert jb["drift_delta"]["new_security_drift_count"] == 1
+        assert jb["drift_delta"]["waste_delta"] == 70.0
+
+        md_both = tc.get(
+            "/api/reports/audit",
+            params={
+                "format": "markdown",
+                "include_executive_summary": "true",
+                "include_drift_delta": "true",
+            },
+        )
+        assert md_both.status_code == 200
+        assert "**Total Findings:** 2" in md_both.text
+        assert "**Estimated Monthly Savings:** $120.00/mo" in md_both.text
+        assert "## Scan-over-Scan Drift" in md_both.text
+        assert "**Previous Scan ID:** `scan-prev-1`" in md_both.text
+        assert "**Monthly Waste Delta:** +$70.00/mo" in md_both.text
+
+        html_both = tc.get(
+            "/api/reports/audit",
+            params={
+                "format": "html",
+                "include_executive_summary": "true",
+                "include_drift_delta": "true",
+            },
+        )
+        assert html_both.status_code == 200
+        assert html_both.headers["content-security-policy"] == "default-src 'none'; style-src 'unsafe-inline'"
+        assert "<strong>Total Findings:</strong> 2" in html_both.text
+        assert "<h2>Scan-over-Scan Drift</h2>" in html_both.text
+        assert "<code>scan-prev-1</code>" in html_both.text
+        assert "+$70.00/mo" in html_both.text
+
+        # 2. Both toggles disabled across JSON, Markdown, HTML
+        json_none = tc.get(
+            "/api/reports/audit",
+            params={
+                "format": "json",
+                "include_executive_summary": "false",
+                "include_drift_delta": "false",
+            },
+        )
+        assert json_none.status_code == 200
+        jn = json_none.json()
+        assert "total_findings" not in jn
+        assert "total_monthly_cost" not in jn
+        assert "total_monthly_savings" not in jn
+        assert "severity_breakdown" not in jn
+        assert "drift_delta" not in jn
+        assert len(jn["findings"]) == 2
+
+        md_none = tc.get(
+            "/api/reports/audit",
+            params={
+                "format": "markdown",
+                "include_executive_summary": "false",
+                "include_drift_delta": "false",
+            },
+        )
+        assert md_none.status_code == 200
+        assert "**Total Findings:**" not in md_none.text
+        assert "**Estimated Monthly Savings:**" not in md_none.text
+        assert "Scan-over-Scan Drift" not in md_none.text
+        assert "## Findings" in md_none.text
+
+        html_none = tc.get(
+            "/api/reports/audit",
+            params={
+                "format": "html",
+                "include_executive_summary": "false",
+                "include_drift_delta": "false",
+            },
+        )
+        assert html_none.status_code == 200
+        assert html_none.headers["content-security-policy"] == "default-src 'none'; style-src 'unsafe-inline'"
+        assert "Total Findings:" not in html_none.text
+        assert "Estimated Monthly Savings:" not in html_none.text
+        assert "Scan-over-Scan Drift" not in html_none.text
+        assert "sg-new-1" in html_none.text
+
 
 def test_scheduled_scan_requires_paid_role_and_uses_no_ai(isolated_api):
     from scheduled_scan import run_scheduled_scan
