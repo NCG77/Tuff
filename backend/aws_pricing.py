@@ -16,8 +16,8 @@ import logging
 import os
 import threading
 import time
-from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -151,7 +151,7 @@ _REGION_TO_LOCATION: dict[str, str] = {
 }
 
 # (service, region, sku_key) -> (hourly_usd, monthly_usd, expires_monotonic)
-_memory_cache: dict[tuple[str, str, str], tuple[Optional[float], Optional[float], float]] = {}
+_memory_cache: dict[tuple[str, str, str], tuple[float | None, float | None, float]] = {}
 _cache_lock = threading.Lock()
 
 
@@ -161,7 +161,7 @@ def clear_memory_cache() -> None:
         _memory_cache.clear()
 
 
-def _normalize_region(region: Optional[str]) -> str:
+def _normalize_region(region: str | None) -> str:
     return (region or "us-east-1").strip().lower() or "us-east-1"
 
 
@@ -170,18 +170,18 @@ def get_region_multiplier(region: str) -> float:
     return _REGION_MULTIPLIERS.get(_normalize_region(region), 1.0)
 
 
-def get_pricing_location(region: str) -> Optional[str]:
+def get_pricing_location(region: str) -> str | None:
     """Map an AWS region code to the Pricing API ``location`` display string."""
     return _REGION_TO_LOCATION.get(_normalize_region(region))
 
 
 def _utcnow_naive() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 def _get_cached_memory(
     service: str, region: str, sku_key: str
-) -> Optional[tuple[Optional[float], Optional[float]]]:
+) -> tuple[float | None, float | None] | None:
     key = (service, region, sku_key)
     now_mono = time.monotonic()
     with _cache_lock:
@@ -199,12 +199,16 @@ def _set_cached_memory(
     service: str,
     region: str,
     sku_key: str,
-    hourly_usd: Optional[float],
-    monthly_usd: Optional[float],
+    hourly_usd: float | None,
+    monthly_usd: float | None,
 ) -> None:
     key = (service, region, sku_key)
     with _cache_lock:
-        _memory_cache[key] = (hourly_usd, monthly_usd, time.monotonic() + CACHE_TTL_SECONDS)
+        _memory_cache[key] = (
+            hourly_usd,
+            monthly_usd,
+            time.monotonic() + CACHE_TTL_SECONDS,
+        )
 
 
 def _load_price_cache_model() -> Any:
@@ -219,7 +223,7 @@ def _load_price_cache_model() -> Any:
 
 def _get_cached_db(
     db: Any, service: str, region: str, sku_key: str
-) -> Optional[tuple[Optional[float], Optional[float]]]:
+) -> tuple[float | None, float | None] | None:
     if db is None:
         return None
     model = _load_price_cache_model()
@@ -239,12 +243,14 @@ def _get_cached_db(
             return None
         fetched = row.fetched_at
         if fetched.tzinfo is not None:
-            fetched = fetched.astimezone(timezone.utc).replace(tzinfo=None)
+            fetched = fetched.astimezone(UTC).replace(tzinfo=None)
         if (_utcnow_naive() - fetched) > timedelta(days=CACHE_TTL_DAYS):
             return None
         return row.hourly_usd, row.monthly_usd
     except Exception as exc:
-        logger.debug("aws_price_cache read skipped (%s/%s/%s): %s", service, region, sku_key, exc)
+        logger.debug(
+            "aws_price_cache read skipped (%s/%s/%s): %s", service, region, sku_key, exc
+        )
         return None
 
 
@@ -253,8 +259,8 @@ def _set_cached_db(
     service: str,
     region: str,
     sku_key: str,
-    hourly_usd: Optional[float],
-    monthly_usd: Optional[float],
+    hourly_usd: float | None,
+    monthly_usd: float | None,
 ) -> None:
     if db is None:
         return
@@ -288,14 +294,20 @@ def _set_cached_db(
             row.fetched_at = now
         db.commit()
     except Exception as exc:
-        logger.debug("aws_price_cache write skipped (%s/%s/%s): %s", service, region, sku_key, exc)
+        logger.debug(
+            "aws_price_cache write skipped (%s/%s/%s): %s",
+            service,
+            region,
+            sku_key,
+            exc,
+        )
         try:
             db.rollback()
         except Exception:
             pass
 
 
-def _extract_usd_from_price_list(price_list: list) -> Optional[float]:
+def _extract_usd_from_price_list(price_list: list) -> float | None:
     """Extract the first positive OnDemand USD unit price from Pricing API output."""
     for raw_item in price_list or []:
         try:
@@ -336,11 +348,17 @@ def _get_pricing_client(pricing_client: Any = None) -> Any:
     import boto3
     from botocore.config import Config
 
-    cfg = Config(connect_timeout=5, read_timeout=10, retries={"max_attempts": 1, "mode": "standard"})
+    cfg = Config(
+        connect_timeout=5,
+        read_timeout=10,
+        retries={"max_attempts": 1, "mode": "standard"},
+    )
     return boto3.client("pricing", region_name="us-east-1", config=cfg)
 
 
-def _fetch_ec2_hourly_live(instance_type: str, region: str, pricing_client: Any = None) -> Optional[float]:
+def _fetch_ec2_hourly_live(
+    instance_type: str, region: str, pricing_client: Any = None
+) -> float | None:
     location = get_pricing_location(region)
     if not location:
         return None
@@ -360,7 +378,9 @@ def _fetch_ec2_hourly_live(instance_type: str, region: str, pricing_client: Any 
         )
         return _extract_usd_from_price_list(resp.get("PriceList", []))
     except Exception as exc:
-        logger.debug("Live EC2 pricing lookup failed for %s/%s: %s", instance_type, region, exc)
+        logger.debug(
+            "Live EC2 pricing lookup failed for %s/%s: %s", instance_type, region, exc
+        )
         return None
 
 
@@ -369,7 +389,7 @@ def _fetch_rds_hourly_live(
     region: str,
     multi_az: bool = False,
     pricing_client: Any = None,
-) -> Optional[float]:
+) -> float | None:
     location = get_pricing_location(region)
     if not location:
         return None
@@ -380,10 +400,22 @@ def _fetch_rds_hourly_live(
             ServiceCode="AmazonRDS",
             MaxResults=5,
             Filters=[
-                {"Type": "TERM_MATCH", "Field": "instanceType", "Value": instance_class},
+                {
+                    "Type": "TERM_MATCH",
+                    "Field": "instanceType",
+                    "Value": instance_class,
+                },
                 {"Type": "TERM_MATCH", "Field": "location", "Value": location},
-                {"Type": "TERM_MATCH", "Field": "deploymentOption", "Value": deployment},
-                {"Type": "TERM_MATCH", "Field": "databaseEngine", "Value": "PostgreSQL"},
+                {
+                    "Type": "TERM_MATCH",
+                    "Field": "deploymentOption",
+                    "Value": deployment,
+                },
+                {
+                    "Type": "TERM_MATCH",
+                    "Field": "databaseEngine",
+                    "Value": "PostgreSQL",
+                },
             ],
         )
         return _extract_usd_from_price_list(resp.get("PriceList", []))
@@ -400,7 +432,7 @@ def _fetch_rds_hourly_live(
 
 def _fetch_ebs_monthly_per_gb_live(
     volume_type: str, region: str, pricing_client: Any = None
-) -> Optional[float]:
+) -> float | None:
     location = get_pricing_location(region)
     if not location:
         return None
@@ -417,7 +449,9 @@ def _fetch_ebs_monthly_per_gb_live(
         )
         return _extract_usd_from_price_list(resp.get("PriceList", []))
     except Exception as exc:
-        logger.debug("Live EBS pricing lookup failed for %s/%s: %s", volume_type, region, exc)
+        logger.debug(
+            "Live EBS pricing lookup failed for %s/%s: %s", volume_type, region, exc
+        )
         return None
 
 
@@ -519,7 +553,9 @@ def get_ebs_monthly_per_gb(
         return db_cached[1]
 
     if _live_pricing_enabled(pricing_client):
-        live = _fetch_ebs_monthly_per_gb_live(vtype, norm_region, pricing_client=pricing_client)
+        live = _fetch_ebs_monthly_per_gb_live(
+            vtype, norm_region, pricing_client=pricing_client
+        )
         if live is not None:
             monthly = round(live, 6)
             _set_cached_memory(service, norm_region, sku_key, None, monthly)
@@ -534,7 +570,9 @@ def get_ec2_monthly_usd(
     instance_type: str, region: str = "us-east-1", db: Any = None
 ) -> float:
     """Convenience helper returning monthly USD for an EC2 instance."""
-    return round(get_ec2_hourly_usd(instance_type, region=region, db=db) * HOURS_PER_MONTH, 2)
+    return round(
+        get_ec2_hourly_usd(instance_type, region=region, db=db) * HOURS_PER_MONTH, 2
+    )
 
 
 def get_rds_monthly_usd(

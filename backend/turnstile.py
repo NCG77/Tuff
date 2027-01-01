@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Optional
 
 import httpx
 
@@ -29,7 +28,7 @@ def turnstile_configured() -> bool:
     return bool(_secret_key())
 
 
-def verify_turnstile_token(token: str, remote_ip: Optional[str] = None) -> bool:
+def verify_turnstile_token(token: str, remote_ip: str | None = None) -> bool:
     """Verify a Cloudflare Turnstile token against siteverify.
 
     - Returns ``True`` without a network call only when unconfigured outside
@@ -41,7 +40,9 @@ def verify_turnstile_token(token: str, remote_ip: Optional[str] = None) -> bool:
     if not secret:
         if _is_non_prod():
             return True
-        logger.error("TURNSTILE_SECRET_KEY is not configured in production; failing closed.")
+        logger.error(
+            "TURNSTILE_SECRET_KEY is not configured in production; failing closed."
+        )
         return False
 
     cleaned_token = (token or "").strip()
@@ -66,7 +67,10 @@ def verify_turnstile_token(token: str, remote_ip: Optional[str] = None) -> bool:
         return False
 
     if response.status_code != 200:
-        logger.warning("Turnstile siteverify returned HTTP %d; denying token.", response.status_code)
+        logger.warning(
+            "Turnstile siteverify returned HTTP %d; denying token.",
+            response.status_code,
+        )
         return False
 
     try:

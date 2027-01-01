@@ -17,9 +17,9 @@ import argparse
 import json
 import os
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from typing import Sequence
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import inspect, text
 
@@ -49,7 +49,7 @@ DEFAULT_RULES: tuple[RetentionRule, ...] = (
 
 
 def _utcnow_naive() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 def prune_retention(
@@ -89,7 +89,9 @@ def prune_retention(
                 delete_stmt = text(
                     f"DELETE FROM {rule.table} WHERE {rule.column} < :cutoff"
                 )
-                deleted = int(conn.execute(delete_stmt, {"cutoff": cutoff}).rowcount or 0)
+                deleted = int(
+                    conn.execute(delete_stmt, {"cutoff": cutoff}).rowcount or 0
+                )
 
             results[rule.table] = {
                 "skipped": False,

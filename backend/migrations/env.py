@@ -7,9 +7,9 @@ deployments) and falls back to ``DATABASE_URL``. Works with both
 
 from __future__ import annotations
 
-from logging.config import fileConfig
 import os
 import sys
+from logging.config import fileConfig
 
 from alembic import context
 from dotenv import load_dotenv

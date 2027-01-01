@@ -20,27 +20,37 @@ if _BACKEND_DIR not in sys.path:
 
 import security
 from security import (
+    CredentialDecryptionError,
+    SlidingWindowLimiter,
     _token_cache_get,
     _token_cache_put,
     decrypt_credential,
     is_trusted_sns_url,
-    SlidingWindowLimiter,
     validate_startup_security,
     verify_mcp_bearer_token,
     verify_razorpay_webhook_signature,
 )
 
 
-@pytest.mark.parametrize("error, expected", [
-    (security.TransportError("offline"), 503),
-    (ValueError("expired"), 401),
-])
+@pytest.mark.parametrize(
+    "error, expected",
+    [
+        (security.TransportError("offline"), 503),
+        (ValueError("expired"), 401),
+    ],
+)
 def test_firebase_verification_failure_status(error, expected, monkeypatch):
     monkeypatch.setattr(security, "FIREBASE_PROJECT_ID", "test-project")
     monkeypatch.setattr(security, "_firebase_admin_ready", True)
-    credentials = security.HTTPAuthorizationCredentials(scheme="Bearer", credentials="test-failure")
+    credentials = security.HTTPAuthorizationCredentials(
+        scheme="Bearer", credentials="test-failure"
+    )
     with (
-        patch.object(security.firebase_auth, "verify_id_token", side_effect=RuntimeError("no ADC")),
+        patch.object(
+            security.firebase_auth,
+            "verify_id_token",
+            side_effect=RuntimeError("no ADC"),
+        ),
         patch.object(security, "_verify_with_google_certs", side_effect=error),
         pytest.raises(security.HTTPException) as rejected,
     ):
@@ -76,17 +86,20 @@ class TestCredentialDecryption:
             assert decrypted == secret_plaintext
 
     def test_decrypt_empty_credential_raises(self):
-        with pytest.raises(Exception):
+        with pytest.raises(CredentialDecryptionError):
             decrypt_credential("", "aws_access_key")
 
     def test_decrypt_missing_encryption_key_raises(self):
         with patch.object(security, "ENCRYPTION_KEY", None):
-            with pytest.raises(Exception):
+            with pytest.raises(CredentialDecryptionError):
                 decrypt_credential("v2.aXY=.Y2lwaGVy", "aws_access_key")
 
     def test_decrypt_valid_v3_credential(self, monkeypatch):
-        monkeypatch.setenv("TUFF_SECRET_ENCRYPTION_KEY", "master-v3-key-for-security-test")
+        monkeypatch.setenv(
+            "TUFF_SECRET_ENCRYPTION_KEY", "master-v3-key-for-security-test"
+        )
         import crypto
+
         enc = crypto.encrypt_secret("AKIAV3SECRET12345678")
         assert decrypt_credential(enc, "aws_access_key") == "AKIAV3SECRET12345678"
 
@@ -97,7 +110,7 @@ class TestCredentialDecryption:
 
     def test_decrypt_plaintext_in_production_raises(self):
         with patch.object(security, "IS_PRODUCTION", True):
-            with pytest.raises(Exception):
+            with pytest.raises(CredentialDecryptionError):
                 decrypt_credential("AKIA_RAW_KEY_PLAINTEXT", "aws_access_key")
 
 
@@ -159,19 +172,40 @@ class TestSNSValidation:
     """Test AWS SNS HTTPS signing-cert URL trust verification."""
 
     def test_trusted_sns_urls(self):
-        assert is_trusted_sns_url("https://sns.us-east-1.amazonaws.com/SimpleNotificationService-xyz.pem") is True
-        assert is_trusted_sns_url("https://sns.eu-west-1.amazonaws.com.cn/test.pem") is True
+        assert (
+            is_trusted_sns_url(
+                "https://sns.us-east-1.amazonaws.com/SimpleNotificationService-xyz.pem"
+            )
+            is True
+        )
+        assert (
+            is_trusted_sns_url("https://sns.eu-west-1.amazonaws.com.cn/test.pem")
+            is True
+        )
 
     def test_untrusted_sns_urls(self):
         # Non-https
-        assert is_trusted_sns_url("http://sns.us-east-1.amazonaws.com/test.pem") is False
+        assert (
+            is_trusted_sns_url("http://sns.us-east-1.amazonaws.com/test.pem") is False
+        )
         # Missing .pem suffix
         assert is_trusted_sns_url("https://sns.us-east-1.amazonaws.com/test") is False
         # Userinfo / non-443 port
-        assert is_trusted_sns_url("https://user@sns.us-east-1.amazonaws.com/test.pem") is False
-        assert is_trusted_sns_url("https://sns.us-east-1.amazonaws.com:8443/test.pem") is False
+        assert (
+            is_trusted_sns_url("https://user@sns.us-east-1.amazonaws.com/test.pem")
+            is False
+        )
+        assert (
+            is_trusted_sns_url("https://sns.us-east-1.amazonaws.com:8443/test.pem")
+            is False
+        )
         # Spoofed domain
-        assert is_trusted_sns_url("https://sns.us-east-1.amazonaws.com.attacker.com/test.pem") is False
+        assert (
+            is_trusted_sns_url(
+                "https://sns.us-east-1.amazonaws.com.attacker.com/test.pem"
+            )
+            is False
+        )
         assert is_trusted_sns_url("https://evil.com") is False
         assert is_trusted_sns_url("") is False
 
@@ -208,7 +242,9 @@ class TestPaymentWebhookSignatures:
         expected = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
 
         assert verify_razorpay_webhook_signature(payload, expected, secret) is True
-        assert verify_razorpay_webhook_signature(payload, expected.upper(), secret) is True
+        assert (
+            verify_razorpay_webhook_signature(payload, expected.upper(), secret) is True
+        )
         assert verify_razorpay_webhook_signature(payload, "deadbeef", secret) is False
         assert verify_razorpay_webhook_signature(payload, "", secret) is False
 
@@ -217,51 +253,75 @@ class TestStartupSecurityAndMCPAuth:
     """Test fail-closed startup validation and MCP Bearer token verification."""
 
     def test_validate_startup_security_noop_in_development(self):
-        with patch.object(security, "IS_PRODUCTION", False), \
-             patch.object(security, "FIREBASE_PROJECT_ID", ""):
+        with (
+            patch.object(security, "IS_PRODUCTION", False),
+            patch.object(security, "FIREBASE_PROJECT_ID", ""),
+        ):
             validate_startup_security()
 
     def test_validate_startup_security_rejects_missing_firebase_in_prod(self):
-        with patch.object(security, "IS_PRODUCTION", True), \
-             patch.object(security, "FIREBASE_PROJECT_ID", "your_project_id"):
+        with (
+            patch.object(security, "IS_PRODUCTION", True),
+            patch.object(security, "FIREBASE_PROJECT_ID", "your_project_id"),
+        ):
             with pytest.raises(RuntimeError, match="FIREBASE_PROJECT_ID"):
                 validate_startup_security()
 
     def test_validate_startup_security_rejects_sqlite_in_prod(self, monkeypatch):
         monkeypatch.setenv("DATABASE_URL", "sqlite:///./tuff_local.db")
-        with patch.object(security, "IS_PRODUCTION", True), \
-             patch.object(security, "FIREBASE_PROJECT_ID", "tuff-prod-app"):
+        with (
+            patch.object(security, "IS_PRODUCTION", True),
+            patch.object(security, "FIREBASE_PROJECT_ID", "tuff-prod-app"),
+        ):
             with pytest.raises(RuntimeError, match="DATABASE_URL"):
                 validate_startup_security()
 
-    def test_validate_startup_security_passes_in_prod_when_configured(self, monkeypatch):
-        monkeypatch.setenv("DATABASE_URL", "postgresql://user:pass@ep-1.neon.tech/db?sslmode=require")
+    def test_validate_startup_security_passes_in_prod_when_configured(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv(
+            "DATABASE_URL", "postgresql://user:pass@ep-1.neon.tech/db?sslmode=require"
+        )
         monkeypatch.setenv("FRONTEND_URL", "https://app.tuff.example.com")
         monkeypatch.delenv("RAZORPAY_KEY_ID", raising=False)
         monkeypatch.delenv("RAZORPAY_KEY_SECRET", raising=False)
         monkeypatch.delenv("PAYPAL_CLIENT_ID", raising=False)
         monkeypatch.delenv("PAYPAL_CLIENT_SECRET", raising=False)
         monkeypatch.delenv("PAYPAL_WEBHOOK_ID", raising=False)
-        with patch.object(security, "IS_PRODUCTION", True), \
-             patch.object(security, "FIREBASE_PROJECT_ID", "tuff-prod-app"):
+        with (
+            patch.object(security, "IS_PRODUCTION", True),
+            patch.object(security, "FIREBASE_PROJECT_ID", "tuff-prod-app"),
+        ):
             validate_startup_security()
 
     @pytest.mark.parametrize("frontend_url", ["", "*", "http://app.example.com"])
-    def test_validate_startup_security_rejects_bad_frontend_url_in_prod(self, frontend_url, monkeypatch):
-        monkeypatch.setenv("DATABASE_URL", "postgresql://user:pass@ep-1.neon.tech/db?sslmode=require")
+    def test_validate_startup_security_rejects_bad_frontend_url_in_prod(
+        self, frontend_url, monkeypatch
+    ):
+        monkeypatch.setenv(
+            "DATABASE_URL", "postgresql://user:pass@ep-1.neon.tech/db?sslmode=require"
+        )
         monkeypatch.setenv("FRONTEND_URL", frontend_url)
-        with patch.object(security, "IS_PRODUCTION", True), \
-             patch.object(security, "FIREBASE_PROJECT_ID", "tuff-prod-app"):
+        with (
+            patch.object(security, "IS_PRODUCTION", True),
+            patch.object(security, "FIREBASE_PROJECT_ID", "tuff-prod-app"),
+        ):
             with pytest.raises(RuntimeError, match="FRONTEND_URL"):
                 validate_startup_security()
 
-    def test_validate_startup_security_rejects_partial_payment_creds_in_prod(self, monkeypatch):
-        monkeypatch.setenv("DATABASE_URL", "postgresql://user:pass@ep-1.neon.tech/db?sslmode=require")
+    def test_validate_startup_security_rejects_partial_payment_creds_in_prod(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv(
+            "DATABASE_URL", "postgresql://user:pass@ep-1.neon.tech/db?sslmode=require"
+        )
         monkeypatch.setenv("FRONTEND_URL", "https://app.tuff.example.com")
         monkeypatch.setenv("RAZORPAY_KEY_ID", "rzp_live_1234567890")
         monkeypatch.delenv("RAZORPAY_KEY_SECRET", raising=False)
-        with patch.object(security, "IS_PRODUCTION", True), \
-             patch.object(security, "FIREBASE_PROJECT_ID", "tuff-prod-app"):
+        with (
+            patch.object(security, "IS_PRODUCTION", True),
+            patch.object(security, "FIREBASE_PROJECT_ID", "tuff-prod-app"),
+        ):
             with pytest.raises(RuntimeError, match="Razorpay"):
                 validate_startup_security()
 
@@ -269,12 +329,16 @@ class TestStartupSecurityAndMCPAuth:
         monkeypatch.setenv("PAYPAL_CLIENT_ID", "pp-id")
         monkeypatch.delenv("PAYPAL_CLIENT_SECRET", raising=False)
         monkeypatch.delenv("PAYPAL_WEBHOOK_ID", raising=False)
-        with patch.object(security, "IS_PRODUCTION", True), \
-             patch.object(security, "FIREBASE_PROJECT_ID", "tuff-prod-app"):
+        with (
+            patch.object(security, "IS_PRODUCTION", True),
+            patch.object(security, "FIREBASE_PROJECT_ID", "tuff-prod-app"),
+        ):
             with pytest.raises(RuntimeError, match="PayPal"):
                 validate_startup_security()
 
-    def test_validate_startup_security_rejects_client_exposed_razorpay_secrets(self, monkeypatch):
+    def test_validate_startup_security_rejects_client_exposed_razorpay_secrets(
+        self, monkeypatch
+    ):
         monkeypatch.setenv("NEXT_PUBLIC_RAZORPAY_KEY_SECRET", "super-secret")
         with pytest.raises(RuntimeError, match="NEXT_PUBLIC_RAZORPAY_KEY_SECRET"):
             validate_startup_security()
@@ -315,8 +379,12 @@ class TestStartupSecurityAndMCPAuth:
 
     def test_verify_mcp_bearer_token_falls_back_to_firebase(self, monkeypatch):
         monkeypatch.setenv("TUFF_MCP_BEARER_TOKEN", "")
-        with patch.object(security, "FIREBASE_PROJECT_ID", "tuff-proj"), \
-             patch.object(security, "_verify_firebase_token", return_value={"uid": "fb-uid-1"}) as mock_verify:
+        with (
+            patch.object(security, "FIREBASE_PROJECT_ID", "tuff-proj"),
+            patch.object(
+                security, "_verify_firebase_token", return_value={"uid": "fb-uid-1"}
+            ) as mock_verify,
+        ):
             claims = verify_mcp_bearer_token("Bearer firebase.jwt.token")
         assert claims["uid"] == "fb-uid-1"
         mock_verify.assert_called_once_with("firebase.jwt.token")

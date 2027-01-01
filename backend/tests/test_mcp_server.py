@@ -17,8 +17,10 @@ _BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _BACKEND_DIR not in sys.path:
     sys.path.insert(0, _BACKEND_DIR)
 
-from aws_engine import AWSEngine
+from datetime import UTC
+
 import mcp_server
+from aws_engine import AWSEngine
 from mcp_server import (
     BearerAuthMiddleware,
     _current_tenant_id,
@@ -142,7 +144,9 @@ class TestMCPServerRegistrations:
             "tuff_remediate_resource",
         ]
         for expected in expected_tools:
-            assert expected in tool_names, f"Tool {expected} not registered in MCP server"
+            assert expected in tool_names, (
+                f"Tool {expected} not registered in MCP server"
+            )
 
     def test_zero_raw_aws_key_parameters_on_all_tools(self):
         tools = asyncio.run(mcp.list_tools())
@@ -168,7 +172,9 @@ class TestMCPServerRegistrations:
             ann = tools[name].annotations
             assert ann is not None, f"{name} missing ToolAnnotations"
             assert ann.read_only_hint is True, f"{name} should have readOnlyHint=True"
-            assert ann.destructive_hint is False, f"{name} should have destructiveHint=False"
+            assert ann.destructive_hint is False, (
+                f"{name} should have destructiveHint=False"
+            )
 
         remed_ann = tools["tuff_remediate_resource"].annotations
         assert remed_ann is not None
@@ -179,7 +185,9 @@ class TestMCPServerRegistrations:
         tools = asyncio.run(mcp.list_tools())
         serialized = json.dumps([t.model_dump(exclude_none=True) for t in tools])
         estimated_tokens = len(serialized) / 4.0
-        assert estimated_tokens < 3000, f"Tool schemas too large: ~{estimated_tokens:.0f} tokens"
+        assert estimated_tokens < 3000, (
+            f"Tool schemas too large: ~{estimated_tokens:.0f} tokens"
+        )
 
     def test_resources_registered(self):
         resources = asyncio.run(mcp.list_resources())
@@ -198,20 +206,37 @@ class TestMCPToolsInvocation:
 
     @patch("mcp_server._resolve_aws_engine")
     @patch("mcp_server.SessionLocal")
-    def test_tuff_audit_aws_success_and_metrics(self, mock_session_local, mock_resolve_engine):
+    def test_tuff_audit_aws_success_and_metrics(
+        self, mock_session_local, mock_resolve_engine
+    ):
         mock_engine = MagicMock()
         mock_resolve_engine.return_value = mock_engine
 
         mock_engine.scan_zombie_ec2.return_value = [
-            {"resource_id": "i-1", "issue": "Idle Instance", "severity": "medium", "estimated_monthly_savings": 50.0}
+            {
+                "resource_id": "i-1",
+                "issue": "Idle Instance",
+                "severity": "medium",
+                "estimated_monthly_savings": 50.0,
+            }
         ]
         mock_engine.scan_stopped_ec2.return_value = []
         mock_engine.scan_scaling_candidates.return_value = []
         mock_engine.scan_zombie_ebs.return_value = [
-            {"resource_id": "vol-1", "issue": "Unattached Volume", "severity": "high", "estimated_monthly_savings": 20.0}
+            {
+                "resource_id": "vol-1",
+                "issue": "Unattached Volume",
+                "severity": "high",
+                "estimated_monthly_savings": 20.0,
+            }
         ]
         mock_engine.scan_public_s3.return_value = [
-            {"resource_id": "bucket-1", "issue": "Public Access Block Disabled", "severity": "critical", "estimated_monthly_savings": 0.0}
+            {
+                "resource_id": "bucket-1",
+                "issue": "Public Access Block Disabled",
+                "severity": "critical",
+                "estimated_monthly_savings": 0.0,
+            }
         ]
         mock_engine.scan_rds.return_value = []
         mock_engine.scan_vpc.return_value = []
@@ -243,7 +268,9 @@ class TestMCPToolsInvocation:
         mock_engine = MagicMock()
         mock_resolve_engine.return_value = mock_engine
 
-        mock_engine.scan_zombie_ec2.return_value = [{"resource_id": "i-1", "issue": "Idle"}]
+        mock_engine.scan_zombie_ec2.return_value = [
+            {"resource_id": "i-1", "issue": "Idle"}
+        ]
         mock_engine.scan_stopped_ec2.return_value = []
         mock_engine.scan_scaling_candidates.return_value = []
 
@@ -319,7 +346,9 @@ class TestMCPToolsInvocation:
         mock_engine.scan_open_security_groups.return_value = [sg_finding]
         mock_engine.scan_idle_ai_endpoints.return_value = [ai_finding]
 
-        res_all = tuff_audit_aws(region="us-east-1", services="all", include_global=True)
+        res_all = tuff_audit_aws(
+            region="us-east-1", services="all", include_global=True
+        )
         assert res_all["total_findings"] == 2
         for name in scanner_names:
             getattr(mock_engine, name).assert_called_once()
@@ -329,7 +358,12 @@ class TestMCPToolsInvocation:
         mock_engine = MagicMock()
         mock_resolve_engine.return_value = mock_engine
 
-        dup = {"resource_id": "i-dup", "issue": "Duplicate Issue", "severity": "low", "estimated_monthly_savings": 10.0}
+        dup = {
+            "resource_id": "i-dup",
+            "issue": "Duplicate Issue",
+            "severity": "low",
+            "estimated_monthly_savings": 10.0,
+        }
         mock_engine.scan_zombie_ec2.return_value = [dup, dup]
         mock_engine.scan_stopped_ec2.return_value = []
         mock_engine.scan_scaling_candidates.return_value = []
@@ -348,7 +382,9 @@ class TestMCPToolsInvocation:
         assert result["estimated_monthly_savings_usd"] == 10.0
 
     @patch("mcp_server._resolve_aws_engine")
-    def test_tuff_audit_aws_handles_scan_exception_gracefully(self, mock_resolve_engine):
+    def test_tuff_audit_aws_handles_scan_exception_gracefully(
+        self, mock_resolve_engine
+    ):
         mock_resolve_engine.side_effect = RuntimeError(
             "AWS Authentication Failure AKIAIOSFODNN7EXAMPLE secret=supersecret"
         )
@@ -404,8 +440,13 @@ class TestMCPToolsInvocation:
         mock_engine.scan_idle_load_balancers.return_value = []
         mock_engine.scan_cloudwatch_logs.return_value = []
 
-        with patch("mcp_server.ai_insights.ai_configured", return_value=True), \
-             patch("mcp_server.ai_insights.explain_finding", return_value=({"root_cause": "AI Cause"}, "mock-model")):
+        with (
+            patch("mcp_server.ai_insights.ai_configured", return_value=True),
+            patch(
+                "mcp_server.ai_insights.explain_finding",
+                return_value=({"root_cause": "AI Cause"}, "mock-model"),
+            ),
+        ):
             result = tuff_audit_aws(region="us-east-1", explain_with_ai=True)
             assert result["findings"][0]["ai_explanation"] == {"root_cause": "AI Cause"}
 
@@ -432,8 +473,13 @@ class TestMCPToolsInvocation:
         mock_engine.scan_idle_load_balancers.return_value = []
         mock_engine.scan_cloudwatch_logs.return_value = []
 
-        with patch("mcp_server.ai_insights.ai_configured", return_value=True), \
-             patch("mcp_server.ai_insights.explain_finding", side_effect=Exception("API limit")):
+        with (
+            patch("mcp_server.ai_insights.ai_configured", return_value=True),
+            patch(
+                "mcp_server.ai_insights.explain_finding",
+                side_effect=Exception("API limit"),
+            ),
+        ):
             result = tuff_audit_aws(region="us-east-1", explain_with_ai=True)
             assert "ai_explanation" not in result["findings"][0]
 
@@ -481,7 +527,9 @@ class TestMCPToolsInvocation:
         assert report["total_monthly_waste_usd"] == 175.0
         assert report["total_annual_waste_usd"] == 2100.0
         assert report["top_waste_opportunities"][0]["resource_id"] == "i-2"
-        assert report["top_waste_opportunities"][0]["estimated_monthly_savings"] == 100.0
+        assert (
+            report["top_waste_opportunities"][0]["estimated_monthly_savings"] == 100.0
+        )
         assert report["categories"]["ec2"]["count"] == 2
         assert report["categories"]["ec2"]["monthly_savings"] == 150.0
 
@@ -497,10 +545,30 @@ class TestMCPToolsInvocation:
         mock_audit.return_value = {
             "region": "us-east-1",
             "findings": [
-                {"resource_id": "bucket-crit", "resource_type": "s3", "severity": "critical", "issue": "Public S3"},
-                {"resource_id": "vpc-high", "resource_type": "vpc", "severity": "high", "issue": "VPC Leak"},
-                {"resource_id": "s3-med", "resource_type": "s3", "severity": "medium", "issue": "Missing Encryption"},
-                {"resource_id": "ec2-low", "resource_type": "ec2", "severity": "low", "issue": "Low Severity Cost"},
+                {
+                    "resource_id": "bucket-crit",
+                    "resource_type": "s3",
+                    "severity": "critical",
+                    "issue": "Public S3",
+                },
+                {
+                    "resource_id": "vpc-high",
+                    "resource_type": "vpc",
+                    "severity": "high",
+                    "issue": "VPC Leak",
+                },
+                {
+                    "resource_id": "s3-med",
+                    "resource_type": "s3",
+                    "severity": "medium",
+                    "issue": "Missing Encryption",
+                },
+                {
+                    "resource_id": "ec2-low",
+                    "resource_type": "ec2",
+                    "severity": "low",
+                    "issue": "Low Severity Cost",
+                },
             ],
         }
 
@@ -552,8 +620,13 @@ class TestMCPToolsInvocation:
         assert res["status"] == "failed"
 
     def test_tuff_explain_finding_ai_configured(self):
-        with patch("mcp_server.ai_insights.ai_configured", return_value=True), \
-             patch("mcp_server.ai_insights.explain_finding", return_value=({"root_cause": "AI Cause"}, "mock_model")):
+        with (
+            patch("mcp_server.ai_insights.ai_configured", return_value=True),
+            patch(
+                "mcp_server.ai_insights.explain_finding",
+                return_value=({"root_cause": "AI Cause"}, "mock_model"),
+            ),
+        ):
             res = tuff_explain_finding(
                 resource_id="i-12345",
                 issue="Idle Instance",
@@ -575,7 +648,10 @@ class TestMCPToolsInvocation:
                 severity="critical",
             )
             assert res["source"] == "tuff_expert_playbook"
-            assert "aws s3api put-public-access-block" in res["analysis"]["aws_cli_command"]
+            assert (
+                "aws s3api put-public-access-block"
+                in res["analysis"]["aws_cli_command"]
+            )
             assert res["analysis"]["security_risk"] == "Elevated"
 
     def test_tuff_explain_finding_heuristic_fallback_ebs(self):
@@ -587,7 +663,10 @@ class TestMCPToolsInvocation:
                 severity="high",
             )
             assert res["source"] == "tuff_expert_playbook"
-            assert "aws ec2 delete-volume --volume-id vol-0123456" in res["analysis"]["aws_cli_command"]
+            assert (
+                "aws ec2 delete-volume --volume-id vol-0123456"
+                in res["analysis"]["aws_cli_command"]
+            )
 
     def test_tuff_explain_finding_heuristic_fallback_ec2_types(self):
         with patch("mcp_server.ai_insights.ai_configured", return_value=False):
@@ -596,7 +675,10 @@ class TestMCPToolsInvocation:
                 issue="Stopped Instance",
                 resource_type="ec2",
             )
-            assert "aws ec2 terminate-instances" in res_stopped["analysis"]["aws_cli_command"]
+            assert (
+                "aws ec2 terminate-instances"
+                in res_stopped["analysis"]["aws_cli_command"]
+            )
 
             res_idle = tuff_explain_finding(
                 resource_id="i-idle",
@@ -610,7 +692,9 @@ class TestMCPToolsInvocation:
                 issue="Over-provisioned Instance",
                 resource_type="ec2",
             )
-            assert "modify-instance-attribute" in res_scaled["analysis"]["aws_cli_command"]
+            assert (
+                "modify-instance-attribute" in res_scaled["analysis"]["aws_cli_command"]
+            )
 
             res_rds = tuff_explain_finding(
                 resource_id="my-rds-db",
@@ -631,7 +715,10 @@ class TestMCPToolsInvocation:
                 issue="Other Issue",
                 resource_type="other",
             )
-            assert "# Review resource other-123 in AWS Console" in res_gen["analysis"]["aws_cli_command"]
+            assert (
+                "# Review resource other-123 in AWS Console"
+                in res_gen["analysis"]["aws_cli_command"]
+            )
 
     def test_tuff_get_least_privilege_iam_policy(self):
         ro_policy = tuff_get_least_privilege_iam_policy(include_remediation=False)
@@ -654,7 +741,9 @@ class TestMCPToolsInvocation:
         content = get_iam_policy_resource()
         parsed = json.loads(content)
         assert parsed["Version"] == "2012-10-17"
-        assert any(stmt["Sid"] == "TuffReadOnlyAuditAccess" for stmt in parsed["Statement"])
+        assert any(
+            stmt["Sid"] == "TuffReadOnlyAuditAccess" for stmt in parsed["Statement"]
+        )
 
     def test_prompts_formatting(self):
         cost_prompt = audit_cloud_costs("eu-west-1")
@@ -681,7 +770,9 @@ class TestMCPToolsInvocation:
 
         query_mock = mock_db.query.return_value
         filter_mock = query_mock.filter.return_value
-        filter_mock.order_by.return_value.limit.return_value.all.return_value = [mock_log]
+        filter_mock.order_by.return_value.limit.return_value.all.return_value = [
+            mock_log
+        ]
 
         token = _current_tenant_id.set("tenant-xyz")
         try:
@@ -706,11 +797,13 @@ class TestMCPToolsInvocation:
 
     @patch("mcp_server.bind_rls_user")
     def test_tuff_get_scan_history_omits_findings_column_from_sql(self, mock_bind_rls):
-        from datetime import datetime, timedelta, timezone
         import re
+        from datetime import datetime, timedelta
+
         from sqlalchemy import create_engine, event
         from sqlalchemy.orm import sessionmaker
         from sqlalchemy.pool import StaticPool
+
         from db import Base, InfrastructureLog
 
         eng = create_engine(
@@ -720,40 +813,42 @@ class TestMCPToolsInvocation:
         )
         Base.metadata.create_all(bind=eng)
         SessionCls = sessionmaker(autocommit=False, autoflush=False, bind=eng)
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        now = datetime.now(UTC).replace(tzinfo=None)
 
         with SessionCls() as db:
-            db.add_all([
-                InfrastructureLog(
-                    scan_id="mcp-old",
-                    user_id="tenant-sql",
-                    region="us-east-1",
-                    status="completed",
-                    findings=[{"id": "i-1", "explanation": "x" * 1000}],
-                    findings_count=3,
-                    timestamp=now - timedelta(hours=2),
-                    error_message=None,
-                ),
-                InfrastructureLog(
-                    scan_id="mcp-new",
-                    user_id="tenant-sql",
-                    region="us-west-2",
-                    status="partial",
-                    findings=[{"id": "i-2", "explanation": "y" * 1000}],
-                    findings_count=4,
-                    timestamp=now - timedelta(hours=1),
-                    error_message="failed with key AKIAIOSFODNN7EXAMPLE",
-                ),
-                InfrastructureLog(
-                    scan_id="mcp-other",
-                    user_id="other-tenant",
-                    region="eu-west-1",
-                    status="completed",
-                    findings=[{"id": "i-3"}],
-                    findings_count=1,
-                    timestamp=now,
-                ),
-            ])
+            db.add_all(
+                [
+                    InfrastructureLog(
+                        scan_id="mcp-old",
+                        user_id="tenant-sql",
+                        region="us-east-1",
+                        status="completed",
+                        findings=[{"id": "i-1", "explanation": "x" * 1000}],
+                        findings_count=3,
+                        timestamp=now - timedelta(hours=2),
+                        error_message=None,
+                    ),
+                    InfrastructureLog(
+                        scan_id="mcp-new",
+                        user_id="tenant-sql",
+                        region="us-west-2",
+                        status="partial",
+                        findings=[{"id": "i-2", "explanation": "y" * 1000}],
+                        findings_count=4,
+                        timestamp=now - timedelta(hours=1),
+                        error_message="failed with key AKIAIOSFODNN7EXAMPLE",
+                    ),
+                    InfrastructureLog(
+                        scan_id="mcp-other",
+                        user_id="other-tenant",
+                        region="eu-west-1",
+                        status="completed",
+                        findings=[{"id": "i-3"}],
+                        findings_count=1,
+                        timestamp=now,
+                    ),
+                ]
+            )
             db.commit()
 
         executed_sql = []
@@ -789,7 +884,9 @@ class TestMCPRemediateResource:
     """Test safety checks, read-only gate, dry-run validations, and live execution."""
 
     @patch("mcp_server._resolve_aws_engine")
-    def test_read_only_mode_blocks_live_execution_with_artifacts(self, mock_resolve_engine):
+    def test_read_only_mode_blocks_live_execution_with_artifacts(
+        self, mock_resolve_engine
+    ):
         with patch.object(mcp_server, "ALLOW_WRITE", False):
             res = tuff_remediate_resource("vol-123", "delete_volume", dry_run=False)
 
@@ -797,7 +894,10 @@ class TestMCPRemediateResource:
         assert res["status"] == "blocked_read_only"
         assert "read-only mode" in res["message"]
         assert "artifacts" in res
-        assert "aws ec2 delete-volume --volume-id vol-123" in res["artifacts"]["cli_command"]
+        assert (
+            "aws ec2 delete-volume --volume-id vol-123"
+            in res["artifacts"]["cli_command"]
+        )
         assert "terraform_diff" in res["artifacts"]
         mock_resolve_engine.assert_not_called()
 
@@ -848,7 +948,9 @@ class TestMCPRemediateResource:
         assert "Stopped idle EC2 instance" in res["message"]
 
     @patch("mcp_server._resolve_aws_engine")
-    def test_live_execution_delete_volume_takes_safety_snapshot(self, mock_resolve_engine):
+    def test_live_execution_delete_volume_takes_safety_snapshot(
+        self, mock_resolve_engine
+    ):
         mock_engine = MagicMock(spec=AWSEngine)
         mock_resolve_engine.return_value = mock_engine
         mock_engine.snapshot_volume_before_delete.return_value = "snap-safety-999"
@@ -899,7 +1001,9 @@ class TestMCPRemediateResource:
         mock_engine.client.return_value = mock_ec2
 
         with patch.object(mcp_server, "ALLOW_WRITE", True):
-            res = tuff_remediate_resource("i-1", "scale_instance", dry_run=False, target_type="t3.small")
+            res = tuff_remediate_resource(
+                "i-1", "scale_instance", dry_run=False, target_type="t3.small"
+            )
 
         mock_engine.assert_instance_stoppable.assert_called_once_with("i-1")
         mock_ec2.modify_instance_attribute.assert_called_once_with(
@@ -932,14 +1036,18 @@ class TestMCPRemediateResource:
             res = tuff_remediate_resource("db-test", "stop_rds", dry_run=False)
 
         mock_engine.assert_rds_stoppable.assert_called_once_with("db-test")
-        mock_rds.stop_db_instance.assert_called_once_with(DBInstanceIdentifier="db-test")
+        mock_rds.stop_db_instance.assert_called_once_with(
+            DBInstanceIdentifier="db-test"
+        )
         assert res["status"] == "executed"
 
     @patch("mcp_server._resolve_aws_engine")
     def test_live_execution_set_log_retention(self, mock_resolve_engine):
         mock_engine = MagicMock(spec=AWSEngine)
         mock_resolve_engine.return_value = mock_engine
-        mock_engine.set_log_group_retention.return_value = "Set retention policy to 14 days."
+        mock_engine.set_log_group_retention.return_value = (
+            "Set retention policy to 14 days."
+        )
 
         with patch.object(mcp_server, "ALLOW_WRITE", True):
             res = tuff_remediate_resource(
@@ -956,7 +1064,9 @@ class TestMCPRemediateResource:
     def test_live_execution_release_eip(self, mock_resolve_engine):
         mock_engine = MagicMock(spec=AWSEngine)
         mock_resolve_engine.return_value = mock_engine
-        mock_engine.release_elastic_ip.return_value = "Released Elastic IP eipalloc-123."
+        mock_engine.release_elastic_ip.return_value = (
+            "Released Elastic IP eipalloc-123."
+        )
 
         with patch.object(mcp_server, "ALLOW_WRITE", True):
             res = tuff_remediate_resource("eipalloc-123", "release_eip", dry_run=False)
@@ -969,10 +1079,14 @@ class TestMCPRemediateResource:
     def test_live_execution_delete_nat_gateway(self, mock_resolve_engine):
         mock_engine = MagicMock(spec=AWSEngine)
         mock_resolve_engine.return_value = mock_engine
-        mock_engine.delete_nat_gateway.return_value = "Initiated deletion of NAT Gateway nat-123."
+        mock_engine.delete_nat_gateway.return_value = (
+            "Initiated deletion of NAT Gateway nat-123."
+        )
 
         with patch.object(mcp_server, "ALLOW_WRITE", True):
-            res = tuff_remediate_resource("nat-123", "delete_nat_gateway", dry_run=False)
+            res = tuff_remediate_resource(
+                "nat-123", "delete_nat_gateway", dry_run=False
+            )
 
         mock_engine.delete_nat_gateway.assert_called_once_with("nat-123")
         assert res["status"] == "executed"
@@ -1001,8 +1115,10 @@ class TestMCPRemediateResource:
         mock_ec2 = MagicMock()
         mock_engine.client.return_value = mock_ec2
 
-        with patch.object(mcp_server, "ALLOW_WRITE", True), \
-             patch("mcp_server.SessionLocal", side_effect=Exception("DB write error")):
+        with (
+            patch.object(mcp_server, "ALLOW_WRITE", True),
+            patch("mcp_server.SessionLocal", side_effect=Exception("DB write error")),
+        ):
             res = tuff_remediate_resource("i-1", "stop_instance", dry_run=False)
             assert res["status"] == "executed"
 
@@ -1023,17 +1139,25 @@ class TestMCPRemediateResource:
         mock_engine.client.return_value = mock_ec2
 
         # Pre-flight dry_run=True when SG exists
-        mock_ec2.describe_security_groups.return_value = {"SecurityGroups": [{"GroupId": "sg-open123"}]}
-        dry_res = tuff_remediate_resource("sg-open123", "revoke_sg_ingress", dry_run=True)
+        mock_ec2.describe_security_groups.return_value = {
+            "SecurityGroups": [{"GroupId": "sg-open123"}]
+        }
+        dry_res = tuff_remediate_resource(
+            "sg-open123", "revoke_sg_ingress", dry_run=True
+        )
         assert dry_res["dry_run"] is True
         assert dry_res["status"] == "validated"
         assert "revoke-security-group-ingress" in dry_res["artifacts"]["cli_command"]
-        mock_ec2.describe_security_groups.assert_called_once_with(GroupIds=["sg-open123"])
+        mock_ec2.describe_security_groups.assert_called_once_with(
+            GroupIds=["sg-open123"]
+        )
         mock_engine.revoke_security_group_ingress.assert_not_called()
 
         # Pre-flight dry_run=True when SG missing
         mock_ec2.describe_security_groups.return_value = {"SecurityGroups": []}
-        dry_missing = tuff_remediate_resource("sg-missing", "revoke_sg_ingress", dry_run=True)
+        dry_missing = tuff_remediate_resource(
+            "sg-missing", "revoke_sg_ingress", dry_run=True
+        )
         assert dry_missing["status"] == "failed"
         assert "not found" in dry_missing["error"]
 
@@ -1042,7 +1166,9 @@ class TestMCPRemediateResource:
             "Revoked 1 exposed public ingress rule(s) from security group sg-open123."
         )
         with patch.object(mcp_server, "ALLOW_WRITE", True):
-            live_res = tuff_remediate_resource("sg-open123", "revoke_sg_ingress", dry_run=False)
+            live_res = tuff_remediate_resource(
+                "sg-open123", "revoke_sg_ingress", dry_run=False
+            )
 
         assert live_res["dry_run"] is False
         assert live_res["status"] == "executed"
@@ -1059,37 +1185,46 @@ class TestMCPStreamableHttpAuth:
             {"TUFF_MCP_BEARER_TOKEN": "", "FIREBASE_PROJECT_ID": ""},
             clear=False,
         ):
-            with pytest.raises(RuntimeError, match="streamable-http transport requires authentication"):
+            with pytest.raises(
+                RuntimeError, match="streamable-http transport requires authentication"
+            ):
                 _ensure_http_auth_configured()
 
     def test_bearer_auth_middleware_rejects_unauthenticated_and_propagates_tenant(self):
         observed_tenants = []
 
         async def downstream_app(scope, receive, send):
-            observed_tenants.append((_current_tenant_id.get(), scope["state"].get("tuff_uid")))
+            observed_tenants.append(
+                (_current_tenant_id.get(), scope["state"].get("tuff_uid"))
+            )
             body = json.dumps({"tenant": _current_tenant_id.get()}).encode("utf-8")
-            await send({
-                "type": "http.response.start",
-                "status": 200,
-                "headers": [
-                    (b"content-type", b"application/json"),
-                    (b"content-length", str(len(body)).encode("ascii")),
-                ],
-            })
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                    ],
+                }
+            )
             await send({"type": "http.response.body", "body": body})
 
         protected_app = BearerAuthMiddleware(downstream_app)
         http_client = TestClient(protected_app)
 
         static_token = "super-secret-mcp-token-at-least-32-chars"
-        with patch("security.FIREBASE_PROJECT_ID", ""), patch.dict(
-            os.environ,
-            {
-                "TUFF_MCP_BEARER_TOKEN": static_token,
-                "TUFF_MCP_USER_ID": "tenant-mcp-42",
-                "FIREBASE_PROJECT_ID": "",
-            },
-            clear=False,
+        with (
+            patch("security.FIREBASE_PROJECT_ID", ""),
+            patch.dict(
+                os.environ,
+                {
+                    "TUFF_MCP_BEARER_TOKEN": static_token,
+                    "TUFF_MCP_USER_ID": "tenant-mcp-42",
+                    "FIREBASE_PROJECT_ID": "",
+                },
+                clear=False,
+            ),
         ):
             # Missing header -> 401 generic error
             unauth_resp = http_client.get("/mcp")
@@ -1098,7 +1233,9 @@ class TestMCPStreamableHttpAuth:
             assert unauth_resp.json()["detail"] == "Invalid or missing bearer token"
 
             # Wrong token -> 401 generic error
-            bad_resp = http_client.get("/mcp", headers={"Authorization": "Bearer wrong-token"})
+            bad_resp = http_client.get(
+                "/mcp", headers={"Authorization": "Bearer wrong-token"}
+            )
             assert bad_resp.status_code == 401
             assert bad_resp.json()["detail"] == "Invalid or missing bearer token"
 
@@ -1157,11 +1294,13 @@ class TestMCPStreamableHttpAuth:
             return {"uid": "firebase-user-slow"}
 
         async def downstream_app(scope, receive, send):
-            observed.append((
-                _current_tenant_id.get(),
-                _transport_mode.get(),
-                scope["state"].get("tuff_uid"),
-            ))
+            observed.append(
+                (
+                    _current_tenant_id.get(),
+                    _transport_mode.get(),
+                    scope["state"].get("tuff_uid"),
+                )
+            )
             await send({"type": "http.response.start", "status": 200, "headers": []})
             await send({"type": "http.response.body", "body": b"ok"})
 
@@ -1201,7 +1340,9 @@ class TestMCPStreamableHttpAuth:
         assert worker_thread_ids and worker_thread_ids[0] != main_thread_id
         assert ticks >= 3
         assert responses[0]["status"] == 200
-        assert observed == [("firebase-user-slow", "streamable-http", "firebase-user-slow")]
+        assert observed == [
+            ("firebase-user-slow", "streamable-http", "firebase-user-slow")
+        ]
         assert _current_tenant_id.get() == "local_stdio_user"
         assert _transport_mode.get() == "stdio"
 
@@ -1324,7 +1465,9 @@ class TestMCPStreamableHttpAuth:
             assert bad_resp.status_code == 401
             assert bad_resp.json()["detail"] == "Invalid or missing bearer token"
 
-            missing_resp = TestClient(BearerAuthMiddleware(downstream_with_state)).get("/mcp")
+            missing_resp = TestClient(BearerAuthMiddleware(downstream_with_state)).get(
+                "/mcp"
+            )
             assert missing_resp.status_code == 401
             assert missing_resp.json()["detail"] == "Invalid or missing bearer token"
 
@@ -1357,8 +1500,13 @@ class TestMCPMainEntrypoint:
             mock_mcp_run.assert_called_once_with(transport="stdio")
 
     def test_main_sse_transport_rejected(self):
-        with patch.object(sys, "argv", ["mcp_server.py", "--transport", "sse", "--port", "9000"]):
-            with pytest.raises(ValueError, match="Legacy unauthenticated 'sse' transport has been removed"):
+        with patch.object(
+            sys, "argv", ["mcp_server.py", "--transport", "sse", "--port", "9000"]
+        ):
+            with pytest.raises(
+                ValueError,
+                match="Legacy unauthenticated 'sse' transport has been removed",
+            ):
                 main()
 
     def test_main_unsupported_transport_rejected(self):
@@ -1375,9 +1523,19 @@ class TestMCPHttpMultiTenantHardening:
         """Real in-memory SQLite DB wired into mcp_server.SessionLocal."""
         from sqlalchemy import create_engine
         from sqlalchemy.orm import sessionmaker
-        from db import ActionConfirmation, AwsConnection, Base, ExecutionLog, InfrastructureLog, UserSubscription
 
-        engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+        from db import (
+            ActionConfirmation,
+            AwsConnection,
+            Base,
+            ExecutionLog,
+            InfrastructureLog,
+            UserSubscription,
+        )
+
+        engine = create_engine(
+            "sqlite:///:memory:", connect_args={"check_same_thread": False}
+        )
         Base.metadata.create_all(
             bind=engine,
             tables=[
@@ -1408,7 +1566,9 @@ class TestMCPHttpMultiTenantHardening:
         return _Ctx()
 
     @staticmethod
-    def _seed_connection(session_cls, user_id, role_arn, external_id, region="us-east-1", is_default=True):
+    def _seed_connection(
+        session_cls, user_id, role_arn, external_id, region="us-east-1", is_default=True
+    ):
         from db import AwsConnection
 
         db = session_cls()
@@ -1458,7 +1618,9 @@ class TestMCPHttpMultiTenantHardening:
         mock_engine_cls.assert_not_called()
 
     @patch("mcp_server.AWSEngine")
-    def test_http_mode_tenant_a_cannot_use_tenant_b_connection(self, mock_engine_cls, http_db):
+    def test_http_mode_tenant_a_cannot_use_tenant_b_connection(
+        self, mock_engine_cls, http_db
+    ):
         self._seed_connection(
             http_db,
             user_id="tenant-a",
@@ -1508,7 +1670,9 @@ class TestMCPHttpMultiTenantHardening:
             assert bad_region["status"] == "failed"
             assert "region" in bad_region["error"].lower()
 
-            bad_res = tuff_remediate_resource("i-123;whoami", "stop_instance", dry_run=True)
+            bad_res = tuff_remediate_resource(
+                "i-123;whoami", "stop_instance", dry_run=True
+            )
             assert bad_res["status"] == "failed"
             assert "resource_id" in bad_res["error"].lower()
 
@@ -1541,7 +1705,9 @@ class TestMCPHttpMultiTenantHardening:
         assert mcp_server._validate_limit(-10) == 1
 
     @patch("mcp_server.AWSEngine")
-    def test_http_live_write_requires_confirmation_token(self, mock_engine_cls, http_db):
+    def test_http_live_write_requires_confirmation_token(
+        self, mock_engine_cls, http_db
+    ):
         self._seed_connection(
             http_db,
             user_id="tenant-confirm",
@@ -1552,18 +1718,23 @@ class TestMCPHttpMultiTenantHardening:
         mock_engine = MagicMock(spec=AWSEngine)
         mock_engine_cls.return_value = mock_engine
 
-        with patch.object(mcp_server, "ALLOW_WRITE", True), \
-             self._http_context("tenant-confirm"):
+        with (
+            patch.object(mcp_server, "ALLOW_WRITE", True),
+            self._http_context("tenant-confirm"),
+        ):
             res = tuff_remediate_resource("i-123", "stop_instance", dry_run=False)
 
         assert res["status"] == "blocked_confirmation_required"
         mock_engine.client.assert_not_called()
 
-    @pytest.mark.parametrize("action,resource_id", [
-        ("delete_volume", "vol-abc123"),
-        ("release_eip", "eipalloc-abc123"),
-        ("delete_rds", "db-prod-1"),
-    ])
+    @pytest.mark.parametrize(
+        "action,resource_id",
+        [
+            ("delete_volume", "vol-abc123"),
+            ("release_eip", "eipalloc-abc123"),
+            ("delete_rds", "db-prod-1"),
+        ],
+    )
     @patch("mcp_server.AWSEngine")
     def test_http_destructive_blocked_without_env_or_startup_tier(
         self, mock_engine_cls, http_db, action, resource_id
@@ -1579,9 +1750,13 @@ class TestMCPHttpMultiTenantHardening:
 
         # 1. Blocked when TUFF_ALLOW_LIVE_DESTRUCTIVE=false (even on startup tier)
         self._seed_subscription(http_db, "tenant-tier", tier="startup")
-        with patch.object(mcp_server, "ALLOW_WRITE", True), \
-             patch.dict(os.environ, {"TUFF_ALLOW_LIVE_DESTRUCTIVE": "false"}, clear=False), \
-             self._http_context("tenant-tier"):
+        with (
+            patch.object(mcp_server, "ALLOW_WRITE", True),
+            patch.dict(
+                os.environ, {"TUFF_ALLOW_LIVE_DESTRUCTIVE": "false"}, clear=False
+            ),
+            self._http_context("tenant-tier"),
+        ):
             res_env = tuff_remediate_resource(resource_id, action, dry_run=False)
         assert res_env["status"] == "blocked_destructive_disabled"
 
@@ -1589,15 +1764,20 @@ class TestMCPHttpMultiTenantHardening:
         db = http_db()
         try:
             from db import UserSubscription
+
             sub = db.query(UserSubscription).filter_by(user_id="tenant-tier").one()
             sub.subscription_tier = "free"
             db.commit()
         finally:
             db.close()
 
-        with patch.object(mcp_server, "ALLOW_WRITE", True), \
-             patch.dict(os.environ, {"TUFF_ALLOW_LIVE_DESTRUCTIVE": "true"}, clear=False), \
-             self._http_context("tenant-tier"):
+        with (
+            patch.object(mcp_server, "ALLOW_WRITE", True),
+            patch.dict(
+                os.environ, {"TUFF_ALLOW_LIVE_DESTRUCTIVE": "true"}, clear=False
+            ),
+            self._http_context("tenant-tier"),
+        ):
             res_free = tuff_remediate_resource(resource_id, action, dry_run=False)
         assert res_free["status"] == "blocked_tier_required"
         assert res_free["status_code"] == 402
@@ -1606,22 +1786,29 @@ class TestMCPHttpMultiTenantHardening:
         db = http_db()
         try:
             from db import UserSubscription
+
             sub = db.query(UserSubscription).filter_by(user_id="tenant-tier").one()
             sub.subscription_tier = "indie"
             db.commit()
         finally:
             db.close()
 
-        with patch.object(mcp_server, "ALLOW_WRITE", True), \
-             patch.dict(os.environ, {"TUFF_ALLOW_LIVE_DESTRUCTIVE": "true"}, clear=False), \
-             self._http_context("tenant-tier"):
+        with (
+            patch.object(mcp_server, "ALLOW_WRITE", True),
+            patch.dict(
+                os.environ, {"TUFF_ALLOW_LIVE_DESTRUCTIVE": "true"}, clear=False
+            ),
+            self._http_context("tenant-tier"),
+        ):
             res_indie = tuff_remediate_resource(resource_id, action, dry_run=False)
         assert res_indie["status"] == "blocked_tier_required"
         assert res_indie["status_code"] == 402
         mock_engine.client.assert_not_called()
 
     @patch("mcp_server.AWSEngine")
-    def test_prepare_then_execute_succeeds_once_and_rejects_replay(self, mock_engine_cls, http_db):
+    def test_prepare_then_execute_succeeds_once_and_rejects_replay(
+        self, mock_engine_cls, http_db
+    ):
         self._seed_connection(
             http_db,
             user_id="tenant-flow",
@@ -1635,10 +1822,16 @@ class TestMCPHttpMultiTenantHardening:
         mock_ec2 = MagicMock()
         mock_engine.client.return_value = mock_ec2
 
-        with patch.object(mcp_server, "ALLOW_WRITE", True), \
-             patch.dict(os.environ, {"TUFF_ALLOW_LIVE_DESTRUCTIVE": "true"}, clear=False), \
-             self._http_context("tenant-flow"):
-            prepared = tuff_prepare_remediation("vol-123", "delete_volume", region="us-east-1")
+        with (
+            patch.object(mcp_server, "ALLOW_WRITE", True),
+            patch.dict(
+                os.environ, {"TUFF_ALLOW_LIVE_DESTRUCTIVE": "true"}, clear=False
+            ),
+            self._http_context("tenant-flow"),
+        ):
+            prepared = tuff_prepare_remediation(
+                "vol-123", "delete_volume", region="us-east-1"
+            )
             assert prepared["status"] == "prepared"
             assert prepared["is_destructive"] is True
             assert prepared["snapshot_available"] is True
@@ -1690,11 +1883,15 @@ class TestMCPHttpMultiTenantHardening:
         self._seed_subscription(http_db, "tenant-multi", tier="startup")
 
         mock_engine = MagicMock(spec=AWSEngine)
-        mock_engine.set_log_group_retention.return_value = "Updated log retention to 30 days."
+        mock_engine.set_log_group_retention.return_value = (
+            "Updated log retention to 30 days."
+        )
         mock_engine_cls.return_value = mock_engine
 
-        with patch.object(mcp_server, "ALLOW_WRITE", True), \
-             self._http_context("tenant-multi"):
+        with (
+            patch.object(mcp_server, "ALLOW_WRITE", True),
+            self._http_context("tenant-multi"),
+        ):
             # 1. Prepare on staging, attempt replay on prod -> blocked_invalid_confirmation.
             prep = tuff_prepare_remediation(
                 resource_id="/aws/lambda/shared-fn",
@@ -1738,8 +1935,12 @@ class TestMCPHttpMultiTenantHardening:
 
             db = http_db()
             try:
-                db.query(AwsConnection).filter_by(id=staging_id).update({"is_default": False})
-                db.query(AwsConnection).filter_by(id=prod_id).update({"is_default": True})
+                db.query(AwsConnection).filter_by(id=staging_id).update(
+                    {"is_default": False}
+                )
+                db.query(AwsConnection).filter_by(id=prod_id).update(
+                    {"is_default": True}
+                )
                 db.commit()
             finally:
                 db.close()
@@ -1764,7 +1965,9 @@ class TestMCPHttpMultiTenantHardening:
             db.close()
 
     @patch("mcp_server.AWSEngine")
-    def test_prepare_release_eip_warns_no_snapshot_rollback(self, mock_engine_cls, http_db):
+    def test_prepare_release_eip_warns_no_snapshot_rollback(
+        self, mock_engine_cls, http_db
+    ):
         self._seed_connection(
             http_db,
             user_id="tenant-eip",
@@ -1773,14 +1976,18 @@ class TestMCPHttpMultiTenantHardening:
         )
         mock_engine_cls.return_value = MagicMock(spec=AWSEngine)
         with self._http_context("tenant-eip"):
-            prepared = tuff_prepare_remediation("eipalloc-123", "release_eip", region="us-east-1")
+            prepared = tuff_prepare_remediation(
+                "eipalloc-123", "release_eip", region="us-east-1"
+            )
         assert prepared["status"] == "prepared"
         assert prepared["is_destructive"] is True
         assert prepared["snapshot_available"] is False
         assert "NO snapshot rollback" in prepared["warning"]
 
     @patch("mcp_server.AWSEngine")
-    def test_delete_rds_respects_deletion_protection_and_takes_final_snapshot(self, mock_engine_cls, http_db):
+    def test_delete_rds_respects_deletion_protection_and_takes_final_snapshot(
+        self, mock_engine_cls, http_db
+    ):
         self._seed_connection(
             http_db,
             user_id="tenant-rds",
@@ -1794,18 +2001,30 @@ class TestMCPHttpMultiTenantHardening:
         mock_engine.client.return_value = mock_rds
 
         # Protected DB blocked in prepare
-        mock_rds.describe_db_instances.return_value = {"DBInstances": [{"DeletionProtection": True}]}
+        mock_rds.describe_db_instances.return_value = {
+            "DBInstances": [{"DeletionProtection": True}]
+        }
         with self._http_context("tenant-rds"):
-            prep_blocked = tuff_prepare_remediation("db-protected", "delete_rds", region="us-east-1")
+            prep_blocked = tuff_prepare_remediation(
+                "db-protected", "delete_rds", region="us-east-1"
+            )
         assert prep_blocked["status"] == "failed"
         assert "deletion protection" in prep_blocked["error"].lower()
 
         # Unprotected DB succeeds with SkipFinalSnapshot=False
-        mock_rds.describe_db_instances.return_value = {"DBInstances": [{"DeletionProtection": False}]}
-        with patch.object(mcp_server, "ALLOW_WRITE", True), \
-             patch.dict(os.environ, {"TUFF_ALLOW_LIVE_DESTRUCTIVE": "true"}, clear=False), \
-             self._http_context("tenant-rds"):
-            prep_ok = tuff_prepare_remediation("db-idle", "delete_rds", region="us-east-1")
+        mock_rds.describe_db_instances.return_value = {
+            "DBInstances": [{"DeletionProtection": False}]
+        }
+        with (
+            patch.object(mcp_server, "ALLOW_WRITE", True),
+            patch.dict(
+                os.environ, {"TUFF_ALLOW_LIVE_DESTRUCTIVE": "true"}, clear=False
+            ),
+            self._http_context("tenant-rds"),
+        ):
+            prep_ok = tuff_prepare_remediation(
+                "db-idle", "delete_rds", region="us-east-1"
+            )
             assert prep_ok["status"] == "prepared"
             res = tuff_remediate_resource(
                 "db-idle",
@@ -1817,29 +2036,43 @@ class TestMCPHttpMultiTenantHardening:
         assert res["status"] == "executed"
         call_kwargs = mock_rds.delete_db_instance.call_args.kwargs
         assert call_kwargs["SkipFinalSnapshot"] is False
-        assert call_kwargs["FinalDBSnapshotIdentifier"].startswith("tuff-final-db-idle-")
+        assert call_kwargs["FinalDBSnapshotIdentifier"].startswith(
+            "tuff-final-db-idle-"
+        )
 
     def test_http_ai_quota_enforced_and_refunded_on_failure(self, http_db):
         month = mcp_server._utcnow_naive().strftime("%Y-%m")
-        self._seed_subscription(http_db, "tenant-ai-free", tier="free", ai_month=month, ai_used=15)
+        self._seed_subscription(
+            http_db, "tenant-ai-free", tier="free", ai_month=month, ai_used=15
+        )
 
-        with patch("mcp_server.ai_insights.ai_configured", return_value=True), \
-             patch("mcp_server.ai_insights.explain_finding") as mock_explain, \
-             self._http_context("tenant-ai-free"):
+        with (
+            patch("mcp_server.ai_insights.ai_configured", return_value=True),
+            patch("mcp_server.ai_insights.explain_finding") as mock_explain,
+            self._http_context("tenant-ai-free"),
+        ):
             res = tuff_explain_finding("i-123", "Idle Instance", "ec2")
         assert res["status"] == "quota_exceeded"
         assert res["status_code"] == 402
         mock_explain.assert_not_called()
 
         # Refund when LLM fails
-        self._seed_subscription(http_db, "tenant-ai-refund", tier="free", ai_month=month, ai_used=14)
-        with patch("mcp_server.ai_insights.ai_configured", return_value=True), \
-             patch("mcp_server.ai_insights.explain_finding", side_effect=RuntimeError("LLM timeout")), \
-             self._http_context("tenant-ai-refund"):
+        self._seed_subscription(
+            http_db, "tenant-ai-refund", tier="free", ai_month=month, ai_used=14
+        )
+        with (
+            patch("mcp_server.ai_insights.ai_configured", return_value=True),
+            patch(
+                "mcp_server.ai_insights.explain_finding",
+                side_effect=RuntimeError("LLM timeout"),
+            ),
+            self._http_context("tenant-ai-refund"),
+        ):
             res_fb = tuff_explain_finding("i-123", "Idle Instance", "ec2")
         assert res_fb["source"] == "tuff_expert_playbook"
 
         from db import UserSubscription
+
         db = http_db()
         try:
             sub = db.query(UserSubscription).filter_by(user_id="tenant-ai-refund").one()
@@ -1856,24 +2089,35 @@ class TestMCPHttpMultiTenantHardening:
             role_arn="arn:aws:iam::111111111111:role/Role",
             external_id="ext-audit-ai",
         )
-        self._seed_subscription(http_db, "tenant-audit-ai", tier="free", ai_month=month, ai_used=15)
+        self._seed_subscription(
+            http_db, "tenant-audit-ai", tier="free", ai_month=month, ai_used=15
+        )
         mock_engine = MagicMock(spec=AWSEngine)
         mock_engine_cls.return_value = mock_engine
         mock_engine.scan_public_s3.return_value = [
             {"resource_id": "pub-bucket", "issue": "Public S3", "severity": "critical"}
         ]
 
-        with patch("mcp_server.ai_insights.ai_configured", return_value=True), \
-             patch("mcp_server.ai_insights.explain_finding") as mock_explain, \
-             self._http_context("tenant-audit-ai"):
-            res = tuff_audit_aws(region="us-east-1", services="s3", include_global=True, explain_with_ai=True)
+        with (
+            patch("mcp_server.ai_insights.ai_configured", return_value=True),
+            patch("mcp_server.ai_insights.explain_finding") as mock_explain,
+            self._http_context("tenant-audit-ai"),
+        ):
+            res = tuff_audit_aws(
+                region="us-east-1",
+                services="s3",
+                include_global=True,
+                explain_with_ai=True,
+            )
         assert res["status"] == "quota_exceeded"
         assert res["status_code"] == 402
         mock_explain.assert_not_called()
 
     def test_http_rate_limit_enforced(self, http_db):
-        with patch("mcp_server.security.check_rate_limit", return_value=42) as mock_rl, \
-             self._http_context("tenant-rl"):
+        with (
+            patch("mcp_server.security.check_rate_limit", return_value=42) as mock_rl,
+            self._http_context("tenant-rl"),
+        ):
             res = tuff_audit_aws(region="us-east-1")
         assert res["status"] == "rate_limited"
         assert res["status_code"] == 429
@@ -1888,7 +2132,9 @@ class TestMCPHttpMultiTenantHardening:
         client = TestClient(app)
         with patch(
             "mcp_server.verify_mcp_bearer_token",
-            side_effect=ValueError("SECRET_INTERNAL_TOKEN_HINT sk-ant-1234567890abcdef1234"),
+            side_effect=ValueError(
+                "SECRET_INTERNAL_TOKEN_HINT sk-ant-1234567890abcdef1234"
+            ),
         ):
             resp = client.get("/mcp", headers={"Authorization": "Bearer anything"})
         assert resp.status_code == 401
@@ -1907,11 +2153,15 @@ class TestMCPHttpMultiTenantHardening:
         assert res["status"] == "failed"
         assert "supersecret" not in res["error"]
         assert "sk-1234567890" not in res["error"]
-        assert res["error"] == "Remediation failed. Verify resource state and permissions."
+        assert (
+            res["error"] == "Remediation failed. Verify resource state and permissions."
+        )
 
     def test_pro_tier_maps_to_startup_ai_limit(self, http_db):
         month = mcp_server._utcnow_naive().strftime("%Y-%m")
-        self._seed_subscription(http_db, "tenant-pro", tier="pro", ai_month=month, ai_used=49_999)
+        self._seed_subscription(
+            http_db, "tenant-pro", tier="pro", ai_month=month, ai_used=49_999
+        )
         reserved, _ = mcp_server._reserve_ai_quota("tenant-pro", 2, partial=True)
         assert reserved == 1
         reserved_next, _ = mcp_server._reserve_ai_quota("tenant-pro", 1, partial=False)

@@ -5,15 +5,15 @@ Revises:
 Create Date: 2026-12-21 00:00:00
 """
 
-from typing import Sequence, Union
+from collections.abc import Sequence
 
-from alembic import op
 import sqlalchemy as sa
+from alembic import op
 
 revision: str = "0001_baseline"
-down_revision: Union[str, Sequence[str], None] = None
-branch_labels: Union[str, Sequence[str], None] = None
-depends_on: Union[str, Sequence[str], None] = None
+down_revision: str | Sequence[str] | None = None
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
 
 
 def _ensure_index(
@@ -37,7 +37,9 @@ def upgrade() -> None:
         op.create_table(
             "user_subscriptions",
             sa.Column("user_id", sa.String(), nullable=False),
-            sa.Column("subscription_tier", sa.String(), nullable=False, server_default="free"),
+            sa.Column(
+                "subscription_tier", sa.String(), nullable=False, server_default="free"
+            ),
             sa.Column("ai_month", sa.String(), nullable=True),
             sa.Column("ai_used", sa.Integer(), nullable=True),
             sa.Column("razorpay_customer_id", sa.String(), nullable=True),
@@ -58,7 +60,9 @@ def upgrade() -> None:
             sa.PrimaryKeyConstraint("user_id"),
         )
     inspector = sa.inspect(bind)
-    _ensure_index(inspector, "user_subscriptions", "ix_user_subscriptions_user_id", ["user_id"])
+    _ensure_index(
+        inspector, "user_subscriptions", "ix_user_subscriptions_user_id", ["user_id"]
+    )
 
     if not inspector.has_table("paypal_sales"):
         op.create_table(
@@ -69,7 +73,12 @@ def upgrade() -> None:
             sa.PrimaryKeyConstraint("sale_id"),
         )
     inspector = sa.inspect(bind)
-    _ensure_index(inspector, "paypal_sales", "ix_paypal_sales_subscription_id", ["subscription_id"])
+    _ensure_index(
+        inspector,
+        "paypal_sales",
+        "ix_paypal_sales_subscription_id",
+        ["subscription_id"],
+    )
 
     if not inspector.has_table("razorpay_plans"):
         op.create_table(
@@ -106,7 +115,9 @@ def upgrade() -> None:
             sa.Column("threshold", sa.Float(), nullable=False),
             sa.Column("threshold_type", sa.String(), nullable=False),
             sa.Column("created_at", sa.DateTime(), nullable=True),
-            sa.Column("active", sa.Boolean(), nullable=True, server_default=sa.text("true")),
+            sa.Column(
+                "active", sa.Boolean(), nullable=True, server_default=sa.text("true")
+            ),
             sa.PrimaryKeyConstraint("id"),
         )
     inspector = sa.inspect(bind)
@@ -128,7 +139,9 @@ def upgrade() -> None:
             sa.PrimaryKeyConstraint("id"),
         )
     inspector = sa.inspect(bind)
-    _ensure_index(inspector, "triggered_alerts", "ix_triggered_alerts_user_id", ["user_id"])
+    _ensure_index(
+        inspector, "triggered_alerts", "ix_triggered_alerts_user_id", ["user_id"]
+    )
     _ensure_index(
         inspector,
         "triggered_alerts",
@@ -145,7 +158,9 @@ def upgrade() -> None:
             sa.Column("region", sa.String(), nullable=False),
             sa.Column("role_arn", sa.String(), nullable=True),
             sa.Column("findings", sa.JSON(), nullable=False),
-            sa.Column("findings_count", sa.Integer(), nullable=True, server_default="0"),
+            sa.Column(
+                "findings_count", sa.Integer(), nullable=True, server_default="0"
+            ),
             sa.Column("timestamp", sa.DateTime(), nullable=True),
             sa.Column("status", sa.String(), nullable=True, server_default="completed"),
             sa.Column("error_message", sa.String(), nullable=True),
@@ -153,9 +168,15 @@ def upgrade() -> None:
         )
     inspector = sa.inspect(bind)
     _ensure_index(
-        inspector, "infrastructure_logs", "ix_infrastructure_logs_scan_id", ["scan_id"], unique=True
+        inspector,
+        "infrastructure_logs",
+        "ix_infrastructure_logs_scan_id",
+        ["scan_id"],
+        unique=True,
     )
-    _ensure_index(inspector, "infrastructure_logs", "ix_infrastructure_logs_user_id", ["user_id"])
+    _ensure_index(
+        inspector, "infrastructure_logs", "ix_infrastructure_logs_user_id", ["user_id"]
+    )
     _ensure_index(
         inspector,
         "infrastructure_logs",
@@ -172,7 +193,9 @@ def upgrade() -> None:
             sa.Column("action_type", sa.String(), nullable=False),
             sa.Column("result", sa.JSON(), nullable=False),
             sa.Column("timestamp", sa.DateTime(), nullable=True),
-            sa.Column("execution_status", sa.String(), nullable=True, server_default="success"),
+            sa.Column(
+                "execution_status", sa.String(), nullable=True, server_default="success"
+            ),
             sa.PrimaryKeyConstraint("id"),
         )
     inspector = sa.inspect(bind)
@@ -199,15 +222,24 @@ def upgrade() -> None:
             sa.Column("user_id", sa.String(), nullable=False),
             sa.Column("external_id", sa.String(), nullable=False),
             sa.Column("role_arn", sa.String(), nullable=True),
-            sa.Column("region", sa.String(), nullable=False, server_default="us-east-1"),
+            sa.Column(
+                "region", sa.String(), nullable=False, server_default="us-east-1"
+            ),
             sa.Column("account_alias", sa.String(), nullable=True),
-            sa.Column("is_default", sa.Boolean(), nullable=False, server_default=sa.text("true")),
+            sa.Column(
+                "is_default",
+                sa.Boolean(),
+                nullable=False,
+                server_default=sa.text("true"),
+            ),
             sa.Column("created_at", sa.DateTime(), nullable=True),
             sa.Column("updated_at", sa.DateTime(), nullable=True),
             sa.PrimaryKeyConstraint("id"),
         )
     inspector = sa.inspect(bind)
-    _ensure_index(inspector, "aws_connections", "ix_aws_connections_user_id", ["user_id"])
+    _ensure_index(
+        inspector, "aws_connections", "ix_aws_connections_user_id", ["user_id"]
+    )
     _ensure_index(
         inspector,
         "aws_connections",
@@ -237,7 +269,10 @@ def upgrade() -> None:
         unique=True,
     )
     _ensure_index(
-        inspector, "payment_webhook_events", "ix_payment_webhook_events_user_id", ["user_id"]
+        inspector,
+        "payment_webhook_events",
+        "ix_payment_webhook_events_user_id",
+        ["user_id"],
     )
 
     if not inspector.has_table("notification_channels"):
@@ -247,13 +282,18 @@ def upgrade() -> None:
             sa.Column("user_id", sa.String(), nullable=False),
             sa.Column("channel_type", sa.String(), nullable=False),
             sa.Column("webhook_url", sa.String(), nullable=False),
-            sa.Column("enabled", sa.Boolean(), nullable=False, server_default=sa.text("true")),
+            sa.Column(
+                "enabled", sa.Boolean(), nullable=False, server_default=sa.text("true")
+            ),
             sa.Column("created_at", sa.DateTime(), nullable=True),
             sa.PrimaryKeyConstraint("id"),
         )
     inspector = sa.inspect(bind)
     _ensure_index(
-        inspector, "notification_channels", "ix_notification_channels_user_id", ["user_id"]
+        inspector,
+        "notification_channels",
+        "ix_notification_channels_user_id",
+        ["user_id"],
     )
 
 

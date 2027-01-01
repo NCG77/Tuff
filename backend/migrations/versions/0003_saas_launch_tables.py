@@ -5,15 +5,15 @@ Revises: 0002_rls_and_roles
 Create Date: 2026-12-21 00:00:02
 """
 
-from typing import Sequence, Union
+from collections.abc import Sequence
 
-from alembic import op
 import sqlalchemy as sa
+from alembic import op
 
 revision: str = "0003_saas_launch_tables"
-down_revision: Union[str, Sequence[str], None] = "0002_rls_and_roles"
-branch_labels: Union[str, Sequence[str], None] = None
-depends_on: Union[str, Sequence[str], None] = None
+down_revision: str | Sequence[str] | None = "0002_rls_and_roles"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
 
 _TENANT_EXPR = "NULLIF(current_setting('app.current_user_id', true), '')"
 _NEW_TENANT_TABLES = (
@@ -53,9 +53,18 @@ def upgrade() -> None:
     # 1. aws_connections webhook columns
     if inspector.has_table("aws_connections"):
         for name, col in (
-            ("webhook_token_hash", sa.Column("webhook_token_hash", sa.String(), nullable=True)),
-            ("webhook_topic_arn", sa.Column("webhook_topic_arn", sa.String(), nullable=True)),
-            ("webhook_created_at", sa.Column("webhook_created_at", sa.DateTime(), nullable=True)),
+            (
+                "webhook_token_hash",
+                sa.Column("webhook_token_hash", sa.String(), nullable=True),
+            ),
+            (
+                "webhook_topic_arn",
+                sa.Column("webhook_topic_arn", sa.String(), nullable=True),
+            ),
+            (
+                "webhook_created_at",
+                sa.Column("webhook_created_at", sa.DateTime(), nullable=True),
+            ),
         ):
             if not _has_column(inspector, "aws_connections", name):
                 op.add_column("aws_connections", col)
@@ -71,15 +80,27 @@ def upgrade() -> None:
     # 2. notification_channels encrypted storage + scoping + channel_type check
     if inspector.has_table("notification_channels"):
         with op.batch_alter_table("notification_channels") as batch_op:
-            if not _has_column(inspector, "notification_channels", "webhook_url_encrypted"):
-                batch_op.add_column(sa.Column("webhook_url_encrypted", sa.Text(), nullable=True))
-            if not _has_column(inspector, "notification_channels", "webhook_url_preview"):
-                batch_op.add_column(sa.Column("webhook_url_preview", sa.String(), nullable=True))
+            if not _has_column(
+                inspector, "notification_channels", "webhook_url_encrypted"
+            ):
+                batch_op.add_column(
+                    sa.Column("webhook_url_encrypted", sa.Text(), nullable=True)
+                )
+            if not _has_column(
+                inspector, "notification_channels", "webhook_url_preview"
+            ):
+                batch_op.add_column(
+                    sa.Column("webhook_url_preview", sa.String(), nullable=True)
+                )
             if not _has_column(inspector, "notification_channels", "connection_id"):
-                batch_op.add_column(sa.Column("connection_id", sa.Integer(), nullable=True))
+                batch_op.add_column(
+                    sa.Column("connection_id", sa.Integer(), nullable=True)
+                )
             if not _has_column(inspector, "notification_channels", "role_arn"):
                 batch_op.add_column(sa.Column("role_arn", sa.String(), nullable=True))
-            batch_op.alter_column("webhook_url", existing_type=sa.String(), nullable=True)
+            batch_op.alter_column(
+                "webhook_url", existing_type=sa.String(), nullable=True
+            )
             if not _has_check_constraint(
                 inspector, "notification_channels", "ck_notification_channels_type"
             ):
@@ -100,7 +121,9 @@ def upgrade() -> None:
         if not inspector.has_table(table):
             continue
         if not _has_column(inspector, table, "connection_id"):
-            op.add_column(table, sa.Column("connection_id", sa.Integer(), nullable=True))
+            op.add_column(
+                table, sa.Column("connection_id", sa.Integer(), nullable=True)
+            )
         if not _has_column(inspector, table, "role_arn"):
             op.add_column(table, sa.Column("role_arn", sa.String(), nullable=True))
         inspector = sa.inspect(bind)
@@ -117,7 +140,9 @@ def upgrade() -> None:
             if not _has_column(inspector, "action_logs", name):
                 op.add_column("action_logs", col)
         inspector = sa.inspect(bind)
-        _ensure_index(inspector, "action_logs", "ix_action_logs_connection_id", ["connection_id"])
+        _ensure_index(
+            inspector, "action_logs", "ix_action_logs_connection_id", ["connection_id"]
+        )
 
     # 5. New tables
     if not inspector.has_table("aws_webhook_events"):
@@ -129,7 +154,9 @@ def upgrade() -> None:
             sa.PrimaryKeyConstraint("message_id"),
         )
     inspector = sa.inspect(bind)
-    _ensure_index(inspector, "aws_webhook_events", "ix_aws_webhook_events_user_id", ["user_id"])
+    _ensure_index(
+        inspector, "aws_webhook_events", "ix_aws_webhook_events_user_id", ["user_id"]
+    )
 
     if not inspector.has_table("action_confirmations"):
         op.create_table(
@@ -156,7 +183,10 @@ def upgrade() -> None:
         )
     inspector = sa.inspect(bind)
     _ensure_index(
-        inspector, "action_confirmations", "ix_action_confirmations_user_id", ["user_id"]
+        inspector,
+        "action_confirmations",
+        "ix_action_confirmations_user_id",
+        ["user_id"],
     )
 
     if not inspector.has_table("remediation_jobs"):
@@ -176,7 +206,9 @@ def upgrade() -> None:
             sa.PrimaryKeyConstraint("id"),
         )
     inspector = sa.inspect(bind)
-    _ensure_index(inspector, "remediation_jobs", "ix_remediation_jobs_user_id", ["user_id"])
+    _ensure_index(
+        inspector, "remediation_jobs", "ix_remediation_jobs_user_id", ["user_id"]
+    )
 
     if not inspector.has_table("scan_schedules"):
         op.create_table(
@@ -186,9 +218,18 @@ def upgrade() -> None:
             sa.Column("connection_id", sa.Integer(), nullable=True),
             sa.Column("cadence", sa.String(), nullable=False),
             sa.Column("regions", sa.JSON(), nullable=False),
-            sa.Column("use_ai", sa.Boolean(), nullable=False, server_default=sa.text("false")),
-            sa.Column("send_digest", sa.Boolean(), nullable=False, server_default=sa.text("true")),
-            sa.Column("enabled", sa.Boolean(), nullable=False, server_default=sa.text("true")),
+            sa.Column(
+                "use_ai", sa.Boolean(), nullable=False, server_default=sa.text("false")
+            ),
+            sa.Column(
+                "send_digest",
+                sa.Boolean(),
+                nullable=False,
+                server_default=sa.text("true"),
+            ),
+            sa.Column(
+                "enabled", sa.Boolean(), nullable=False, server_default=sa.text("true")
+            ),
             sa.Column("last_run_at", sa.DateTime(), nullable=True),
             sa.Column("next_run_at", sa.DateTime(), nullable=True),
             sa.Column("last_status", sa.String(), nullable=True),
@@ -200,9 +241,14 @@ def upgrade() -> None:
     inspector = sa.inspect(bind)
     _ensure_index(inspector, "scan_schedules", "ix_scan_schedules_user_id", ["user_id"])
     _ensure_index(
-        inspector, "scan_schedules", "ix_scan_schedules_connection_id", ["connection_id"]
+        inspector,
+        "scan_schedules",
+        "ix_scan_schedules_connection_id",
+        ["connection_id"],
     )
-    _ensure_index(inspector, "scan_schedules", "ix_scan_schedules_next_run_at", ["next_run_at"])
+    _ensure_index(
+        inspector, "scan_schedules", "ix_scan_schedules_next_run_at", ["next_run_at"]
+    )
 
     # Global non-tenant price cache (no RLS)
     if not inspector.has_table("aws_price_cache"):
@@ -262,8 +308,12 @@ def downgrade() -> None:
         for table in _NEW_TENANT_TABLES:
             if inspector.has_table(table):
                 policy = f"tuff_tenant_isolation_{table}"
-                op.execute(sa.text(f'DROP POLICY IF EXISTS "{policy}" ON public.{table}'))
-                op.execute(sa.text(f"ALTER TABLE public.{table} DISABLE ROW LEVEL SECURITY"))
+                op.execute(
+                    sa.text(f'DROP POLICY IF EXISTS "{policy}" ON public.{table}')
+                )
+                op.execute(
+                    sa.text(f"ALTER TABLE public.{table} DISABLE ROW LEVEL SECURITY")
+                )
 
     for table in (
         "aws_price_cache",
@@ -309,7 +359,12 @@ def downgrade() -> None:
                 inspector, "notification_channels", "ck_notification_channels_type"
             ):
                 batch_op.drop_constraint("ck_notification_channels_type", type_="check")
-            for col in ("role_arn", "connection_id", "webhook_url_preview", "webhook_url_encrypted"):
+            for col in (
+                "role_arn",
+                "connection_id",
+                "webhook_url_preview",
+                "webhook_url_encrypted",
+            ):
                 if _has_column(inspector, "notification_channels", col):
                     batch_op.drop_column(col)
 
@@ -320,6 +375,10 @@ def downgrade() -> None:
                 idx["name"] for idx in inspector.get_indexes("aws_connections")
             }:
                 batch_op.drop_index("ix_aws_connections_webhook_token_hash")
-            for col in ("webhook_created_at", "webhook_topic_arn", "webhook_token_hash"):
+            for col in (
+                "webhook_created_at",
+                "webhook_topic_arn",
+                "webhook_token_hash",
+            ):
                 if _has_column(inspector, "aws_connections", col):
                     batch_op.drop_column(col)

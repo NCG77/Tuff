@@ -5,7 +5,7 @@ import os
 import sys
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -16,22 +16,21 @@ _BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _BACKEND_DIR not in sys.path:
     sys.path.insert(0, _BACKEND_DIR)
 
+import aws_pricing
 from aws_engine import (
-    AWSEngine,
     MAX_PARALLEL_S3_BUCKETS,
     SCANNER_GROUPS,
     SENSITIVE_PUBLIC_PORTS,
+    AWSEngine,
+    _hcl_escape,
+    _monthly_ebs_cost,
+    _monthly_ec2_cost,
+    _monthly_rds_cost,
     build_terraform_onboarding_module,
     generate_remediation_artifacts,
     normalize_service_filter,
-    _hcl_escape,
-    _monthly_ec2_cost,
-    _monthly_rds_cost,
-    _monthly_ebs_cost,
     suggest_smaller_type,
-    LOOKBACK_DAYS,
 )
-import aws_pricing
 
 
 class TestAWSEngineInitialization:
@@ -69,11 +68,13 @@ class TestAWSEngineInitialization:
     @patch("aws_engine.boto3.Session")
     def test_init_with_partial_credentials(self, mock_session_cls):
         """When only one of access key or secret key is provided, neither should be passed to Session."""
-        engine1 = AWSEngine(aws_access_key="AKIAEXAMPLE", aws_secret_key=None, region_name="eu-west-1")
+        AWSEngine(
+            aws_access_key="AKIAEXAMPLE", aws_secret_key=None, region_name="eu-west-1"
+        )
         mock_session_cls.assert_called_with(region_name="eu-west-1")
 
         mock_session_cls.reset_mock()
-        engine2 = AWSEngine(aws_access_key=None, aws_secret_key="secret", region_name="eu-west-1")
+        AWSEngine(aws_access_key=None, aws_secret_key="secret", region_name="eu-west-1")
         mock_session_cls.assert_called_with(region_name="eu-west-1")
 
     @patch("aws_engine.boto3.Session")
@@ -85,12 +86,16 @@ class TestAWSEngineInitialization:
         engine = AWSEngine()
         client = engine.client("ec2")
 
-        mock_session_inst.client.assert_called_once_with("ec2", config=engine._client_config)
+        mock_session_inst.client.assert_called_once_with(
+            "ec2", config=engine._client_config
+        )
         assert client == mock_session_inst.client.return_value
 
     @patch("aws_engine.boto3.Session")
     @patch("aws_engine.boto3.client")
-    def test_init_with_role_arn_and_external_id(self, mock_boto_client, mock_session_cls):
+    def test_init_with_role_arn_and_external_id(
+        self, mock_boto_client, mock_session_cls
+    ):
         """When role_arn is provided, AWSEngine calls sts:AssumeRole with ExternalId."""
         mock_sts = MagicMock()
         mock_sts.assume_role.return_value = {
@@ -129,7 +134,9 @@ class TestAWSEngineInitialization:
 
     @patch("aws_engine.boto3.Session")
     @patch("aws_engine.boto3.client")
-    def test_init_with_role_arn_without_external_id_rejected_by_default(self, mock_boto_client, mock_session_cls):
+    def test_init_with_role_arn_without_external_id_rejected_by_default(
+        self, mock_boto_client, mock_session_cls
+    ):
         with pytest.raises(ValueError, match="external_id is required"):
             AWSEngine(
                 region="eu-west-1",
@@ -139,7 +146,9 @@ class TestAWSEngineInitialization:
 
     @patch("aws_engine.boto3.Session")
     @patch("aws_engine.boto3.client")
-    def test_init_with_role_arn_without_external_id_explicit_override(self, mock_boto_client, mock_session_cls):
+    def test_init_with_role_arn_without_external_id_explicit_override(
+        self, mock_boto_client, mock_session_cls
+    ):
         mock_sts = MagicMock()
         mock_sts.assume_role.return_value = {
             "Credentials": {
@@ -208,7 +217,7 @@ class TestCostHelpers:
         assert suggest_smaller_type("t3.unknownsize") == "t3.micro"
 
     def test_instance_age_hours(self):
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         inst_with_time = {"LaunchTime": now - timedelta(hours=5)}
         age = AWSEngine._instance_age_hours(inst_with_time)
         assert age is not None
@@ -231,7 +240,7 @@ class TestScanFunctions:
         mock_ec2 = MagicMock()
         mock_cw = MagicMock()
 
-        launch_time = datetime.now(timezone.utc) - timedelta(days=5)
+        launch_time = datetime.now(UTC) - timedelta(days=5)
         instance = {
             "InstanceId": "i-0123456789abcdef0",
             "InstanceType": "t3.medium",
@@ -240,7 +249,9 @@ class TestScanFunctions:
         }
 
         paginator = MagicMock()
-        paginator.paginate.return_value = [{"Reservations": [{"Instances": [instance]}]}]
+        paginator.paginate.return_value = [
+            {"Reservations": [{"Instances": [instance]}]}
+        ]
         mock_ec2.get_paginator.return_value = paginator
 
         # Low CPU and low network metrics
@@ -275,7 +286,7 @@ class TestScanFunctions:
         mock_ec2 = MagicMock()
         mock_cw = MagicMock()
 
-        launch_time = datetime.now(timezone.utc) - timedelta(days=5)
+        launch_time = datetime.now(UTC) - timedelta(days=5)
         instance = {
             "InstanceId": "i-active12345",
             "InstanceType": "t3.medium",
@@ -284,7 +295,9 @@ class TestScanFunctions:
         }
 
         paginator = MagicMock()
-        paginator.paginate.return_value = [{"Reservations": [{"Instances": [instance]}]}]
+        paginator.paginate.return_value = [
+            {"Reservations": [{"Instances": [instance]}]}
+        ]
         mock_ec2.get_paginator.return_value = paginator
 
         # High CPU (active)
@@ -304,25 +317,31 @@ class TestScanFunctions:
 
     def test_scan_stopped_ec2(self, mock_engine):
         mock_ec2 = MagicMock()
-        stopped_time = datetime.now(timezone.utc) - timedelta(days=3)
+        stopped_time = datetime.now(UTC) - timedelta(days=3)
         instance = {
             "InstanceId": "i-stopped123",
             "InstanceType": "t3.medium",
             "StateTransitionReason": f"User initiated ({stopped_time.strftime('%Y-%m-%d %H:%M:%S')} GMT)",
-            "BlockDeviceMappings": [
-                {"Ebs": {"VolumeId": "vol-12345"}}
-            ],
+            "BlockDeviceMappings": [{"Ebs": {"VolumeId": "vol-12345"}}],
             "Tags": [],
         }
 
         def get_paginator(name):
             if name == "describe_instances":
                 p = MagicMock()
-                p.paginate.return_value = [{"Reservations": [{"Instances": [instance]}]}]
+                p.paginate.return_value = [
+                    {"Reservations": [{"Instances": [instance]}]}
+                ]
                 return p
             elif name == "describe_volumes":
                 p = MagicMock()
-                p.paginate.return_value = [{"Volumes": [{"VolumeId": "vol-12345", "Size": 100, "VolumeType": "gp3"}]}]
+                p.paginate.return_value = [
+                    {
+                        "Volumes": [
+                            {"VolumeId": "vol-12345", "Size": 100, "VolumeType": "gp3"}
+                        ]
+                    }
+                ]
                 return p
             return MagicMock()
 
@@ -337,7 +356,7 @@ class TestScanFunctions:
 
     def test_scan_zombie_ebs(self, mock_engine):
         mock_ec2 = MagicMock()
-        create_time = datetime.now(timezone.utc) - timedelta(days=10)
+        create_time = datetime.now(UTC) - timedelta(days=10)
         volume = {
             "VolumeId": "vol-idle999",
             "Size": 50,
@@ -667,15 +686,23 @@ class TestScanFunctions:
         assert "t3.large" in findings[0]["recommendation"]
 
     def test_execute_full_scan_aggregates_and_deduplicates(self, mock_engine):
-        mock_engine.scan_zombie_ec2 = MagicMock(return_value=[
-            {"resource_id": "i-1", "resource_type": "EC2", "issue": "Idle Instance"}
-        ])
+        mock_engine.scan_zombie_ec2 = MagicMock(
+            return_value=[
+                {"resource_id": "i-1", "resource_type": "EC2", "issue": "Idle Instance"}
+            ]
+        )
         mock_engine.scan_stopped_ec2 = MagicMock(return_value=[])
         mock_engine.scan_zombie_ebs = MagicMock(return_value=[])
         mock_engine.scan_gp2_volumes = MagicMock(return_value=[])
-        mock_engine.scan_public_s3 = MagicMock(return_value=[
-            {"resource_id": "bucket-1", "resource_type": "S3_Bucket", "issue": "Public Access Block Disabled"}
-        ])
+        mock_engine.scan_public_s3 = MagicMock(
+            return_value=[
+                {
+                    "resource_id": "bucket-1",
+                    "resource_type": "S3_Bucket",
+                    "issue": "Public Access Block Disabled",
+                }
+            ]
+        )
         mock_engine.scan_s3_hardening = MagicMock(return_value=[])
         mock_engine.scan_rds = MagicMock(return_value=[])
         mock_engine.scan_vpc = MagicMock(return_value=[])
@@ -704,9 +731,24 @@ class TestScanFunctions:
 
     def test_deduplicate_helper(self):
         items = [
-            {"resource_id": "i-1", "resource_type": "EC2", "issue": "Scaling Candidate", "val": 10},
-            {"resource_id": "i-1", "resource_type": "EC2", "issue": "Idle Instance", "val": 20},
-            {"resource_id": "r-2", "resource_type": "RDS", "issue": "Idle Database Instance", "val": 30},
+            {
+                "resource_id": "i-1",
+                "resource_type": "EC2",
+                "issue": "Scaling Candidate",
+                "val": 10,
+            },
+            {
+                "resource_id": "i-1",
+                "resource_type": "EC2",
+                "issue": "Idle Instance",
+                "val": 20,
+            },
+            {
+                "resource_id": "r-2",
+                "resource_type": "RDS",
+                "issue": "Idle Database Instance",
+                "val": 30,
+            },
         ]
         deduped = AWSEngine._deduplicate(items)
         assert len(deduped) == 2
@@ -736,15 +778,25 @@ class TestAWSEngineAssertions:
 
         # In-use volume should raise RuntimeError
         mock_ec2.describe_volumes.return_value = {
-            "Volumes": [{"VolumeId": "vol-1", "State": "in-use", "Attachments": [{"InstanceId": "i-1"}]}]
+            "Volumes": [
+                {
+                    "VolumeId": "vol-1",
+                    "State": "in-use",
+                    "Attachments": [{"InstanceId": "i-1"}],
+                }
+            ]
         }
-        with pytest.raises(RuntimeError, match="Detach it in AWS before Tuff can delete it"):
+        with pytest.raises(
+            RuntimeError, match="Detach it in AWS before Tuff can delete it"
+        ):
             mock_engine.assert_volume_deletable("vol-1")
 
     def test_assert_instance_exists_and_terminable(self, mock_engine):
         mock_ec2 = MagicMock()
         mock_ec2.describe_instances.return_value = {
-            "Reservations": [{"Instances": [{"InstanceId": "i-1", "State": {"Name": "running"}}]}]
+            "Reservations": [
+                {"Instances": [{"InstanceId": "i-1", "State": {"Name": "running"}}]}
+            ]
         }
         mock_ec2.describe_instance_attribute.return_value = {
             "DisableApiTermination": {"Value": False}
@@ -759,7 +811,9 @@ class TestAWSEngineAssertions:
 
         # Terminated instance is not terminable
         mock_ec2.describe_instances.return_value = {
-            "Reservations": [{"Instances": [{"InstanceId": "i-1", "State": {"Name": "terminated"}}]}]
+            "Reservations": [
+                {"Instances": [{"InstanceId": "i-1", "State": {"Name": "terminated"}}]}
+            ]
         }
         with pytest.raises(RuntimeError, match="already terminated"):
             mock_engine.assert_instance_terminable("i-1")
@@ -767,7 +821,9 @@ class TestAWSEngineAssertions:
     def test_assert_instance_stoppable(self, mock_engine):
         mock_ec2 = MagicMock()
         mock_ec2.describe_instances.return_value = {
-            "Reservations": [{"Instances": [{"InstanceId": "i-1", "State": {"Name": "stopped"}}]}]
+            "Reservations": [
+                {"Instances": [{"InstanceId": "i-1", "State": {"Name": "stopped"}}]}
+            ]
         }
         mock_engine.client = MagicMock(return_value=mock_ec2)
 
@@ -776,14 +832,22 @@ class TestAWSEngineAssertions:
 
         # Running instance passes
         mock_ec2.describe_instances.return_value = {
-            "Reservations": [{"Instances": [{"InstanceId": "i-1", "State": {"Name": "running"}}]}]
+            "Reservations": [
+                {"Instances": [{"InstanceId": "i-1", "State": {"Name": "running"}}]}
+            ]
         }
         mock_engine.assert_instance_stoppable("i-1")
 
     def test_assert_rds_stoppable(self, mock_engine):
         mock_rds = MagicMock()
         mock_rds.describe_db_instances.return_value = {
-            "DBInstances": [{"DBInstanceIdentifier": "db-1", "DBInstanceStatus": "available", "Engine": "postgres"}]
+            "DBInstances": [
+                {
+                    "DBInstanceIdentifier": "db-1",
+                    "DBInstanceStatus": "available",
+                    "Engine": "postgres",
+                }
+            ]
         }
         mock_engine.client = MagicMock(return_value=mock_rds)
 
@@ -792,9 +856,17 @@ class TestAWSEngineAssertions:
 
         # Stopped RDS raises RuntimeError
         mock_rds.describe_db_instances.return_value = {
-            "DBInstances": [{"DBInstanceIdentifier": "db-1", "DBInstanceStatus": "stopped", "Engine": "postgres"}]
+            "DBInstances": [
+                {
+                    "DBInstanceIdentifier": "db-1",
+                    "DBInstanceStatus": "stopped",
+                    "Engine": "postgres",
+                }
+            ]
         }
-        with pytest.raises(RuntimeError, match="Wait until it is available, then retry"):
+        with pytest.raises(
+            RuntimeError, match="Wait until it is available, then retry"
+        ):
             mock_engine.assert_rds_stoppable("db-1")
 
         # RDS not found raises RuntimeError
@@ -804,7 +876,13 @@ class TestAWSEngineAssertions:
 
         # Aurora RDS raises RuntimeError
         mock_rds.describe_db_instances.return_value = {
-            "DBInstances": [{"DBInstanceIdentifier": "db-aurora", "DBInstanceStatus": "available", "Engine": "aurora-postgresql"}]
+            "DBInstances": [
+                {
+                    "DBInstanceIdentifier": "db-aurora",
+                    "DBInstanceStatus": "available",
+                    "Engine": "aurora-postgresql",
+                }
+            ]
         }
         with pytest.raises(RuntimeError, match="Aurora"):
             mock_engine.assert_rds_stoppable("db-aurora")
@@ -820,7 +898,9 @@ class TestAWSEngineAssertions:
     def test_assert_instance_terminable_protection_enabled(self, mock_engine):
         mock_ec2 = MagicMock()
         mock_ec2.describe_instances.return_value = {
-            "Reservations": [{"Instances": [{"InstanceId": "i-1", "State": {"Name": "running"}}]}]
+            "Reservations": [
+                {"Instances": [{"InstanceId": "i-1", "State": {"Name": "running"}}]}
+            ]
         }
         mock_ec2.describe_instance_attribute.return_value = {
             "DisableApiTermination": {"Value": True}
@@ -840,34 +920,42 @@ class TestAWSEngineAssertions:
             mock_engine.delete_vpc_safely("vpc-missing")
 
         # Refuse to delete default VPC
-        mock_ec2.describe_vpcs.return_value = {"Vpcs": [{"VpcId": "vpc-def", "IsDefault": True}]}
+        mock_ec2.describe_vpcs.return_value = {
+            "Vpcs": [{"VpcId": "vpc-def", "IsDefault": True}]
+        }
         with pytest.raises(RuntimeError, match="Refusing to delete default VPC"):
             mock_engine.delete_vpc_safely("vpc-def")
 
         # Hard blockers present
-        mock_ec2.describe_vpcs.return_value = {"Vpcs": [{"VpcId": "vpc-custom", "IsDefault": False}]}
-        mock_engine._vpc_dependency_inventory = MagicMock(return_value={
-            "hard_blockers": ["1 active NAT gateway(s)"],
-            "internet_gateway_ids": [],
-            "egress_only_igw_ids": [],
-            "route_tables": [],
-            "non_default_acl_ids": [],
-            "non_default_sg_ids": [],
-            "subnet_ids": [],
-        })
+        mock_ec2.describe_vpcs.return_value = {
+            "Vpcs": [{"VpcId": "vpc-custom", "IsDefault": False}]
+        }
+        mock_engine._vpc_dependency_inventory = MagicMock(
+            return_value={
+                "hard_blockers": ["1 active NAT gateway(s)"],
+                "internet_gateway_ids": [],
+                "egress_only_igw_ids": [],
+                "route_tables": [],
+                "non_default_acl_ids": [],
+                "non_default_sg_ids": [],
+                "subnet_ids": [],
+            }
+        )
         with pytest.raises(RuntimeError, match="blocking dependencies"):
             mock_engine.delete_vpc_safely("vpc-custom")
 
         # Success case
-        mock_engine._vpc_dependency_inventory = MagicMock(return_value={
-            "hard_blockers": [],
-            "internet_gateway_ids": ["igw-1"],
-            "egress_only_igw_ids": ["eigw-1"],
-            "route_tables": [{"RouteTableId": "rt-1", "Associations": []}],
-            "non_default_acl_ids": ["acl-1"],
-            "non_default_sg_ids": ["sg-1"],
-            "subnet_ids": ["subnet-1"],
-        })
+        mock_engine._vpc_dependency_inventory = MagicMock(
+            return_value={
+                "hard_blockers": [],
+                "internet_gateway_ids": ["igw-1"],
+                "egress_only_igw_ids": ["eigw-1"],
+                "route_tables": [{"RouteTableId": "rt-1", "Associations": []}],
+                "non_default_acl_ids": ["acl-1"],
+                "non_default_sg_ids": ["sg-1"],
+                "subnet_ids": ["subnet-1"],
+            }
+        )
         msg = mock_engine.delete_vpc_safely("vpc-custom")
         assert "Ordered VPC cleanup complete" in msg
         mock_ec2.delete_vpc.assert_called_once_with(VpcId="vpc-custom")
@@ -881,10 +969,12 @@ class TestExtendedScannersAndRemediation:
         with patch("aws_engine.boto3.Session"):
             return AWSEngine(region="us-east-1")
 
-    def test_scan_nat_gateways_flags_idle_and_skips_active_or_brand_new(self, mock_engine):
+    def test_scan_nat_gateways_flags_idle_and_skips_active_or_brand_new(
+        self, mock_engine
+    ):
         mock_ec2 = MagicMock()
         mock_cw = MagicMock()
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
 
         mock_ec2.describe_nat_gateways.side_effect = [
             {
@@ -947,8 +1037,16 @@ class TestExtendedScannersAndRemediation:
         mock_ec2 = MagicMock()
         mock_ec2.describe_addresses.return_value = {
             "Addresses": [
-                {"AllocationId": "eipalloc-attached", "AssociationId": "eipassoc-1", "PublicIp": "1.2.3.4"},
-                {"AllocationId": "eipalloc-idle", "PublicIp": "5.6.7.8", "Domain": "vpc"},
+                {
+                    "AllocationId": "eipalloc-attached",
+                    "AssociationId": "eipassoc-1",
+                    "PublicIp": "1.2.3.4",
+                },
+                {
+                    "AllocationId": "eipalloc-idle",
+                    "PublicIp": "5.6.7.8",
+                    "Domain": "vpc",
+                },
             ]
         }
         mock_engine.client = MagicMock(return_value=mock_ec2)
@@ -962,7 +1060,7 @@ class TestExtendedScannersAndRemediation:
 
     def test_scan_aged_snapshots(self, mock_engine):
         mock_ec2 = MagicMock()
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         mock_ec2.describe_snapshots.side_effect = [
             {
                 "Snapshots": [
@@ -999,7 +1097,7 @@ class TestExtendedScannersAndRemediation:
     def test_scan_idle_load_balancers(self, mock_engine):
         mock_elbv2 = MagicMock()
         mock_cw = MagicMock()
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
 
         mock_elbv2.describe_load_balancers.side_effect = [
             {
@@ -1060,8 +1158,15 @@ class TestExtendedScannersAndRemediation:
         mock_logs.describe_log_groups.side_effect = [
             {
                 "logGroups": [
-                    {"logGroupName": "/aws/lambda/no-retention", "storedBytes": 2 * (1024 ** 3)},
-                    {"logGroupName": "/aws/lambda/has-retention", "retentionInDays": 14, "storedBytes": 1024 ** 3},
+                    {
+                        "logGroupName": "/aws/lambda/no-retention",
+                        "storedBytes": 2 * (1024**3),
+                    },
+                    {
+                        "logGroupName": "/aws/lambda/has-retention",
+                        "retentionInDays": 14,
+                        "storedBytes": 1024**3,
+                    },
                 ],
                 "nextToken": "tok-2",
             },
@@ -1098,72 +1203,91 @@ class TestExtendedScannersAndRemediation:
             mock_engine.snapshot_volume_before_delete("")
 
     def test_generate_remediation_artifacts_across_types(self):
-        ec2_scale = generate_remediation_artifacts({
-            "resource_id": "i-1",
-            "resource_type": "EC2",
-            "issue": "Scaling Candidate",
-            "region": "us-west-2",
-            "metrics": {"current_instance_type": "t3.large", "suggested_type": "t3.medium"},
-        })
+        ec2_scale = generate_remediation_artifacts(
+            {
+                "resource_id": "i-1",
+                "resource_type": "EC2",
+                "issue": "Scaling Candidate",
+                "region": "us-west-2",
+                "metrics": {
+                    "current_instance_type": "t3.large",
+                    "suggested_type": "t3.medium",
+                },
+            }
+        )
         assert "modify-instance-attribute" in ec2_scale["cli_command"]
         assert "t3.medium" in ec2_scale["terraform_diff"]
         assert ec2_scale["reversible"] is True
 
-        ebs = generate_remediation_artifacts({
-            "resource_id": "vol-1",
-            "resource_type": "EBS_Volume",
-            "issue": "Unattached Volume",
-            "region": "us-east-1",
-        })
+        ebs = generate_remediation_artifacts(
+            {
+                "resource_id": "vol-1",
+                "resource_type": "EBS_Volume",
+                "issue": "Unattached Volume",
+                "region": "us-east-1",
+            }
+        )
         assert "create-snapshot" in ebs["cli_command"]
         assert "delete-volume" in ebs["cli_command"]
         assert ebs["reversible"] is False
 
-        nat = generate_remediation_artifacts({
-            "resource_id": "nat-1",
-            "resource_type": "nat_gateway",
-            "issue": "Idle NAT Gateway",
-            "region": "us-east-1",
-        })
+        nat = generate_remediation_artifacts(
+            {
+                "resource_id": "nat-1",
+                "resource_type": "nat_gateway",
+                "issue": "Idle NAT Gateway",
+                "region": "us-east-1",
+            }
+        )
         assert "delete-nat-gateway" in nat["cli_command"]
 
-        eip = generate_remediation_artifacts({
-            "resource_id": "eipalloc-1",
-            "resource_type": "elastic_ip",
-            "issue": "Unattached Elastic IP",
-            "region": "us-east-1",
-        })
+        eip = generate_remediation_artifacts(
+            {
+                "resource_id": "eipalloc-1",
+                "resource_type": "elastic_ip",
+                "issue": "Unattached Elastic IP",
+                "region": "us-east-1",
+            }
+        )
         assert "release-address --allocation-id eipalloc-1" in eip["cli_command"]
 
-        logs = generate_remediation_artifacts({
-            "resource_id": "/aws/lambda/fn",
-            "resource_type": "cloudwatch_log_group",
-            "issue": "Unbounded Log Retention",
-            "region": "us-east-1",
-        })
+        logs = generate_remediation_artifacts(
+            {
+                "resource_id": "/aws/lambda/fn",
+                "resource_type": "cloudwatch_log_group",
+                "issue": "Unbounded Log Retention",
+                "region": "us-east-1",
+            }
+        )
         assert "put-retention-policy" in logs["cli_command"]
         assert "retention_in_days = 30" in logs["terraform_diff"]
 
-        vpc_blocked = generate_remediation_artifacts({
-            "resource_id": "vpc-def",
-            "resource_type": "VPC",
-            "issue": "Unused VPC",
-            "region": "us-east-1",
-            "metrics": {"is_default": True},
-        })
+        vpc_blocked = generate_remediation_artifacts(
+            {
+                "resource_id": "vpc-def",
+                "resource_type": "VPC",
+                "issue": "Unused VPC",
+                "region": "us-east-1",
+                "metrics": {"is_default": True},
+            }
+        )
         assert "describe-network-interfaces" in vpc_blocked["cli_command"]
 
-    def test_generate_least_privilege_policy_from_cloudtrail_with_access_analyzer(self, mock_engine):
+    def test_generate_least_privilege_policy_from_cloudtrail_with_access_analyzer(
+        self, mock_engine
+    ):
         mock_ct = MagicMock()
         mock_ct.lookup_events.return_value = {
             "Events": [
                 {
                     "EventSource": "ec2.amazonaws.com",
                     "EventName": "DescribeInstances",
-                    "CloudTrailEvent": json.dumps({
-                        "eventSource": "ec2.amazonaws.com",
-                        "eventName": "DescribeInstances",
-                    }),
+                    "CloudTrailEvent": json.dumps(
+                        {
+                            "eventSource": "ec2.amazonaws.com",
+                            "eventName": "DescribeInstances",
+                        }
+                    ),
                 },
                 {
                     "EventSource": "s3.amazonaws.com",
@@ -1193,7 +1317,9 @@ class TestExtendedScannersAndRemediation:
         ]
         mock_aa.validate_policy.assert_called_once()
 
-    def test_generate_least_privilege_policy_access_analyzer_fallback(self, mock_engine):
+    def test_generate_least_privilege_policy_access_analyzer_fallback(
+        self, mock_engine
+    ):
         mock_ct = MagicMock()
         mock_ct.lookup_events.return_value = {
             "Events": [
@@ -1213,7 +1339,9 @@ class TestExtendedScannersAndRemediation:
             side_effect=lambda svc: mock_ct if svc == "cloudtrail" else mock_aa
         )
 
-        result = mock_engine.generate_least_privilege_policy_from_cloudtrail("audit-role")
+        result = mock_engine.generate_least_privilege_policy_from_cloudtrail(
+            "audit-role"
+        )
         assert result["validation_status"] == "UNAVAILABLE"
         assert result["actions_count"] == 1
         assert result["policy"]["Statement"][0]["Action"] == ["rds:DescribeDBInstances"]
@@ -1227,7 +1355,9 @@ class TestSecurityGroupAndAIEndpointScanners:
         with patch("aws_engine.boto3.Session"):
             return AWSEngine(region="us-east-1")
 
-    def test_scan_open_security_groups_flags_ssh_rdp_all_traffic_and_ignores_restricted(self, mock_engine):
+    def test_scan_open_security_groups_flags_ssh_rdp_all_traffic_and_ignores_restricted(
+        self, mock_engine
+    ):
         mock_ec2 = MagicMock()
         mock_ec2.describe_security_groups.side_effect = [
             {
@@ -1336,7 +1466,9 @@ class TestSecurityGroupAndAIEndpointScanners:
         assert all_finding["metrics"]["primary_protocol"] == "-1"
         assert all_finding["metrics"]["primary_cidr"] == "0.0.0.0/0"
 
-    def test_revoke_security_group_ingress_explicit_and_autodiscovery_and_errors(self, mock_engine):
+    def test_revoke_security_group_ingress_explicit_and_autodiscovery_and_errors(
+        self, mock_engine
+    ):
         mock_ec2 = MagicMock()
         mock_engine.client = MagicMock(return_value=mock_ec2)
 
@@ -1349,7 +1481,12 @@ class TestSecurityGroupAndAIEndpointScanners:
         mock_ec2.revoke_security_group_ingress.assert_called_once_with(
             GroupId="sg-111",
             IpPermissions=[
-                {"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]}
+                {
+                    "IpProtocol": "tcp",
+                    "FromPort": 22,
+                    "ToPort": 22,
+                    "IpRanges": [{"CidrIp": "0.0.0.0/0"}],
+                }
             ],
         )
 
@@ -1362,7 +1499,12 @@ class TestSecurityGroupAndAIEndpointScanners:
         mock_ec2.revoke_security_group_ingress.assert_called_once_with(
             GroupId="sg-222",
             IpPermissions=[
-                {"IpProtocol": "tcp", "FromPort": 3389, "ToPort": 3389, "Ipv6Ranges": [{"CidrIpv6": "::/0"}]}
+                {
+                    "IpProtocol": "tcp",
+                    "FromPort": 3389,
+                    "ToPort": 3389,
+                    "Ipv6Ranges": [{"CidrIpv6": "::/0"}],
+                }
             ],
         )
 
@@ -1377,7 +1519,10 @@ class TestSecurityGroupAndAIEndpointScanners:
                             "IpProtocol": "tcp",
                             "FromPort": 22,
                             "ToPort": 22,
-                            "IpRanges": [{"CidrIp": "0.0.0.0/0"}, {"CidrIp": "10.0.0.0/8"}],
+                            "IpRanges": [
+                                {"CidrIp": "0.0.0.0/0"},
+                                {"CidrIp": "10.0.0.0/8"},
+                            ],
                         },
                         {
                             "IpProtocol": "-1",
@@ -1393,7 +1538,12 @@ class TestSecurityGroupAndAIEndpointScanners:
         mock_ec2.revoke_security_group_ingress.assert_called_once_with(
             GroupId="sg-auto",
             IpPermissions=[
-                {"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]},
+                {
+                    "IpProtocol": "tcp",
+                    "FromPort": 22,
+                    "ToPort": 22,
+                    "IpRanges": [{"CidrIp": "0.0.0.0/0"}],
+                },
                 {"IpProtocol": "-1", "Ipv6Ranges": [{"CidrIpv6": "::/0"}]},
             ],
         )
@@ -1415,7 +1565,10 @@ class TestSecurityGroupAndAIEndpointScanners:
                 }
             ]
         }
-        with pytest.raises(RuntimeError, match="No exposed public SSH/RDP/DB/cache/admin/all-traffic ingress rules"):
+        with pytest.raises(
+            RuntimeError,
+            match="No exposed public SSH/RDP/DB/cache/admin/all-traffic ingress rules",
+        ):
             mock_engine.revoke_security_group_ingress("sg-safe")
         mock_ec2.revoke_security_group_ingress.assert_not_called()
 
@@ -1427,14 +1580,23 @@ class TestSecurityGroupAndAIEndpointScanners:
         mock_sm = MagicMock()
         mock_cw = MagicMock()
         mock_bedrock = MagicMock()
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
 
         mock_sm.list_endpoints.return_value = {
             "Endpoints": [
-                {"EndpointName": "idle-gpu-ep", "CreationTime": now - timedelta(days=5)},
-                {"EndpointName": "idle-cpu-ep", "CreationTime": now - timedelta(days=5)},
+                {
+                    "EndpointName": "idle-gpu-ep",
+                    "CreationTime": now - timedelta(days=5),
+                },
+                {
+                    "EndpointName": "idle-cpu-ep",
+                    "CreationTime": now - timedelta(days=5),
+                },
                 {"EndpointName": "active-ep", "CreationTime": now - timedelta(days=5)},
-                {"EndpointName": "brand-new-ep", "CreationTime": now - timedelta(hours=2)},
+                {
+                    "EndpointName": "brand-new-ep",
+                    "CreationTime": now - timedelta(hours=2),
+                },
             ]
         }
 
@@ -1535,22 +1697,33 @@ class TestSecurityGroupAndAIEndpointScanners:
         assert bedrock_f["actionable"] is False
         assert bedrock_f["manual_review"] is True
 
-    def test_scan_idle_ai_endpoints_bedrock_client_error_graceful_fallback(self, mock_engine):
+    def test_scan_idle_ai_endpoints_bedrock_client_error_graceful_fallback(
+        self, mock_engine
+    ):
         mock_sm = MagicMock()
         mock_cw = MagicMock()
         mock_bedrock = MagicMock()
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
 
         mock_sm.list_endpoints.return_value = {
-            "Endpoints": [{"EndpointName": "idle-ep", "CreationTime": now - timedelta(days=3)}]
+            "Endpoints": [
+                {"EndpointName": "idle-ep", "CreationTime": now - timedelta(days=3)}
+            ]
         }
         mock_sm.describe_endpoint.return_value = {
             "CreationTime": now - timedelta(days=3),
-            "ProductionVariants": [{"InstanceType": "ml.g4dn.xlarge", "CurrentInstanceCount": 1}],
+            "ProductionVariants": [
+                {"InstanceType": "ml.g4dn.xlarge", "CurrentInstanceCount": 1}
+            ],
         }
         mock_cw.get_metric_statistics.return_value = {"Datapoints": []}
         mock_bedrock.list_provisioned_model_throughputs.side_effect = ClientError(
-            {"Error": {"Code": "AccessDeniedException", "Message": "Bedrock not available"}},
+            {
+                "Error": {
+                    "Code": "AccessDeniedException",
+                    "Message": "Bedrock not available",
+                }
+            },
             "ListProvisionedModelThroughputs",
         )
 
@@ -1576,72 +1749,96 @@ class TestSecurityGroupAndAIEndpointScanners:
         assert findings[0]["estimated_monthly_cost"] == 730.0
 
     def test_generate_remediation_artifacts_for_sg_sagemaker_and_bedrock(self):
-        sg_ipv4 = generate_remediation_artifacts({
-            "resource_id": "sg-0abc123",
-            "resource_type": "security_group",
-            "issue": "Open Security Group Ingress",
-            "region": "us-west-2",
-            "metrics": {
-                "primary_protocol": "tcp",
-                "primary_port": 22,
-                "primary_cidr": "0.0.0.0/0",
-            },
-        })
-        assert "aws ec2 revoke-security-group-ingress --group-id sg-0abc123" in sg_ipv4["cli_command"]
+        sg_ipv4 = generate_remediation_artifacts(
+            {
+                "resource_id": "sg-0abc123",
+                "resource_type": "security_group",
+                "issue": "Open Security Group Ingress",
+                "region": "us-west-2",
+                "metrics": {
+                    "primary_protocol": "tcp",
+                    "primary_port": 22,
+                    "primary_cidr": "0.0.0.0/0",
+                },
+            }
+        )
+        assert (
+            "aws ec2 revoke-security-group-ingress --group-id sg-0abc123"
+            in sg_ipv4["cli_command"]
+        )
         assert "--protocol tcp --port 22 --cidr 0.0.0.0/0" in sg_ipv4["cli_command"]
         assert 'resource "aws_security_group"' in sg_ipv4["terraform_diff"]
         assert sg_ipv4["reversible"] is True
 
-        sg_ipv6 = generate_remediation_artifacts({
-            "resource_id": "sg-0ipv6",
-            "resource_type": "security_group",
-            "issue": "Open Security Group Ingress",
-            "region": "us-east-1",
-            "metrics": {
-                "primary_protocol": "tcp",
-                "primary_port": 3389,
-                "primary_cidr": "::/0",
-            },
-        })
+        sg_ipv6 = generate_remediation_artifacts(
+            {
+                "resource_id": "sg-0ipv6",
+                "resource_type": "security_group",
+                "issue": "Open Security Group Ingress",
+                "region": "us-east-1",
+                "metrics": {
+                    "primary_protocol": "tcp",
+                    "primary_port": 3389,
+                    "primary_cidr": "::/0",
+                },
+            }
+        )
         assert "--ip-permissions" in sg_ipv6["cli_command"]
         assert "::/0" in sg_ipv6["cli_command"]
         assert "ipv6_cidr_blocks" in sg_ipv6["terraform_diff"]
 
-        sg_all = generate_remediation_artifacts({
-            "resource_id": "sg-0all",
-            "resource_type": "security_group",
-            "issue": "Open Security Group Ingress",
-            "region": "eu-west-1",
-            "metrics": {
-                "primary_protocol": "-1",
-                "primary_port": None,
-                "primary_cidr": "0.0.0.0/0",
-            },
-        })
+        sg_all = generate_remediation_artifacts(
+            {
+                "resource_id": "sg-0all",
+                "resource_type": "security_group",
+                "issue": "Open Security Group Ingress",
+                "region": "eu-west-1",
+                "metrics": {
+                    "primary_protocol": "-1",
+                    "primary_port": None,
+                    "primary_cidr": "0.0.0.0/0",
+                },
+            }
+        )
         assert "--protocol -1 --cidr 0.0.0.0/0" in sg_all["cli_command"]
 
-        sm = generate_remediation_artifacts({
-            "resource_id": "llm-endpoint-1",
-            "resource_type": "sagemaker_endpoint",
-            "issue": "Idle AI Endpoint",
-            "region": "us-east-1",
-        })
-        assert "aws sagemaker delete-endpoint --endpoint-name llm-endpoint-1" in sm["cli_command"]
+        sm = generate_remediation_artifacts(
+            {
+                "resource_id": "llm-endpoint-1",
+                "resource_type": "sagemaker_endpoint",
+                "issue": "Idle AI Endpoint",
+                "region": "us-east-1",
+            }
+        )
+        assert (
+            "aws sagemaker delete-endpoint --endpoint-name llm-endpoint-1"
+            in sm["cli_command"]
+        )
         assert 'resource "aws_sagemaker_endpoint"' in sm["terraform_diff"]
         assert sm["reversible"] is False
 
-        bedrock = generate_remediation_artifacts({
-            "resource_id": "prov-claude",
-            "resource_type": "bedrock_provisioned_model",
-            "issue": "Idle AI Endpoint",
-            "region": "us-east-1",
-            "metrics": {
-                "provisioned_model_arn": "arn:aws:bedrock:us-east-1:123456789012:provisioned-model/xyz"
-            },
-        })
-        assert "aws bedrock delete-provisioned-model-throughput" in bedrock["cli_command"]
-        assert "arn:aws:bedrock:us-east-1:123456789012:provisioned-model/xyz" in bedrock["cli_command"]
-        assert 'resource "aws_bedrock_provisioned_model_throughput"' in bedrock["terraform_diff"]
+        bedrock = generate_remediation_artifacts(
+            {
+                "resource_id": "prov-claude",
+                "resource_type": "bedrock_provisioned_model",
+                "issue": "Idle AI Endpoint",
+                "region": "us-east-1",
+                "metrics": {
+                    "provisioned_model_arn": "arn:aws:bedrock:us-east-1:123456789012:provisioned-model/xyz"
+                },
+            }
+        )
+        assert (
+            "aws bedrock delete-provisioned-model-throughput" in bedrock["cli_command"]
+        )
+        assert (
+            "arn:aws:bedrock:us-east-1:123456789012:provisioned-model/xyz"
+            in bedrock["cli_command"]
+        )
+        assert (
+            'resource "aws_bedrock_provisioned_model_throughput"'
+            in bedrock["terraform_diff"]
+        )
         assert bedrock["reversible"] is False
 
 
@@ -1657,8 +1854,12 @@ class TestAWSPricingModule:
         assert east == 0.0104
         assert tokyo > east
 
-        rds_single = aws_pricing.get_rds_hourly_usd("db.t3.micro", region="us-east-1", multi_az=False)
-        rds_multi = aws_pricing.get_rds_hourly_usd("db.t3.micro", region="us-east-1", multi_az=True)
+        rds_single = aws_pricing.get_rds_hourly_usd(
+            "db.t3.micro", region="us-east-1", multi_az=False
+        )
+        rds_multi = aws_pricing.get_rds_hourly_usd(
+            "db.t3.micro", region="us-east-1", multi_az=True
+        )
         assert rds_multi == round(rds_single * 2.0, 6)
 
         assert aws_pricing.get_ebs_monthly_per_gb("gp2", region="us-east-1") == 0.10
@@ -1669,18 +1870,24 @@ class TestAWSPricingModule:
         mock_client = MagicMock()
         mock_client.get_products.return_value = {
             "PriceList": [
-                json.dumps({
-                    "terms": {
-                        "OnDemand": {
-                            "SKU1.TERM1": {
-                                "priceDimensions": {
-                                    "DIM0": {"pricePerUnit": {"USD": "0.0000000000"}},
-                                    "DIM1": {"pricePerUnit": {"USD": "0.0250000000"}},
+                json.dumps(
+                    {
+                        "terms": {
+                            "OnDemand": {
+                                "SKU1.TERM1": {
+                                    "priceDimensions": {
+                                        "DIM0": {
+                                            "pricePerUnit": {"USD": "0.0000000000"}
+                                        },
+                                        "DIM1": {
+                                            "pricePerUnit": {"USD": "0.0250000000"}
+                                        },
+                                    }
                                 }
                             }
                         }
                     }
-                })
+                )
             ]
         }
 
@@ -1710,26 +1917,32 @@ class TestAWSPricingModule:
         fresh_row = MagicMock()
         fresh_row.hourly_usd = 0.042
         fresh_row.monthly_usd = 30.66
-        fresh_row.fetched_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        fresh_row.fetched_at = datetime.now(UTC).replace(tzinfo=None)
 
         db_fresh = MagicMock()
         db_fresh.query.return_value.filter.return_value.first.return_value = fresh_row
 
         with patch("aws_pricing._load_price_cache_model", return_value=MagicMock()):
-            val = aws_pricing.get_ec2_hourly_usd("m5.large", region="us-west-2", db=db_fresh)
+            val = aws_pricing.get_ec2_hourly_usd(
+                "m5.large", region="us-west-2", db=db_fresh
+            )
             assert val == 0.042
 
         aws_pricing.clear_memory_cache()
         stale_row = MagicMock()
         stale_row.hourly_usd = 0.999
         stale_row.monthly_usd = 729.27
-        stale_row.fetched_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=10)
+        stale_row.fetched_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(
+            days=10
+        )
 
         db_stale = MagicMock()
         db_stale.query.return_value.filter.return_value.first.return_value = stale_row
 
         with patch("aws_pricing._load_price_cache_model", return_value=MagicMock()):
-            val_stale = aws_pricing.get_ec2_hourly_usd("m5.large", region="us-west-2", db=db_stale)
+            val_stale = aws_pricing.get_ec2_hourly_usd(
+                "m5.large", region="us-west-2", db=db_stale
+            )
             assert val_stale == 0.096  # fell back to static us-west-2 estimate
 
 
@@ -1743,7 +1956,7 @@ class TestHardenedScannersAndEscaping:
             return AWSEngine(region="us-east-1")
 
     def test_missing_cloudwatch_datapoints_never_actionable(self, mock_engine):
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         mock_ec2 = MagicMock()
         mock_elbv2 = MagicMock()
         mock_cw = MagicMock()
@@ -1751,29 +1964,41 @@ class TestHardenedScannersAndEscaping:
 
         # EC2 running > 24h with no CPU datapoints
         ec2_pag = MagicMock()
-        ec2_pag.paginate.return_value = [{
-            "Reservations": [{"Instances": [{
-                "InstanceId": "i-unmonitored",
-                "InstanceType": "t3.medium",
-                "LaunchTime": now - timedelta(days=3),
-            }]}]
-        }]
+        ec2_pag.paginate.return_value = [
+            {
+                "Reservations": [
+                    {
+                        "Instances": [
+                            {
+                                "InstanceId": "i-unmonitored",
+                                "InstanceType": "t3.medium",
+                                "LaunchTime": now - timedelta(days=3),
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
         mock_ec2.get_paginator.return_value = ec2_pag
         mock_ec2.describe_nat_gateways.return_value = {
-            "NatGateways": [{
-                "NatGatewayId": "nat-unmonitored",
-                "State": "available",
-                "CreateTime": now - timedelta(days=5),
-            }]
+            "NatGateways": [
+                {
+                    "NatGatewayId": "nat-unmonitored",
+                    "State": "available",
+                    "CreateTime": now - timedelta(days=5),
+                }
+            ]
         }
         mock_elbv2.describe_load_balancers.return_value = {
-            "LoadBalancers": [{
-                "LoadBalancerName": "alb-unmonitored",
-                "LoadBalancerArn": "arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/alb-unmonitored/abc",
-                "Type": "application",
-                "State": {"Code": "active"},
-                "CreatedTime": now - timedelta(days=5),
-            }]
+            "LoadBalancers": [
+                {
+                    "LoadBalancerName": "alb-unmonitored",
+                    "LoadBalancerArn": "arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/alb-unmonitored/abc",
+                    "Type": "application",
+                    "State": {"Code": "active"},
+                    "CreatedTime": now - timedelta(days=5),
+                }
+            ]
         }
 
         def client_side_effect(svc):
@@ -1811,17 +2036,25 @@ class TestHardenedScannersAndEscaping:
         assert lb_findings[0]["metrics"]["traffic_sum"] is None
 
     def test_scan_zombie_ec2_missing_network_in_is_manual_review(self, mock_engine):
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         mock_ec2 = MagicMock()
         mock_cw = MagicMock()
         ec2_pag = MagicMock()
-        ec2_pag.paginate.return_value = [{
-            "Reservations": [{"Instances": [{
-                "InstanceId": "i-no-net",
-                "InstanceType": "t3.medium",
-                "LaunchTime": now - timedelta(days=5),
-            }]}]
-        }]
+        ec2_pag.paginate.return_value = [
+            {
+                "Reservations": [
+                    {
+                        "Instances": [
+                            {
+                                "InstanceId": "i-no-net",
+                                "InstanceType": "t3.medium",
+                                "LaunchTime": now - timedelta(days=5),
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
         mock_ec2.get_paginator.return_value = ec2_pag
 
         def cw_stats(**kwargs):
@@ -1831,7 +2064,11 @@ class TestHardenedScannersAndEscaping:
 
         mock_cw.get_metric_statistics.side_effect = cw_stats
         mock_engine.client = MagicMock(
-            side_effect=lambda svc: mock_ec2 if svc == "ec2" else (mock_cw if svc == "cloudwatch" else MagicMock())
+            side_effect=lambda svc: (
+                mock_ec2
+                if svc == "ec2"
+                else (mock_cw if svc == "cloudwatch" else MagicMock())
+            )
         )
         findings = mock_engine.scan_zombie_ec2()
         assert len(findings) == 1
@@ -1879,7 +2116,11 @@ class TestHardenedScannersAndEscaping:
         mock_cw.get_metric_statistics.side_effect = cw_stats
 
         def client_side_effect(svc):
-            return {"sagemaker": mock_sm, "bedrock": mock_bedrock, "cloudwatch": mock_cw}[svc]
+            return {
+                "sagemaker": mock_sm,
+                "bedrock": mock_bedrock,
+                "cloudwatch": mock_cw,
+            }[svc]
 
         mock_engine.client = MagicMock(side_effect=client_side_effect)
 
@@ -1893,34 +2134,48 @@ class TestHardenedScannersAndEscaping:
         assert findings[0]["actionable"] is False
 
     def test_asg_aware_ec2_and_scaling_candidates(self, mock_engine):
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         mock_ec2 = MagicMock()
         mock_cw = MagicMock()
         mock_asg = MagicMock()
 
         ec2_pag = MagicMock()
-        ec2_pag.paginate.return_value = [{
-            "Reservations": [{"Instances": [{
-                "InstanceId": "i-asg-1",
-                "InstanceType": "t3.xlarge",
-                "LaunchTime": now - timedelta(days=10),
-            }]}]
-        }]
+        ec2_pag.paginate.return_value = [
+            {
+                "Reservations": [
+                    {
+                        "Instances": [
+                            {
+                                "InstanceId": "i-asg-1",
+                                "InstanceType": "t3.xlarge",
+                                "LaunchTime": now - timedelta(days=10),
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
         mock_ec2.get_paginator.return_value = ec2_pag
 
         asg_pag = MagicMock()
-        asg_pag.paginate.return_value = [{
-            "AutoScalingInstances": [{
-                "InstanceId": "i-asg-1",
-                "AutoScalingGroupName": "prod-web-asg",
-            }]
-        }]
+        asg_pag.paginate.return_value = [
+            {
+                "AutoScalingInstances": [
+                    {
+                        "InstanceId": "i-asg-1",
+                        "AutoScalingGroupName": "prod-web-asg",
+                    }
+                ]
+            }
+        ]
         mock_asg.get_paginator.return_value = asg_pag
 
         mock_cw.get_metric_statistics.return_value = {"Datapoints": [{"Average": 2.0}]}
 
         def client_side_effect(svc):
-            return {"ec2": mock_ec2, "cloudwatch": mock_cw, "autoscaling": mock_asg}[svc]
+            return {"ec2": mock_ec2, "cloudwatch": mock_cw, "autoscaling": mock_asg}[
+                svc
+            ]
 
         mock_engine.client = MagicMock(side_effect=client_side_effect)
 
@@ -1941,17 +2196,19 @@ class TestHardenedScannersAndEscaping:
     def test_scan_gp2_volumes_and_dedupe_with_unattached(self, mock_engine):
         mock_ec2 = MagicMock()
         pag = MagicMock()
-        pag.paginate.return_value = [{
-            "Volumes": [
-                {
-                    "VolumeId": "vol-gp2-inuse",
-                    "Size": 1000,
-                    "VolumeType": "gp2",
-                    "State": "in-use",
-                    "Attachments": [{"InstanceId": "i-1"}],
-                }
-            ]
-        }]
+        pag.paginate.return_value = [
+            {
+                "Volumes": [
+                    {
+                        "VolumeId": "vol-gp2-inuse",
+                        "Size": 1000,
+                        "VolumeType": "gp2",
+                        "State": "in-use",
+                        "Attachments": [{"InstanceId": "i-1"}],
+                    }
+                ]
+            }
+        ]
         mock_ec2.get_paginator.return_value = pag
         mock_engine.client = MagicMock(return_value=mock_ec2)
 
@@ -1965,10 +2222,20 @@ class TestHardenedScannersAndEscaping:
         assert f["actionable"] is False
         assert f["manual_review"] is True
 
-        deduped = AWSEngine._deduplicate([
-            {"resource_id": "vol-x", "resource_type": "ebs_volume", "issue": "EBS gp2 to gp3 Migration"},
-            {"resource_id": "vol-x", "resource_type": "EBS_Volume", "issue": "Unattached Volume"},
-        ])
+        deduped = AWSEngine._deduplicate(
+            [
+                {
+                    "resource_id": "vol-x",
+                    "resource_type": "ebs_volume",
+                    "issue": "EBS gp2 to gp3 Migration",
+                },
+                {
+                    "resource_id": "vol-x",
+                    "resource_type": "EBS_Volume",
+                    "issue": "Unattached Volume",
+                },
+            ]
+        )
         assert len(deduped) == 1
         assert deduped[0]["issue"] == "Unattached Volume"
 
@@ -1981,17 +2248,21 @@ class TestHardenedScannersAndEscaping:
         for idx, port in enumerate(db_ports):
             ip_range_key = "Ipv6Ranges" if idx % 2 else "IpRanges"
             cidr_entry = {"CidrIpv6": "::/0"} if idx % 2 else {"CidrIp": "0.0.0.0/0"}
-            sgs.append({
-                "GroupId": f"sg-port-{port}",
-                "GroupName": f"open-{port}",
-                "VpcId": "vpc-1",
-                "IpPermissions": [{
-                    "IpProtocol": "tcp",
-                    "FromPort": port,
-                    "ToPort": port,
-                    ip_range_key: [cidr_entry],
-                }],
-            })
+            sgs.append(
+                {
+                    "GroupId": f"sg-port-{port}",
+                    "GroupName": f"open-{port}",
+                    "VpcId": "vpc-1",
+                    "IpPermissions": [
+                        {
+                            "IpProtocol": "tcp",
+                            "FromPort": port,
+                            "ToPort": port,
+                            ip_range_key: [cidr_entry],
+                        }
+                    ],
+                }
+            )
 
         mock_ec2 = MagicMock()
         mock_ec2.describe_security_groups.return_value = {"SecurityGroups": sgs}
@@ -2010,30 +2281,56 @@ class TestHardenedScannersAndEscaping:
 
         def get_policy(Bucket):
             if Bucket == "denied-bucket":
-                raise ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "GetBucketPolicy")
+                raise ClientError(
+                    {"Error": {"Code": "AccessDenied", "Message": "Denied"}},
+                    "GetBucketPolicy",
+                )
             return {
-                "Policy": json.dumps({
-                    "Version": "2012-10-17",
-                    "Statement": [{"Effect": "Allow", "Principal": "*", "Action": "s3:GetObject", "Resource": "*"}],
-                })
+                "Policy": json.dumps(
+                    {
+                        "Version": "2012-10-17",
+                        "Statement": [
+                            {
+                                "Effect": "Allow",
+                                "Principal": "*",
+                                "Action": "s3:GetObject",
+                                "Resource": "*",
+                            }
+                        ],
+                    }
+                )
             }
 
         def get_encryption(Bucket):
             if Bucket == "denied-bucket":
-                raise ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "GetBucketEncryption")
+                raise ClientError(
+                    {"Error": {"Code": "AccessDenied", "Message": "Denied"}},
+                    "GetBucketEncryption",
+                )
             raise ClientError(
-                {"Error": {"Code": "ServerSideEncryptionConfigurationNotFoundError", "Message": "Missing"}},
+                {
+                    "Error": {
+                        "Code": "ServerSideEncryptionConfigurationNotFoundError",
+                        "Message": "Missing",
+                    }
+                },
                 "GetBucketEncryption",
             )
 
         def get_versioning(Bucket):
             if Bucket == "denied-bucket":
-                raise ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "GetBucketVersioning")
+                raise ClientError(
+                    {"Error": {"Code": "AccessDenied", "Message": "Denied"}},
+                    "GetBucketVersioning",
+                )
             return {}
 
         def get_lifecycle(Bucket):
             if Bucket == "denied-bucket":
-                raise ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "GetBucketLifecycleConfiguration")
+                raise ClientError(
+                    {"Error": {"Code": "AccessDenied", "Message": "Denied"}},
+                    "GetBucketLifecycleConfiguration",
+                )
             return {"Rules": [{"ID": "other", "Status": "Enabled"}]}
 
         mock_s3.get_bucket_policy.side_effect = get_policy
@@ -2054,7 +2351,9 @@ class TestHardenedScannersAndEscaping:
         # _deduplicate preserves all distinct hardening findings on the same bucket
         assert len(AWSEngine._deduplicate(findings)) == 4
 
-    def test_s3_scans_share_client_inventory_and_regions_with_deterministic_order(self, mock_engine):
+    def test_s3_scans_share_client_inventory_and_regions_with_deterministic_order(
+        self, mock_engine
+    ):
         mock_s3 = MagicMock()
         bucket_names = ["exposed-a", "private-b", "denied-c", "exposed-d"]
         mock_s3.list_buckets.return_value = {
@@ -2079,7 +2378,12 @@ class TestHardenedScannersAndEscaping:
             if Bucket == "exposed-a":
                 time.sleep(0.03)
                 raise ClientError(
-                    {"Error": {"Code": "NoSuchPublicAccessBlockConfiguration", "Message": "None"}},
+                    {
+                        "Error": {
+                            "Code": "NoSuchPublicAccessBlockConfiguration",
+                            "Message": "None",
+                        }
+                    },
                     "GetPublicAccessBlock",
                 )
             if Bucket == "private-b":
@@ -2107,30 +2411,47 @@ class TestHardenedScannersAndEscaping:
 
         def get_policy(Bucket):
             if Bucket == "denied-c":
-                raise ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "GetBucketPolicy")
-            raise ClientError({"Error": {"Code": "NoSuchBucketPolicy", "Message": "None"}}, "GetBucketPolicy")
+                raise ClientError(
+                    {"Error": {"Code": "AccessDenied", "Message": "Denied"}},
+                    "GetBucketPolicy",
+                )
+            raise ClientError(
+                {"Error": {"Code": "NoSuchBucketPolicy", "Message": "None"}},
+                "GetBucketPolicy",
+            )
 
         def get_encryption(Bucket):
             if Bucket == "denied-c":
-                raise ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "GetBucketEncryption")
+                raise ClientError(
+                    {"Error": {"Code": "AccessDenied", "Message": "Denied"}},
+                    "GetBucketEncryption",
+                )
             return {"ServerSideEncryptionConfiguration": {"Rules": []}}
 
         def get_versioning(Bucket):
             if Bucket == "denied-c":
-                raise ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "GetBucketVersioning")
+                raise ClientError(
+                    {"Error": {"Code": "AccessDenied", "Message": "Denied"}},
+                    "GetBucketVersioning",
+                )
             if Bucket == "exposed-a":
                 time.sleep(0.03)
             return {}
 
         def get_lifecycle(Bucket):
             if Bucket == "denied-c":
-                raise ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "GetBucketLifecycleConfiguration")
+                raise ClientError(
+                    {"Error": {"Code": "AccessDenied", "Message": "Denied"}},
+                    "GetBucketLifecycleConfiguration",
+                )
             return {
-                "Rules": [{
-                    "ID": "abort-mpu",
-                    "Status": "Enabled",
-                    "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 7},
-                }]
+                "Rules": [
+                    {
+                        "ID": "abort-mpu",
+                        "Status": "Enabled",
+                        "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 7},
+                    }
+                ]
             }
 
         mock_s3.get_bucket_location.side_effect = get_location
@@ -2155,30 +2476,56 @@ class TestHardenedScannersAndEscaping:
         # Deterministic ordering matching list_buckets
         assert [f["resource_id"] for f in public_findings] == ["exposed-a", "exposed-d"]
         assert [f["region"] for f in public_findings] == ["us-west-2", "us-east-1"]
-        assert [f["resource_id"] for f in hardening_findings] == ["exposed-a", "private-b", "exposed-d"]
-        assert [f["region"] for f in hardening_findings] == ["us-west-2", "ap-south-1", "us-east-1"]
+        assert [f["resource_id"] for f in hardening_findings] == [
+            "exposed-a",
+            "private-b",
+            "exposed-d",
+        ]
+        assert [f["region"] for f in hardening_findings] == [
+            "us-west-2",
+            "ap-south-1",
+            "us-east-1",
+        ]
 
     def test_s3_caches_do_not_cache_failures(self, mock_engine):
         mock_s3 = MagicMock()
         mock_s3.list_buckets.side_effect = [
-            ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "ListBuckets"),
+            ClientError(
+                {"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "ListBuckets"
+            ),
             {"Buckets": [{"Name": "retry-bucket"}]},
         ]
         mock_s3.get_public_access_block.side_effect = ClientError(
-            {"Error": {"Code": "NoSuchPublicAccessBlockConfiguration", "Message": "None"}},
+            {
+                "Error": {
+                    "Code": "NoSuchPublicAccessBlockConfiguration",
+                    "Message": "None",
+                }
+            },
             "GetPublicAccessBlock",
         )
         mock_s3.get_bucket_location.side_effect = [
-            ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "GetBucketLocation"),
+            ClientError(
+                {"Error": {"Code": "AccessDenied", "Message": "Denied"}},
+                "GetBucketLocation",
+            ),
             {"LocationConstraint": "eu-west-1"},
         ]
         mock_s3.get_bucket_policy.side_effect = ClientError(
-            {"Error": {"Code": "NoSuchBucketPolicy", "Message": "None"}}, "GetBucketPolicy"
+            {"Error": {"Code": "NoSuchBucketPolicy", "Message": "None"}},
+            "GetBucketPolicy",
         )
-        mock_s3.get_bucket_encryption.return_value = {"ServerSideEncryptionConfiguration": {"Rules": []}}
+        mock_s3.get_bucket_encryption.return_value = {
+            "ServerSideEncryptionConfiguration": {"Rules": []}
+        }
         mock_s3.get_bucket_versioning.return_value = {}
         mock_s3.get_bucket_lifecycle_configuration.return_value = {
-            "Rules": [{"Status": "Enabled", "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 7}}]
+            "Rules": [
+                {
+                    "Status": "Enabled",
+                    "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 7},
+                }
+            ]
         }
         mock_engine.client = MagicMock(return_value=mock_s3)
 
@@ -2223,7 +2570,12 @@ class TestHardenedScannersAndEscaping:
                 with state_lock:
                     active -= 1
             raise ClientError(
-                {"Error": {"Code": "NoSuchPublicAccessBlockConfiguration", "Message": "None"}},
+                {
+                    "Error": {
+                        "Code": "NoSuchPublicAccessBlockConfiguration",
+                        "Message": "None",
+                    }
+                },
                 "GetPublicAccessBlock",
             )
 
@@ -2245,9 +2597,15 @@ class TestHardenedScannersAndEscaping:
         assert normalize_service_filter([]) == set()
         assert normalize_service_filter(None) is None
 
-        mock_engine.scan_open_security_groups = MagicMock(return_value=[
-            {"resource_id": "sg-1", "resource_type": "security_group", "issue": "Open Security Group Ingress"}
-        ])
+        mock_engine.scan_open_security_groups = MagicMock(
+            return_value=[
+                {
+                    "resource_id": "sg-1",
+                    "resource_type": "security_group",
+                    "issue": "Open Security Group Ingress",
+                }
+            ]
+        )
         mock_engine.scan_zombie_ec2 = MagicMock(return_value=[])
         mock_engine.scan_gp2_volumes = MagicMock(return_value=[])
         mock_engine.scan_public_s3 = MagicMock(return_value=[])
@@ -2264,13 +2622,15 @@ class TestHardenedScannersAndEscaping:
         assert mock_engine.execute_full_scan(include_global=True, services=[]) == []
 
     def test_remediation_artifact_shell_and_hcl_escaping(self):
-        malicious_id = "vol-1'; rm -rf / # $(id) \"${var.evil}\" %{if true}\n\x07"
-        art = generate_remediation_artifacts({
-            "resource_id": malicious_id,
-            "resource_type": "ebs_volume",
-            "issue": "Unattached Volume",
-            "region": "us-east-1; whoami",
-        })
+        malicious_id = 'vol-1\'; rm -rf / # $(id) "${var.evil}" %{if true}\n\x07'
+        art = generate_remediation_artifacts(
+            {
+                "resource_id": malicious_id,
+                "resource_type": "ebs_volume",
+                "issue": "Unattached Volume",
+                "region": "us-east-1; whoami",
+            }
+        )
         # Shell command must quote both resource_id and region safely
         assert "'us-east-1; whoami'" in art["cli_command"]
         assert "vol-1'\"'\"'; rm -rf / #" in art["cli_command"]
@@ -2285,12 +2645,14 @@ class TestHardenedScannersAndEscaping:
         assert _hcl_escape('a\\b"c${d}%{e}\nf') == 'a\\\\b\\"c$${d}%%{e}\\nf'
 
         # gp2 -> gp3 migration artifact
-        gp2_art = generate_remediation_artifacts({
-            "resource_id": "vol-gp2",
-            "resource_type": "ebs_volume",
-            "issue": "EBS gp2 to gp3 Migration",
-            "region": "us-west-2",
-        })
+        gp2_art = generate_remediation_artifacts(
+            {
+                "resource_id": "vol-gp2",
+                "resource_type": "ebs_volume",
+                "issue": "EBS gp2 to gp3 Migration",
+                "region": "us-west-2",
+            }
+        )
         assert "modify-volume" in gp2_art["cli_command"]
         assert "--volume-type gp3" in gp2_art["cli_command"]
         assert '+  type = "gp3"' in gp2_art["terraform_diff"]
@@ -2308,7 +2670,7 @@ class TestHardenedScannersAndEscaping:
         assert "s3:GetEncryptionConfiguration" in tf
         assert "s3:GetBucketVersioning" in tf
         assert "s3:GetLifecycleConfiguration" in tf
-        assert '$${evil}' in tf
+        assert "$${evil}" in tf
         assert '\\"123\\"' in tf
 
         with pytest.raises(ValueError, match="external_id"):
@@ -2416,22 +2778,32 @@ class TestCloudWatchBatchingAndScanCache:
         assert res["db-500"] == [0.0]
         assert res["db-504"] == [4.0]
 
-    def test_access_denied_falls_back_to_get_metric_statistics_and_caches_flag(self, mock_engine, caplog):
+    def test_access_denied_falls_back_to_get_metric_statistics_and_caches_flag(
+        self, mock_engine, caplog
+    ):
         """AccessDenied on GetMetricData logs info and falls back to get_metric_statistics for the scan."""
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         mock_ec2 = MagicMock()
         mock_rds = MagicMock()
         mock_cw = MagicMock()
         mock_asg = MagicMock()
 
         ec2_pag = MagicMock()
-        ec2_pag.paginate.return_value = [{
-            "Reservations": [{"Instances": [{
-                "InstanceId": "i-fallback-1",
-                "InstanceType": "t3.medium",
-                "LaunchTime": now - timedelta(days=5),
-            }]}]
-        }]
+        ec2_pag.paginate.return_value = [
+            {
+                "Reservations": [
+                    {
+                        "Instances": [
+                            {
+                                "InstanceId": "i-fallback-1",
+                                "InstanceType": "t3.medium",
+                                "LaunchTime": now - timedelta(days=5),
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
         mock_ec2.get_paginator.return_value = ec2_pag
 
         asg_pag = MagicMock()
@@ -2439,18 +2811,27 @@ class TestCloudWatchBatchingAndScanCache:
         mock_asg.get_paginator.return_value = asg_pag
 
         rds_pag = MagicMock()
-        rds_pag.paginate.return_value = [{
-            "DBInstances": [{
-                "DBInstanceIdentifier": "db-fallback-1",
-                "DBInstanceClass": "db.t3.small",
-                "DBInstanceStatus": "available",
-                "Engine": "postgres",
-            }]
-        }]
+        rds_pag.paginate.return_value = [
+            {
+                "DBInstances": [
+                    {
+                        "DBInstanceIdentifier": "db-fallback-1",
+                        "DBInstanceClass": "db.t3.small",
+                        "DBInstanceStatus": "available",
+                        "Engine": "postgres",
+                    }
+                ]
+            }
+        ]
         mock_rds.get_paginator.return_value = rds_pag
 
         mock_cw.get_metric_data.side_effect = ClientError(
-            {"Error": {"Code": "AccessDenied", "Message": "Not authorized for GetMetricData"}},
+            {
+                "Error": {
+                    "Code": "AccessDenied",
+                    "Message": "Not authorized for GetMetricData",
+                }
+            },
             "GetMetricData",
         )
 
@@ -2473,14 +2854,20 @@ class TestCloudWatchBatchingAndScanCache:
             "cloudwatch": mock_cw,
             "autoscaling": mock_asg,
         }
-        mock_engine.session.client.side_effect = lambda svc, **kw: clients.get(svc, MagicMock())
+        mock_engine.session.client.side_effect = lambda svc, **kw: clients.get(
+            svc, MagicMock()
+        )
 
         with caplog.at_level("INFO", logger="aws_engine"):
-            findings = mock_engine.execute_full_scan(include_global=False, services=["ec2", "rds"])
+            findings = mock_engine.execute_full_scan(
+                include_global=False, services=["ec2", "rds"]
+            )
 
         # GetMetricData attempted only once for the entire scan before falling back
         assert mock_cw.get_metric_data.call_count == 1
-        assert mock_cw.get_metric_statistics.call_count == 3  # CPU, NetworkIn, RDS Connections
+        assert (
+            mock_cw.get_metric_statistics.call_count == 3
+        )  # CPU, NetworkIn, RDS Connections
         assert any("GetMetricData denied" in rec.message for rec in caplog.records)
 
         by_id = {f["resource_id"]: f for f in findings}
@@ -2489,9 +2876,11 @@ class TestCloudWatchBatchingAndScanCache:
         # Scan cache cleared after execute_full_scan
         assert mock_engine._scan_cache is None
 
-    def test_execute_full_scan_deduplicates_ec2_asg_cpu_and_cloudwatch_client(self, mock_engine):
+    def test_execute_full_scan_deduplicates_ec2_asg_cpu_and_cloudwatch_client(
+        self, mock_engine
+    ):
         """scan_zombie_ec2 + scan_scaling_candidates inside execute_full_scan query EC2, ASG, and CPU once."""
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         mock_ec2 = MagicMock()
         mock_asg = MagicMock()
         mock_cw = MagicMock()
@@ -2510,7 +2899,9 @@ class TestCloudWatchBatchingAndScanCache:
         ]
 
         running_pag = MagicMock()
-        running_pag.paginate.return_value = [{"Reservations": [{"Instances": instances}]}]
+        running_pag.paginate.return_value = [
+            {"Reservations": [{"Instances": instances}]}
+        ]
         stopped_pag = MagicMock()
         stopped_pag.paginate.return_value = [{"Reservations": []}]
 
@@ -2534,11 +2925,13 @@ class TestCloudWatchBatchingAndScanCache:
         mock_ec2.get_paginator.side_effect = ec2_get_paginator
 
         asg_pag = MagicMock()
-        asg_pag.paginate.return_value = [{
-            "AutoScalingInstances": [
-                {"InstanceId": "i-rightsize-002", "AutoScalingGroupName": "app-asg"}
-            ]
-        }]
+        asg_pag.paginate.return_value = [
+            {
+                "AutoScalingInstances": [
+                    {"InstanceId": "i-rightsize-002", "AutoScalingGroupName": "app-asg"}
+                ]
+            }
+        ]
         mock_asg.get_paginator.return_value = asg_pag
 
         cpu_queries_seen = []
@@ -2596,21 +2989,31 @@ class TestCloudWatchBatchingAndScanCache:
         assert by_id["i-rightsize-002"]["issue"] == "Scaling Candidate"
         assert by_id["i-rightsize-002"]["metrics"]["auto_scaling_group"] == "app-asg"
 
-    def test_standalone_scan_scaling_candidates_without_prior_zombie_scan(self, mock_engine):
+    def test_standalone_scan_scaling_candidates_without_prior_zombie_scan(
+        self, mock_engine
+    ):
         """Standalone scan_scaling_candidates fetches EC2, ASGs, and CPUUtilization via GetMetricData."""
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         mock_ec2 = MagicMock()
         mock_asg = MagicMock()
         mock_cw = MagicMock()
 
         ec2_pag = MagicMock()
-        ec2_pag.paginate.return_value = [{
-            "Reservations": [{"Instances": [{
-                "InstanceId": "i-standalone-scale",
-                "InstanceType": "m5.large",
-                "LaunchTime": now - timedelta(days=7),
-            }]}]
-        }]
+        ec2_pag.paginate.return_value = [
+            {
+                "Reservations": [
+                    {
+                        "Instances": [
+                            {
+                                "InstanceId": "i-standalone-scale",
+                                "InstanceType": "m5.large",
+                                "LaunchTime": now - timedelta(days=7),
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
         mock_ec2.get_paginator.return_value = ec2_pag
 
         asg_pag = MagicMock()
@@ -2653,7 +3056,3 @@ class TestCloudWatchBatchingAndScanCache:
             mcp_src = fh.read()
         assert '"cloudwatch:GetMetricData"' in mcp_src
         assert '"cloudwatch:GetMetricStatistics"' in mcp_src
-
-
-
-

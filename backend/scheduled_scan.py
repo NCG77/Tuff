@@ -8,7 +8,6 @@ import logging
 import os
 import uuid
 from datetime import datetime, timedelta
-from typing import Optional
 
 from sqlalchemy import update
 from sqlalchemy.orm import Session
@@ -49,19 +48,19 @@ def _get_positive_int_env(name: str, default: int) -> int:
     return parsed
 
 
-def _get_max_workers(override: Optional[int] = None) -> int:
+def _get_max_workers(override: int | None = None) -> int:
     if override is not None:
         return max(1, int(override))
     return _get_positive_int_env("SCHEDULED_SCAN_MAX_WORKERS", _DEFAULT_MAX_WORKERS)
 
 
-def _get_lease_seconds(override: Optional[int] = None) -> int:
+def _get_lease_seconds(override: int | None = None) -> int:
     if override is not None:
         return max(1, int(override))
     return _get_positive_int_env("SCHEDULED_SCAN_LEASE_SECONDS", _DEFAULT_LEASE_SECONDS)
 
 
-def _session_dialect_name(db: Session) -> Optional[str]:
+def _session_dialect_name(db: Session) -> str | None:
     try:
         bind = db.get_bind()
     except Exception:
@@ -82,7 +81,9 @@ def _end_read_transaction(db: Session) -> None:
         db.rollback()
 
 
-def _active_connection(db: Session, uid: str, connection_id: Optional[int] = None) -> Optional[AwsConnection]:
+def _active_connection(
+    db: Session, uid: str, connection_id: int | None = None
+) -> AwsConnection | None:
     query = db.query(AwsConnection).filter(
         AwsConnection.user_id == uid,
         AwsConnection.role_arn.isnot(None),
@@ -108,8 +109,8 @@ def run_scheduled_scan(
     uid: str,
     send_digest: bool = False,
     *,
-    connection_id: Optional[int] = None,
-    region: Optional[str] = None,
+    connection_id: int | None = None,
+    region: str | None = None,
     use_ai: bool = False,
 ) -> str:
     """Run a single workspace scan via ``scan_runner`` without invoking FastAPI routes."""
@@ -166,7 +167,8 @@ def _claim_due_schedules(
     due_conditions = (
         ScanSchedule.enabled == True,  # noqa: E712
         (ScanSchedule.next_run_at.is_(None)) | (ScanSchedule.next_run_at <= now),
-        (ScanSchedule.lease_expires_at.is_(None)) | (ScanSchedule.lease_expires_at <= now),
+        (ScanSchedule.lease_expires_at.is_(None))
+        | (ScanSchedule.lease_expires_at <= now),
     )
 
     if _session_dialect_name(db) == "postgresql":
@@ -219,12 +221,14 @@ def _execute_claimed_schedule(
     factory,
     item: dict,
     *,
-    send_digest_override: Optional[bool] = None,
+    send_digest_override: bool | None = None,
 ) -> tuple[str, dict]:
     """Execute one claimed schedule in an isolated tenant-bound session and release its lease."""
     sched_id = item["id"]
     uid = item["user_id"]
-    deliver = item["send_digest"] if send_digest_override is None else send_digest_override
+    deliver = (
+        item["send_digest"] if send_digest_override is None else send_digest_override
+    )
     regions = item["regions"]
     target_region = "all" if "all" in regions or len(regions) > 1 else regions[0]
 
@@ -279,7 +283,9 @@ def _execute_claimed_schedule(
             user_db.rollback()
             logger.warning(
                 "Scheduled scan %s for user %s failed: %s",
-                sched_id, uid, redact_secrets_in_text(str(exc)),
+                sched_id,
+                uid,
+                redact_secrets_in_text(str(exc)),
             )
             try:
                 bind_rls_user(user_db, uid)
@@ -287,7 +293,9 @@ def _execute_claimed_schedule(
                 if schedule is not None:
                     run_time = utcnow()
                     schedule.last_run_at = run_time
-                    schedule.next_run_at = _next_run_for_cadence(item["cadence"], run_time)
+                    schedule.next_run_at = _next_run_for_cadence(
+                        item["cadence"], run_time
+                    )
                     schedule.last_status = "failed"
                     schedule.last_error = redact_secrets_in_text(str(exc))[:500]
                     schedule.lease_owner = None
@@ -306,9 +314,9 @@ def _execute_claimed_schedule(
 def run_all_eligible_scans(
     *,
     session_factory=None,
-    send_digest_override: Optional[bool] = None,
-    max_workers: Optional[int] = None,
-    lease_seconds: Optional[int] = None,
+    send_digest_override: bool | None = None,
+    max_workers: int | None = None,
+    lease_seconds: int | None = None,
 ) -> dict:
     """Claim due ``ScanSchedule`` rows with atomic leases and execute them in a bounded worker pool."""
     factory = session_factory or SessionLocal
@@ -335,11 +343,15 @@ def run_all_eligible_scans(
         }
 
     worker_limit = _get_max_workers(max_workers)
-    effective_workers = 1 if _uses_static_pool(factory) else min(worker_limit, len(claimed_items))
+    effective_workers = (
+        1 if _uses_static_pool(factory) else min(worker_limit, len(claimed_items))
+    )
 
     if effective_workers <= 1:
         outcomes = [
-            _execute_claimed_schedule(factory, item, send_digest_override=send_digest_override)
+            _execute_claimed_schedule(
+                factory, item, send_digest_override=send_digest_override
+            )
             for item in claimed_items
         ]
     else:
@@ -384,13 +396,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--user-id", help="Firebase UID of the workspace owner")
-    group.add_argument("--all-eligible", action="store_true", help="Run all enabled due schedules")
-    parser.add_argument("--digest", action="store_true", help="Deliver the summary to enabled channels")
+    group.add_argument(
+        "--all-eligible", action="store_true", help="Run all enabled due schedules"
+    )
+    parser.add_argument(
+        "--digest", action="store_true", help="Deliver the summary to enabled channels"
+    )
     args = parser.parse_args()
     validate_startup_security()
     init_db()
     if args.all_eligible:
-        print(run_all_eligible_scans(send_digest_override=True if args.digest else None))
+        print(
+            run_all_eligible_scans(send_digest_override=True if args.digest else None)
+        )
         return
     with SessionLocal() as db:
         print(run_scheduled_scan(db, args.user_id, args.digest))

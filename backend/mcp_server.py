@@ -8,22 +8,23 @@ MCP-compliant AI clients over stdio or authenticated streamable-http.
 
 import argparse
 import asyncio
-from contextvars import ContextVar
-from datetime import datetime, timezone
 import json
 import logging
 import os
 import re
 import sys
 import uuid
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from collections.abc import Callable
+from contextvars import ContextVar
+from datetime import UTC, datetime
+from typing import Any
 
 # Ensure backend directory is in Python path
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from dotenv import load_dotenv
+from dotenv import load_dotenv  # noqa: E402
 
 # Load backend/.env.local then backend/.env before importing local modules;
 # importing `db` below also loads the repository root .env as a fallback
@@ -31,13 +32,14 @@ from dotenv import load_dotenv
 load_dotenv(os.path.join(_HERE, ".env.local"))
 load_dotenv(os.path.join(_HERE, ".env"))
 
-from mcp.server.mcpserver import MCPServer
-from mcp.types import ToolAnnotations
+from mcp.server.mcpserver import MCPServer  # noqa: E402
+from mcp.types import ToolAnnotations  # noqa: E402
 
-import ai_insights
-from aws_engine import AWSEngine, generate_remediation_artifacts
-import confirmations
-from db import (
+import ai_insights  # noqa: E402
+import confirmations  # noqa: E402
+import security  # noqa: E402
+from aws_engine import AWSEngine, generate_remediation_artifacts  # noqa: E402
+from db import (  # noqa: E402
     AwsConnection,
     ExecutionLog,
     InfrastructureLog,
@@ -45,9 +47,8 @@ from db import (
     UserSubscription,
     bind_rls_user,
 )
-from redaction import redact_secrets_in_text
-import security
-from security import verify_mcp_bearer_token
+from redaction import redact_secrets_in_text  # noqa: E402
+from security import verify_mcp_bearer_token  # noqa: E402
 
 logger = logging.getLogger("tuff.mcp")
 
@@ -56,7 +57,9 @@ ALLOW_WRITE: bool = os.getenv("TUFF_MCP_ALLOW_WRITE", "false").strip().lower() =
 
 # Tenant scope and transport mode per request.
 # stdio defaults to local_stdio_user; streamable-http overrides both per request.
-_current_tenant_id: ContextVar[str] = ContextVar("_current_tenant_id", default="local_stdio_user")
+_current_tenant_id: ContextVar[str] = ContextVar(
+    "_current_tenant_id", default="local_stdio_user"
+)
 _transport_mode: ContextVar[str] = ContextVar("_transport_mode", default="stdio")
 
 _READ_ONLY_ANNOTATIONS = ToolAnnotations(readOnlyHint=True, destructiveHint=False)
@@ -70,7 +73,7 @@ _MAX_LIMIT = 50
 _MAX_RETENTION_DAYS = 3653
 
 # Matches app.py single `ai_explanations_per_month` limit table; legacy "pro" maps to "startup".
-_TIER_AI_LIMITS: Dict[str, int] = {
+_TIER_AI_LIMITS: dict[str, int] = {
     "free": 15,
     "indie": 10_000,
     "startup": 50_000,
@@ -78,20 +81,22 @@ _TIER_AI_LIMITS: Dict[str, int] = {
 }
 _DESTRUCTIVE_ALLOWED_TIERS = frozenset({"startup", "agency", "pro"})
 
-_SUPPORTED_REMEDIATION_ACTIONS = frozenset({
-    "stop_instance",
-    "delete_instance",
-    "delete_volume",
-    "delete_vpc",
-    "stop_rds",
-    "delete_rds",
-    "secure_s3",
-    "scale_instance",
-    "set_log_retention",
-    "release_eip",
-    "delete_nat_gateway",
-    "revoke_sg_ingress",
-})
+_SUPPORTED_REMEDIATION_ACTIONS = frozenset(
+    {
+        "stop_instance",
+        "delete_instance",
+        "delete_volume",
+        "delete_vpc",
+        "stop_rds",
+        "delete_rds",
+        "secure_s3",
+        "scale_instance",
+        "set_log_retention",
+        "release_eip",
+        "delete_nat_gateway",
+        "revoke_sg_ingress",
+    }
+)
 
 
 class _ClientSafeError(ValueError):
@@ -99,7 +104,7 @@ class _ClientSafeError(ValueError):
 
 
 def _utcnow_naive() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 def _is_http_mode() -> bool:
@@ -110,7 +115,7 @@ def _is_live_destructive_allowed() -> bool:
     return os.getenv("TUFF_ALLOW_LIVE_DESTRUCTIVE", "false").strip().lower() == "true"
 
 
-def _normalize_tier(raw_tier: Optional[str]) -> str:
+def _normalize_tier(raw_tier: str | None) -> str:
     tier = (raw_tier or "free").strip().lower()
     if tier == "pro":
         return "startup"
@@ -119,7 +124,9 @@ def _normalize_tier(raw_tier: Optional[str]) -> str:
 
 def _sanitize_error(exc: Exception, fallback: str) -> str:
     """Return a client-safe, secret-redacted error message."""
-    if isinstance(exc, (_ClientSafeError, PermissionError, confirmations.ConfirmationError)):
+    if isinstance(
+        exc, (_ClientSafeError, PermissionError, confirmations.ConfirmationError)
+    ):
         return redact_secrets_in_text(str(exc))
     return redact_secrets_in_text(fallback)
 
@@ -139,23 +146,31 @@ def _validate_region(region: str, *, allow_empty: bool = False) -> str:
     if not cleaned:
         if allow_empty:
             return ""
-        raise _ClientSafeError("Invalid region: must be a valid AWS region such as us-east-1.")
+        raise _ClientSafeError(
+            "Invalid region: must be a valid AWS region such as us-east-1."
+        )
     if not _REGION_PATTERN.match(cleaned):
-        raise _ClientSafeError("Invalid region: must be a valid AWS region such as us-east-1.")
+        raise _ClientSafeError(
+            "Invalid region: must be a valid AWS region such as us-east-1."
+        )
     return cleaned
 
 
 def _validate_resource_id(resource_id: str) -> str:
     cleaned = (resource_id or "").strip()
     if not cleaned or not _RESOURCE_ID_PATTERN.match(cleaned):
-        raise _ClientSafeError("Invalid resource_id: must be a valid AWS resource identifier.")
+        raise _ClientSafeError(
+            "Invalid resource_id: must be a valid AWS resource identifier."
+        )
     return cleaned
 
 
 def _validate_instance_type(instance_type: str) -> str:
     cleaned = (instance_type or "").strip().lower()
     if not cleaned or not _INSTANCE_TYPE_PATTERN.match(cleaned):
-        raise _ClientSafeError("Invalid target_type: must look like an EC2 instance type, e.g. t3.micro.")
+        raise _ClientSafeError(
+            "Invalid target_type: must look like an EC2 instance type, e.g. t3.micro."
+        )
     return cleaned
 
 
@@ -182,7 +197,7 @@ def _validate_limit(limit: int) -> int:
     return max(_MIN_LIMIT, min(_MAX_LIMIT, limit))
 
 
-def _bound_target_type(action: str, target_type: str) -> Optional[str]:
+def _bound_target_type(action: str, target_type: str) -> str | None:
     if action == "scale_instance":
         return _validate_instance_type(target_type)
     return None
@@ -197,7 +212,7 @@ def _enforce_rate_limit(
     tool_name: str,
     limit: int = 30,
     window_seconds: int = 60,
-) -> Optional[Dict[str, Any]]:
+) -> dict[str, Any] | None:
     """Enforce per-tenant rate limiting in streamable-http mode."""
     if not _is_http_mode():
         return None
@@ -239,7 +254,7 @@ def _reserve_ai_quota(
     count: int = 1,
     *,
     partial: bool = False,
-) -> Tuple[int, str]:
+) -> tuple[int, str]:
     """Reserve monthly AI explanation quota in a short DB transaction (no lock across LLM calls).
 
     Returns ``(reserved_count, month)``. ``reserved_count == 0`` means quota is exhausted.
@@ -311,8 +326,8 @@ def _refund_ai_quota(tenant_id: str, month: str, count: int) -> None:
         db.close()
 
 
-def _quota_exceeded_response(region: Optional[str] = None) -> Dict[str, Any]:
-    resp: Dict[str, Any] = {
+def _quota_exceeded_response(region: str | None = None) -> dict[str, Any]:
+    resp: dict[str, Any] = {
         "status": "quota_exceeded",
         "status_code": 402,
         "code": "TUFF_CREDITS_EXHAUSTED",
@@ -352,7 +367,7 @@ async def _tenant_context_middleware(ctx: Any, call_next: Callable[[Any], Any]) 
         uid = str(claims.get("uid") or "").strip()
         if uid and state is not None:
             try:
-                setattr(state, "tuff_uid", uid)
+                state.tuff_uid = uid
             except (AttributeError, TypeError):
                 pass
 
@@ -378,20 +393,24 @@ class BearerAuthMiddleware:
         self.app = app
 
     @staticmethod
-    async def _send_unauthorized(send: Any, detail: str = "Invalid or missing bearer token") -> None:
+    async def _send_unauthorized(
+        send: Any, detail: str = "Invalid or missing bearer token"
+    ) -> None:
         body = json.dumps({"error": "unauthorized", "detail": detail}).encode("utf-8")
-        await send({
-            "type": "http.response.start",
-            "status": 401,
-            "headers": [
-                (b"content-type", b"application/json"),
-                (b"content-length", str(len(body)).encode("ascii")),
-                (b"www-authenticate", b"Bearer"),
-            ],
-        })
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 401,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                    (b"www-authenticate", b"Bearer"),
+                ],
+            }
+        )
         await send({"type": "http.response.body", "body": body})
 
-    async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
@@ -449,8 +468,8 @@ def create_streamable_http_app(host: str = "127.0.0.1") -> Any:
 def _resolve_tenant_aws_connection(
     tenant_id: str,
     region: str = "",
-    connection_id: Optional[int] = None,
-) -> Tuple[str, str, str, Optional[int]]:
+    connection_id: int | None = None,
+) -> tuple[str, str, str, int | None]:
     """Fetch the authenticated tenant's saved AwsConnection (fails closed)."""
     if not tenant_id or tenant_id == "local_stdio_user":
         raise PermissionError("Authenticated tenant identity is required.")
@@ -462,7 +481,9 @@ def _resolve_tenant_aws_connection(
         if connection_id is not None:
             query = query.filter(AwsConnection.id == connection_id)
         else:
-            query = query.order_by(AwsConnection.is_default.desc(), AwsConnection.id.asc())
+            query = query.order_by(
+                AwsConnection.is_default.desc(), AwsConnection.id.asc()
+            )
         conn = query.first()
         if conn is None:
             raise PermissionError("No saved AWS connection found for this tenant.")
@@ -474,7 +495,9 @@ def _resolve_tenant_aws_connection(
         if not conn_ext:
             raise PermissionError("Saved AWS connection is missing an external ID.")
 
-        target_region = _validate_region(region.strip() or (conn.region or "us-east-1").strip())
+        target_region = _validate_region(
+            region.strip() or (conn.region or "us-east-1").strip()
+        )
         return target_region, conn_role, conn_ext, conn.id
     finally:
         db.close()
@@ -484,7 +507,7 @@ def _resolve_aws_engine(
     region: str = "us-east-1",
     role_arn: str = "",
     external_id: str = "",
-    connection_id: Optional[int] = None,
+    connection_id: int | None = None,
 ) -> AWSEngine:
     """Resolve an AWSEngine.
 
@@ -513,9 +536,11 @@ def _resolve_aws_engine(
         or "us-east-1"
     )
     resolved_role_arn = role_arn.strip() or os.getenv("TUFF_AWS_ROLE_ARN", "").strip()
-    resolved_external_id = external_id.strip() or os.getenv("TUFF_AWS_EXTERNAL_ID", "").strip()
+    resolved_external_id = (
+        external_id.strip() or os.getenv("TUFF_AWS_EXTERNAL_ID", "").strip()
+    )
 
-    kwargs: Dict[str, Any] = {"region_name": target_region}
+    kwargs: dict[str, Any] = {"region_name": target_region}
     if resolved_role_arn:
         kwargs["role_arn"] = resolved_role_arn
         if resolved_external_id:
@@ -523,7 +548,7 @@ def _resolve_aws_engine(
     return AWSEngine(**kwargs)
 
 
-def _finding_monthly_savings(finding: Dict[str, Any]) -> float:
+def _finding_monthly_savings(finding: dict[str, Any]) -> float:
     """Extract monthly USD savings, falling back to estimated_monthly_cost."""
     raw = finding.get("estimated_monthly_savings")
     if raw is None:
@@ -538,7 +563,7 @@ def _build_artifact_finding(
     resource_type: str = "",
     region: str = "us-east-1",
     target_type: str = "t3.micro",
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Map an action or finding attributes to the dict expected by generate_remediation_artifacts."""
     action_map = {
         "stop_instance": ("ec2", "Idle Instance", {}),
@@ -554,7 +579,11 @@ def _build_artifact_finding(
         "delete_rds": ("rds", "Idle Database Instance", {}),
         "delete_vpc": ("vpc", "Unused VPC", {}),
         "set_log_retention": ("cloudwatch_log_group", "Unbounded Log Retention", {}),
-        "release_eip": ("elastic_ip", "Unattached Elastic IP", {"allocation_id": resource_id}),
+        "release_eip": (
+            "elastic_ip",
+            "Unattached Elastic IP",
+            {"allocation_id": resource_id},
+        ),
         "delete_nat_gateway": ("nat_gateway", "Idle NAT Gateway", {}),
         "revoke_sg_ingress": ("security_group", "Open Security Group Ingress", {}),
     }
@@ -568,7 +597,7 @@ def _build_artifact_finding(
             "metrics": metrics,
         }
 
-    metrics: Dict[str, Any] = {}
+    metrics: dict[str, Any] = {}
     issue_lower = issue.lower()
     if resource_type.strip().lower() == "ec2" and (
         "over-provisioned" in issue_lower or "scaling" in issue_lower
@@ -603,7 +632,9 @@ def _run_preflight_checks(
     elif action == "stop_rds":
         engine.assert_rds_stoppable(resource_id)
     elif action == "delete_rds":
-        pages = engine.client("rds").describe_db_instances(DBInstanceIdentifier=resource_id)
+        pages = engine.client("rds").describe_db_instances(
+            DBInstanceIdentifier=resource_id
+        )
         databases = pages.get("DBInstances") or []
         if not databases:
             raise _ClientSafeError(f"RDS instance {resource_id} not found.")
@@ -618,8 +649,10 @@ def _run_preflight_checks(
     elif action == "set_log_retention":
         _validate_retention_days(retention_days)
     elif action == "revoke_sg_ingress":
-        sgs = engine.client("ec2").describe_security_groups(GroupIds=[resource_id]).get(
-            "SecurityGroups", []
+        sgs = (
+            engine.client("ec2")
+            .describe_security_groups(GroupIds=[resource_id])
+            .get("SecurityGroups", [])
         )
         if not sgs:
             raise _ClientSafeError(f"Security group {resource_id} not found.")
@@ -631,7 +664,7 @@ def _execute_remediation(
     resource_id: str,
     target_type: str,
     retention_days: int,
-) -> Tuple[str, str]:
+) -> tuple[str, str]:
     """Execute a validated live remediation action against AWS; returns (message, snapshot_id)."""
     snapshot_id = ""
     if action == "stop_instance":
@@ -660,7 +693,9 @@ def _execute_remediation(
         return f"Stopped idle RDS instance {resource_id}.", snapshot_id
 
     if action == "delete_rds":
-        pages = engine.client("rds").describe_db_instances(DBInstanceIdentifier=resource_id)
+        pages = engine.client("rds").describe_db_instances(
+            DBInstanceIdentifier=resource_id
+        )
         databases = pages.get("DBInstances") or []
         if not databases:
             raise _ClientSafeError(f"RDS instance {resource_id} not found.")
@@ -669,13 +704,18 @@ def _execute_remediation(
                 f"RDS instance {resource_id} has deletion protection enabled."
             )
         safe_prefix = re.sub(r"[^A-Za-z0-9-]", "-", resource_id)[:30].strip("-") or "db"
-        snapshot_id = f"tuff-final-{safe_prefix}-{_utcnow_naive().strftime('%Y%m%d%H%M%S')}"
+        snapshot_id = (
+            f"tuff-final-{safe_prefix}-{_utcnow_naive().strftime('%Y%m%d%H%M%S')}"
+        )
         engine.client("rds").delete_db_instance(
             DBInstanceIdentifier=resource_id,
             SkipFinalSnapshot=False,
             FinalDBSnapshotIdentifier=snapshot_id,
         )
-        return f"Deleted RDS instance {resource_id} after taking final snapshot {snapshot_id}.", snapshot_id
+        return (
+            f"Deleted RDS instance {resource_id} after taking final snapshot {snapshot_id}.",
+            snapshot_id,
+        )
 
     if action == "secure_s3":
         engine.client("s3").put_public_access_block(
@@ -701,10 +741,15 @@ def _execute_remediation(
             InstanceId=resource_id, InstanceType={"Value": target_type}
         )
         ec2.start_instances(InstanceIds=[resource_id])
-        return f"Resized instance {resource_id} to {target_type} and restarted it.", snapshot_id
+        return (
+            f"Resized instance {resource_id} to {target_type} and restarted it.",
+            snapshot_id,
+        )
 
     if action == "set_log_retention":
-        return engine.set_log_group_retention(resource_id, retention_days=retention_days), snapshot_id
+        return engine.set_log_group_retention(
+            resource_id, retention_days=retention_days
+        ), snapshot_id
 
     if action == "release_eip":
         return engine.release_elastic_ip(resource_id), snapshot_id
@@ -718,7 +763,9 @@ def _execute_remediation(
     raise _ClientSafeError(f"Unsupported action_type: {action}")
 
 
-def _check_destructive_gates(action: str, resource_id: str, region: str) -> Optional[Dict[str, Any]]:
+def _check_destructive_gates(
+    action: str, resource_id: str, region: str
+) -> dict[str, Any] | None:
     """Enforce env flag and Startup+ tier for destructive actions in streamable-http mode."""
     if not _is_http_mode() or not confirmations.is_destructive(action):
         return None
@@ -754,9 +801,9 @@ def _consume_http_confirmation(
     resource_id: str,
     region: str,
     action: str,
-    target_type: Optional[str],
-    connection_id: Optional[int] = None,
-) -> Optional[Dict[str, Any]]:
+    target_type: str | None,
+    connection_id: int | None = None,
+) -> dict[str, Any] | None:
     """Consume a single-use confirmation token atomically in streamable-http mode."""
     if not token or not token.strip():
         return {
@@ -808,8 +855,8 @@ def tuff_audit_aws(
     services: str = "all",
     include_global: bool = True,
     explain_with_ai: bool = False,
-    connection_id: Optional[int] = None,
-) -> Dict[str, Any]:
+    connection_id: int | None = None,
+) -> dict[str, Any]:
     """Audit AWS resources for cost waste and security risks.
 
     `services`: 'all' or comma-separated subset of ec2,ebs,s3,rds,vpc,nat,eip,snapshots,elb,logs,sg,ai.
@@ -821,12 +868,22 @@ def tuff_audit_aws(
     try:
         validated_region = _validate_region(region)
         engine = _resolve_aws_engine(validated_region, connection_id=connection_id)
-        findings: List[Dict[str, Any]] = []
-        requested = {s.strip().lower() for s in services.split(",") if s.strip()} or {"all"}
+        findings: list[dict[str, Any]] = []
+        requested = {s.strip().lower() for s in services.split(",") if s.strip()} or {
+            "all"
+        }
         run_all = "all" in requested
 
         scanner_groups = [
-            ("ec2", "EC2", (engine.scan_zombie_ec2, engine.scan_stopped_ec2, engine.scan_scaling_candidates)),
+            (
+                "ec2",
+                "EC2",
+                (
+                    engine.scan_zombie_ec2,
+                    engine.scan_stopped_ec2,
+                    engine.scan_scaling_candidates,
+                ),
+            ),
             ("ebs", "EBS", (engine.scan_zombie_ebs,)),
             ("rds", "RDS", (engine.scan_rds,)),
             ("vpc", "VPC", (engine.scan_vpc,)),
@@ -850,7 +907,7 @@ def tuff_audit_aws(
             except Exception as e:
                 logger.warning("%s scan error: %s", label, _redact_exc(e))
 
-        unique_findings: List[Dict[str, Any]] = []
+        unique_findings: list[dict[str, Any]] = []
         seen_keys = set()
         for f in findings:
             key = (f.get("resource_id"), f.get("issue"))
@@ -858,7 +915,9 @@ def tuff_audit_aws(
                 seen_keys.add(key)
                 unique_findings.append(f)
 
-        total_monthly_savings = sum(_finding_monthly_savings(f) for f in unique_findings)
+        total_monthly_savings = sum(
+            _finding_monthly_savings(f) for f in unique_findings
+        )
         severity_breakdown = {"critical": 0, "high": 0, "medium": 0, "low": 0}
         for f in unique_findings:
             sev = (f.get("severity") or "low").lower()
@@ -927,7 +986,9 @@ def tuff_audit_aws(
     except Exception as exc:
         logger.error("Audit failed: %s", _redact_exc(exc))
         return {
-            "error": _sanitize_error(exc, "AWS audit failed. Check credentials and try again."),
+            "error": _sanitize_error(
+                exc, "AWS audit failed. Check credentials and try again."
+            ),
             "region": region,
             "status": "failed",
         }
@@ -936,8 +997,8 @@ def tuff_audit_aws(
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
 def tuff_get_cost_waste_report(
     region: str = "us-east-1",
-    connection_id: Optional[int] = None,
-) -> Dict[str, Any]:
+    connection_id: int | None = None,
+) -> dict[str, Any]:
     """Generate a FinOps waste report ranking idle or oversized AWS resources by monthly savings."""
     audit = tuff_audit_aws(
         region=region,
@@ -951,26 +1012,29 @@ def tuff_get_cost_waste_report(
         return audit
 
     cost_findings = [
-        f for f in audit.get("findings", [])
-        if _finding_monthly_savings(f) > 0
+        f for f in audit.get("findings", []) if _finding_monthly_savings(f) > 0
     ]
     cost_findings.sort(key=_finding_monthly_savings, reverse=True)
 
-    by_type: Dict[str, Dict[str, Any]] = {}
+    by_type: dict[str, dict[str, Any]] = {}
     for f in cost_findings:
         rtype = f.get("resource_type", "unknown")
         if rtype not in by_type:
             by_type[rtype] = {"count": 0, "monthly_savings": 0.0, "items": []}
         savings = _finding_monthly_savings(f)
         by_type[rtype]["count"] += 1
-        by_type[rtype]["monthly_savings"] = round(by_type[rtype]["monthly_savings"] + savings, 2)
-        by_type[rtype]["items"].append({
-            "resource_id": f.get("resource_id"),
-            "issue": f.get("issue"),
-            "monthly_savings_usd": savings,
-            "recommendation": f.get("recommendation"),
-            "action_type": f.get("action_type"),
-        })
+        by_type[rtype]["monthly_savings"] = round(
+            by_type[rtype]["monthly_savings"] + savings, 2
+        )
+        by_type[rtype]["items"].append(
+            {
+                "resource_id": f.get("resource_id"),
+                "issue": f.get("issue"),
+                "monthly_savings_usd": savings,
+                "recommendation": f.get("recommendation"),
+                "action_type": f.get("action_type"),
+            }
+        )
 
     total_monthly = round(sum(cat["monthly_savings"] for cat in by_type.values()), 2)
 
@@ -987,8 +1051,8 @@ def tuff_get_cost_waste_report(
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
 def tuff_get_security_risks(
     region: str = "us-east-1",
-    connection_id: Optional[int] = None,
-) -> Dict[str, Any]:
+    connection_id: int | None = None,
+) -> dict[str, Any]:
     """Scan AWS for public S3, open security groups, orphaned VPCs, and high/critical risks."""
     audit = tuff_audit_aws(
         region=region,
@@ -1002,9 +1066,11 @@ def tuff_get_security_risks(
         return audit
 
     security_findings = [
-        f for f in audit.get("findings", [])
+        f
+        for f in audit.get("findings", [])
         if (f.get("severity") or "").lower() in ("critical", "high")
-        or (f.get("resource_type") or "").lower() in ("s3", "s3_bucket", "vpc", "security_group")
+        or (f.get("resource_type") or "").lower()
+        in ("s3", "s3_bucket", "vpc", "security_group")
     ]
 
     critical = [f for f in security_findings if f.get("severity") == "critical"]
@@ -1030,7 +1096,7 @@ def tuff_explain_finding(
     resource_type: str,
     details: str = "",
     severity: str = "medium",
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Return root-cause analysis, AWS CLI command, and Terraform diff for a finding."""
     limited = _enforce_rate_limit("tuff_explain_finding", limit=30, window_seconds=60)
     if limited is not None:
@@ -1039,7 +1105,10 @@ def tuff_explain_finding(
     try:
         validated_id = _validate_resource_id(resource_id)
     except _ClientSafeError as exc:
-        return {"status": "failed", "error": _sanitize_error(exc, "Invalid resource_id.")}
+        return {
+            "status": "failed",
+            "error": _sanitize_error(exc, "Invalid resource_id."),
+        }
 
     finding_dict = {
         "resource_id": validated_id,
@@ -1089,7 +1158,9 @@ def tuff_explain_finding(
         except Exception as e:
             if _is_http_mode():
                 _refund_ai_quota(tenant_id, ai_month, reserved)
-            logger.warning("AI explanation fell back to heuristic playbook: %s", _redact_exc(e))
+            logger.warning(
+                "AI explanation fell back to heuristic playbook: %s", _redact_exc(e)
+            )
 
     rtype = resource_type.strip().lower()
     issue_lower = issue.lower()
@@ -1116,7 +1187,9 @@ def tuff_explain_finding(
             f"1. Check running workloads and traffic on {validated_id}.",
             "2. Stop the instance if CPU and network traffic are near zero.",
         ]
-    elif rtype == "ec2" and ("over-provisioned" in issue_lower or "scaling" in issue_lower):
+    elif rtype == "ec2" and (
+        "over-provisioned" in issue_lower or "scaling" in issue_lower
+    ):
         remediation_steps = [
             f"1. Review 14-day CloudWatch CPU and RAM peaks for {validated_id}.",
             "2. Stop the instance, downsize instance type, and restart.",
@@ -1154,9 +1227,11 @@ def tuff_explain_finding(
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
 def tuff_get_least_privilege_iam_policy(
     include_remediation: bool = False,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Return the least-privilege AWS IAM policy JSON for Tuff audits and optional remediation."""
-    limited = _enforce_rate_limit("tuff_get_least_privilege_iam_policy", limit=60, window_seconds=60)
+    limited = _enforce_rate_limit(
+        "tuff_get_least_privilege_iam_policy", limit=60, window_seconds=60
+    )
     if limited is not None:
         return limited
 
@@ -1203,35 +1278,37 @@ def tuff_get_least_privilege_iam_policy(
     ]
 
     if include_remediation:
-        statements.append({
-            "Sid": "TuffOptionalRemediationAccess",
-            "Effect": "Allow",
-            "Action": [
-                "ec2:StopInstances",
-                "ec2:StartInstances",
-                "ec2:TerminateInstances",
-                "ec2:CreateSnapshot",
-                "ec2:DeleteVolume",
-                "ec2:ReleaseAddress",
-                "ec2:DeleteNatGateway",
-                "ec2:DeleteVpc",
-                "ec2:DeleteSubnet",
-                "ec2:DeleteInternetGateway",
-                "ec2:DetachInternetGateway",
-                "ec2:DeleteEgressOnlyInternetGateway",
-                "ec2:DeleteRouteTable",
-                "ec2:DisassociateRouteTable",
-                "ec2:DeleteSecurityGroup",
-                "ec2:RevokeSecurityGroupIngress",
-                "ec2:DeleteNetworkAcl",
-                "ec2:ModifyInstanceAttribute",
-                "logs:PutRetentionPolicy",
-                "rds:StopDBInstance",
-                "rds:DeleteDBInstance",
-                "s3:PutBucketPublicAccessBlock",
-            ],
-            "Resource": "*",
-        })
+        statements.append(
+            {
+                "Sid": "TuffOptionalRemediationAccess",
+                "Effect": "Allow",
+                "Action": [
+                    "ec2:StopInstances",
+                    "ec2:StartInstances",
+                    "ec2:TerminateInstances",
+                    "ec2:CreateSnapshot",
+                    "ec2:DeleteVolume",
+                    "ec2:ReleaseAddress",
+                    "ec2:DeleteNatGateway",
+                    "ec2:DeleteVpc",
+                    "ec2:DeleteSubnet",
+                    "ec2:DeleteInternetGateway",
+                    "ec2:DetachInternetGateway",
+                    "ec2:DeleteEgressOnlyInternetGateway",
+                    "ec2:DeleteRouteTable",
+                    "ec2:DisassociateRouteTable",
+                    "ec2:DeleteSecurityGroup",
+                    "ec2:RevokeSecurityGroupIngress",
+                    "ec2:DeleteNetworkAcl",
+                    "ec2:ModifyInstanceAttribute",
+                    "logs:PutRetentionPolicy",
+                    "rds:StopDBInstance",
+                    "rds:DeleteDBInstance",
+                    "s3:PutBucketPublicAccessBlock",
+                ],
+                "Resource": "*",
+            }
+        )
 
     return {
         "type": "read_and_remediation" if include_remediation else "read_only",
@@ -1243,9 +1320,12 @@ def tuff_get_least_privilege_iam_policy(
 
 
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
-def tuff_get_scan_history(limit: int = 5) -> List[Dict[str, Any]]:
+def tuff_get_scan_history(limit: int = 5) -> list[dict[str, Any]]:
     """Retrieve historical scan logs for the current tenant, ordered newest first (limit 1..50)."""
-    if _enforce_rate_limit("tuff_get_scan_history", limit=30, window_seconds=60) is not None:
+    if (
+        _enforce_rate_limit("tuff_get_scan_history", limit=30, window_seconds=60)
+        is not None
+    ):
         return []
 
     bounded_limit = _validate_limit(limit)
@@ -1275,7 +1355,9 @@ def tuff_get_scan_history(limit: int = 5) -> List[Dict[str, Any]]:
                     "timestamp": log.timestamp.isoformat() if log.timestamp else None,
                     "findings_count": log.findings_count,
                     "status": log.status,
-                    "error_message": redact_secrets_in_text(log.error_message) if log.error_message else None,
+                    "error_message": redact_secrets_in_text(log.error_message)
+                    if log.error_message
+                    else None,
                 }
                 for log in logs
             ]
@@ -1293,11 +1375,13 @@ def tuff_prepare_remediation(
     region: str = "us-east-1",
     target_type: str = "t3.micro",
     retention_days: int = 30,
-    connection_id: Optional[int] = None,
+    connection_id: int | None = None,
     scan_id: str = "",
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Run read-only preflight checks and issue a single-use confirmation token for live remediation."""
-    limited = _enforce_rate_limit("tuff_prepare_remediation", limit=20, window_seconds=60)
+    limited = _enforce_rate_limit(
+        "tuff_prepare_remediation", limit=20, window_seconds=60
+    )
     if limited is not None:
         return limited
 
@@ -1306,7 +1390,11 @@ def tuff_prepare_remediation(
         validated_id = _validate_resource_id(resource_id)
         validated_region = _validate_region(region)
         bound_target = _bound_target_type(action, target_type)
-        validated_retention = _validate_retention_days(retention_days) if action == "set_log_retention" else retention_days
+        validated_retention = (
+            _validate_retention_days(retention_days)
+            if action == "set_log_retention"
+            else retention_days
+        )
 
         artifacts = generate_remediation_artifacts(
             _build_artifact_finding(
@@ -1320,10 +1408,12 @@ def tuff_prepare_remediation(
         tenant_id = _current_tenant_id.get()
         resolved_conn_id = connection_id
         if _is_http_mode():
-            validated_region, conn_role, conn_ext, resolved_conn_id = _resolve_tenant_aws_connection(
-                tenant_id=tenant_id,
-                region=validated_region,
-                connection_id=connection_id,
+            validated_region, conn_role, conn_ext, resolved_conn_id = (
+                _resolve_tenant_aws_connection(
+                    tenant_id=tenant_id,
+                    region=validated_region,
+                    connection_id=connection_id,
+                )
             )
             engine = AWSEngine(
                 region_name=validated_region,
@@ -1373,7 +1463,10 @@ def tuff_prepare_remediation(
         return {
             "dry_run": True,
             "status": "failed",
-            "error": _sanitize_error(exc, "Pre-flight preparation failed. Verify resource state and permissions."),
+            "error": _sanitize_error(
+                exc,
+                "Pre-flight preparation failed. Verify resource state and permissions.",
+            ),
             "resource_id": resource_id,
             "action_type": action_type,
         }
@@ -1388,14 +1481,16 @@ def tuff_remediate_resource(
     target_type: str = "t3.micro",
     retention_days: int = 30,
     confirmation_token: str = "",
-    connection_id: Optional[int] = None,
-) -> Dict[str, Any]:
+    connection_id: int | None = None,
+) -> dict[str, Any]:
     """Validate or execute remediation on a flagged AWS resource (defaults to dry_run=True).
 
     Live runs in streamable-http mode require TUFF_MCP_ALLOW_WRITE=true and a single-use
     `confirmation_token` issued by `tuff_prepare_remediation`.
     """
-    limited = _enforce_rate_limit("tuff_remediate_resource", limit=10, window_seconds=60)
+    limited = _enforce_rate_limit(
+        "tuff_remediate_resource", limit=10, window_seconds=60
+    )
     if limited is not None:
         return limited
 
@@ -1404,7 +1499,11 @@ def tuff_remediate_resource(
         validated_id = _validate_resource_id(resource_id)
         validated_region = _validate_region(region)
         bound_target = _bound_target_type(action, target_type)
-        validated_retention = _validate_retention_days(retention_days) if action == "set_log_retention" else retention_days
+        validated_retention = (
+            _validate_retention_days(retention_days)
+            if action == "set_log_retention"
+            else retention_days
+        )
 
         artifacts = generate_remediation_artifacts(
             _build_artifact_finding(
@@ -1432,16 +1531,20 @@ def tuff_remediate_resource(
 
         tenant_id = _current_tenant_id.get()
         if not dry_run:
-            gate_error = _check_destructive_gates(action, validated_id, validated_region)
+            gate_error = _check_destructive_gates(
+                action, validated_id, validated_region
+            )
             if gate_error is not None:
                 return gate_error
 
         resolved_conn_id = connection_id
         if _is_http_mode():
-            validated_region, conn_role, conn_ext, resolved_conn_id = _resolve_tenant_aws_connection(
-                tenant_id=tenant_id,
-                region=validated_region,
-                connection_id=connection_id,
+            validated_region, conn_role, conn_ext, resolved_conn_id = (
+                _resolve_tenant_aws_connection(
+                    tenant_id=tenant_id,
+                    region=validated_region,
+                    connection_id=connection_id,
+                )
             )
             engine = AWSEngine(
                 region_name=validated_region,
@@ -1477,7 +1580,11 @@ def tuff_remediate_resource(
                 return confirm_error
 
         msg, snapshot_id = _execute_remediation(
-            engine, action, validated_id, bound_target or target_type, validated_retention
+            engine,
+            action,
+            validated_id,
+            bound_target or target_type,
+            validated_retention,
         )
 
         try:
@@ -1503,7 +1610,7 @@ def tuff_remediate_resource(
         except Exception as db_err:
             logger.debug("Could not write ExecutionLog: %s", _redact_exc(db_err))
 
-        response: Dict[str, Any] = {
+        response: dict[str, Any] = {
             "dry_run": False,
             "status": "executed",
             "message": msg,
@@ -1521,7 +1628,9 @@ def tuff_remediate_resource(
         return {
             "dry_run": dry_run,
             "status": "failed",
-            "error": _sanitize_error(exc, "Remediation failed. Verify resource state and permissions."),
+            "error": _sanitize_error(
+                exc, "Remediation failed. Verify resource state and permissions."
+            ),
             "resource_id": resource_id,
             "action_type": action_type,
         }

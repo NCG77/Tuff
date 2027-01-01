@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Dict
 
 import httpx
 
@@ -36,12 +35,14 @@ def send_email(
     text_body: str = "",
     *,
     timeout: float = 10.0,
-) -> Dict[str, object]:
+) -> dict[str, object]:
     """Send an email via Resend. Gracefully skips when unconfigured or rate-limited."""
     api_key = _clean_env("RESEND_API_KEY")
     from_email = _clean_env("RESEND_FROM_EMAIL")
     if not api_key or not from_email:
-        logger.debug("Email skipped because RESEND_API_KEY or RESEND_FROM_EMAIL is not configured.")
+        logger.debug(
+            "Email skipped because RESEND_API_KEY or RESEND_FROM_EMAIL is not configured."
+        )
         return {"sent": False, "skipped": True, "reason": "email_not_configured"}
 
     if (
@@ -53,7 +54,7 @@ def send_email(
         return {"sent": False, "skipped": True, "reason": "invalid_recipient"}
 
     safe_subject = str(subject or "").replace("\r", " ").replace("\n", " ").strip()
-    payload: Dict[str, object] = {
+    payload: dict[str, object] = {
         "from": from_email,
         "to": [to_email.strip()],
         "subject": safe_subject,
@@ -82,7 +83,10 @@ def send_email(
         return {"sent": False, "skipped": False, "reason": "network_error"}
 
     if response.status_code == 429:
-        logger.warning("Resend rate limit (429) hit while sending email to %s; skipping.", masked_to)
+        logger.warning(
+            "Resend rate limit (429) hit while sending email to %s; skipping.",
+            masked_to,
+        )
         return {
             "sent": False,
             "skipped": True,

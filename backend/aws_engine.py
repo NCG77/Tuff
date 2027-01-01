@@ -4,8 +4,9 @@ import logging
 import re
 import shlex
 import threading
-from datetime import datetime, timedelta, timezone
-from typing import Any, Iterable, Optional
+from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import boto3
 from botocore.config import Config
@@ -13,6 +14,8 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from aws_pricing import (
     HOURS_PER_MONTH as _HOURS_PER_MONTH,
+)
+from aws_pricing import (
     get_ebs_monthly_per_gb,
     get_ec2_hourly_usd,
     get_rds_hourly_usd,
@@ -44,11 +47,13 @@ MAX_PARALLEL_S3_BUCKETS = 8
 _CLOUDWATCH_GET_METRIC_DATA_MAX_QUERIES = 500
 # Bounded worker pool used when falling back to get_metric_statistics.
 _CLOUDWATCH_FALLBACK_MAX_WORKERS = 8
-_CLOUDWATCH_ACCESS_DENIED_CODES = frozenset({
-    "AccessDenied",
-    "AccessDeniedException",
-    "UnauthorizedOperation",
-})
+_CLOUDWATCH_ACCESS_DENIED_CODES = frozenset(
+    {
+        "AccessDenied",
+        "AccessDeniedException",
+        "UnauthorizedOperation",
+    }
+)
 
 # Bounded timeouts and retries keep a single unreachable region from
 # hanging the whole scan request.
@@ -132,7 +137,7 @@ _SERVICE_ALIASES: dict[str, str] = {
 }
 
 
-def normalize_service_filter(services: Optional[Iterable[str]]) -> Optional[set[str]]:
+def normalize_service_filter(services: Iterable[str] | None) -> set[str] | None:
     """Normalize a requested ``services`` filter into canonical ``SCANNER_GROUPS`` keys."""
     if services is None:
         return None
@@ -178,7 +183,9 @@ def _hcl_escape(value: object) -> str:
 
 
 def _monthly_ec2_cost(instance_type: str, region: str = "us-east-1", db=None) -> float:
-    return round(get_ec2_hourly_usd(instance_type, region=region, db=db) * _HOURS_PER_MONTH, 2)
+    return round(
+        get_ec2_hourly_usd(instance_type, region=region, db=db) * _HOURS_PER_MONTH, 2
+    )
 
 
 def _monthly_rds_cost(
@@ -220,7 +227,17 @@ def suggest_smaller_type(instance_type: str) -> str:
     fails when the target type is incompatible with the instance's
     virtualisation or network settings.
     """
-    ladder = ["nano", "micro", "small", "medium", "large", "xlarge", "2xlarge", "4xlarge", "8xlarge"]
+    ladder = [
+        "nano",
+        "micro",
+        "small",
+        "medium",
+        "large",
+        "xlarge",
+        "2xlarge",
+        "4xlarge",
+        "8xlarge",
+    ]
     if "." not in instance_type:
         return "t3.micro"
     family, size = instance_type.split(".", 1)
@@ -339,7 +356,9 @@ def generate_remediation_artifacts(finding: dict) -> dict:
     ``metrics``). All interpolated shell arguments are quoted with
     ``shlex.quote()`` and all Terraform HCL string literals are escaped.
     """
-    resource_id = str(finding.get("resource_id") or finding.get("id") or "<resource-id>")
+    resource_id = str(
+        finding.get("resource_id") or finding.get("id") or "<resource-id>"
+    )
     raw_type = str(finding.get("resource_type") or finding.get("type") or "").strip()
     rtype = raw_type.lower()
     issue = str(finding.get("issue") or "").strip()
@@ -386,9 +405,7 @@ def generate_remediation_artifacts(finding: dict) -> dict:
             return {
                 "cli_command": f"aws ec2 terminate-instances --instance-ids {q_id} --region {q_region}",
                 "terraform_diff": (
-                    f'- resource "aws_instance" "{tf_name}" {{\n'
-                    f'-   id = "{h_id}"\n'
-                    f"- }}"
+                    f'- resource "aws_instance" "{tf_name}" {{\n-   id = "{h_id}"\n- }}'
                 ),
                 "reversible": False,
                 "summary": f"Terminate stopped EC2 instance {resource_id} in {region} to stop attached EBS charges.",
@@ -396,7 +413,7 @@ def generate_remediation_artifacts(finding: dict) -> dict:
         return {
             "cli_command": f"aws ec2 stop-instances --instance-ids {q_id} --region {q_region}",
             "terraform_diff": (
-                f'# Stop idle EC2 instance or decommission resource in Terraform\n'
+                f"# Stop idle EC2 instance or decommission resource in Terraform\n"
                 f'resource "aws_instance" "{tf_name}" {{\n'
                 f'  # id = "{h_id}"\n'
                 f"+ # Operational action: stop instance before decommissioning\n"
@@ -431,9 +448,7 @@ def generate_remediation_artifacts(finding: dict) -> dict:
                 f"aws ec2 delete-volume --volume-id {q_id} --region {q_region}"
             ),
             "terraform_diff": (
-                f'- resource "aws_ebs_volume" "{tf_name}" {{\n'
-                f'-   id = "{h_id}"\n'
-                f"- }}"
+                f'- resource "aws_ebs_volume" "{tf_name}" {{\n-   id = "{h_id}"\n- }}'
             ),
             "reversible": False,
             "summary": f"Create a safety snapshot and delete unattached EBS volume {resource_id} in {region}.",
@@ -488,9 +503,7 @@ def generate_remediation_artifacts(finding: dict) -> dict:
         return {
             "cli_command": f"aws ec2 delete-vpc --vpc-id {q_id} --region {q_region}",
             "terraform_diff": (
-                f'- resource "aws_vpc" "{tf_name}" {{\n'
-                f'-   id = "{h_id}"\n'
-                f"- }}"
+                f'- resource "aws_vpc" "{tf_name}" {{\n-   id = "{h_id}"\n- }}'
             ),
             "reversible": False,
             "summary": f"Delete unused custom VPC {resource_id} in {region}.",
@@ -500,9 +513,7 @@ def generate_remediation_artifacts(finding: dict) -> dict:
         return {
             "cli_command": f"aws ec2 delete-nat-gateway --nat-gateway-id {q_id} --region {q_region}",
             "terraform_diff": (
-                f'- resource "aws_nat_gateway" "{tf_name}" {{\n'
-                f'-   id = "{h_id}"\n'
-                f"- }}"
+                f'- resource "aws_nat_gateway" "{tf_name}" {{\n-   id = "{h_id}"\n- }}'
             ),
             "reversible": False,
             "summary": f"Delete idle NAT Gateway {resource_id} in {region}.",
@@ -515,9 +526,7 @@ def generate_remediation_artifacts(finding: dict) -> dict:
         return {
             "cli_command": f"aws ec2 release-address --allocation-id {q_alloc} --region {q_region}",
             "terraform_diff": (
-                f'- resource "aws_eip" "{tf_name}" {{\n'
-                f'-   id = "{h_alloc}"\n'
-                f"- }}"
+                f'- resource "aws_eip" "{tf_name}" {{\n-   id = "{h_alloc}"\n- }}'
             ),
             "reversible": False,
             "summary": f"Release unattached Elastic IP {alloc_id} in {region}.",
@@ -575,15 +584,24 @@ def generate_remediation_artifacts(finding: dict) -> dict:
 
     if rtype in ("security_group", "sg"):
         exposed_rules = metrics.get("exposed_rules") or []
-        first_rule = exposed_rules[0] if exposed_rules and isinstance(exposed_rules[0], dict) else {}
-        protocol = str(metrics.get("primary_protocol") or first_rule.get("protocol") or "tcp")
+        first_rule = (
+            exposed_rules[0]
+            if exposed_rules and isinstance(exposed_rules[0], dict)
+            else {}
+        )
+        protocol = str(
+            metrics.get("primary_protocol") or first_rule.get("protocol") or "tcp"
+        )
         port = metrics.get("primary_port")
         if port is None:
             port = first_rule.get("from_port")
         if port is None and protocol != "-1":
             port = 22
         first_cidrs = first_rule.get("cidrs") or []
-        cidr = str(metrics.get("primary_cidr") or (first_cidrs[0] if first_cidrs else "0.0.0.0/0"))
+        cidr = str(
+            metrics.get("primary_cidr")
+            or (first_cidrs[0] if first_cidrs else "0.0.0.0/0")
+        )
 
         q_proto = _shell_quote(protocol)
         q_cidr = _shell_quote(cidr)
@@ -591,7 +609,10 @@ def generate_remediation_artifacts(finding: dict) -> dict:
         h_cidr = _hcl_escape(cidr)
 
         if ":" in cidr:
-            perm_entry: dict = {"IpProtocol": protocol, "Ipv6Ranges": [{"CidrIpv6": cidr}]}
+            perm_entry: dict = {
+                "IpProtocol": protocol,
+                "Ipv6Ranges": [{"CidrIpv6": cidr}],
+            }
             if protocol != "-1" and port is not None:
                 perm_entry["FromPort"] = int(port)
                 perm_entry["ToPort"] = int(port)
@@ -683,18 +704,20 @@ def generate_remediation_artifacts(finding: dict) -> dict:
 class AWSEngine:
     def __init__(
         self,
-        aws_access_key: Optional[str] = "",
-        aws_secret_key: Optional[str] = "",
+        aws_access_key: str | None = "",
+        aws_secret_key: str | None = "",
         region: str = "us-east-1",
         role_arn: str = "",
         external_id: str = "",
         session_name: str = "tuff-audit",
         *,
-        region_name: Optional[str] = None,
+        region_name: str | None = None,
         allow_empty_external_id: bool = False,
         db=None,
     ):
-        resolved_region = (region_name if region_name is not None else region) or "us-east-1"
+        resolved_region = (
+            region_name if region_name is not None else region
+        ) or "us-east-1"
         role_arn_clean = (role_arn or "").strip()
         external_id_clean = (external_id or "").strip()
         session_name_clean = (session_name or "").strip() or "tuff-audit"
@@ -709,9 +732,9 @@ class AWSEngine:
         self._db = db
         self._s3_lock = threading.Lock()
         self._s3_client = None
-        self._s3_buckets_cache: Optional[list[dict]] = None
+        self._s3_buckets_cache: list[dict] | None = None
         self._s3_bucket_regions: dict[str, str] = {}
-        self._scan_cache: Optional[dict[str, Any]] = None
+        self._scan_cache: dict[str, Any] | None = None
         self.region = resolved_region
         self.role_arn = role_arn_clean
         self.external_id = external_id_clean
@@ -816,19 +839,28 @@ class AWSEngine:
                 findings.extend(future.result() or [])
         return findings
 
-    def _metric_averages(self, cw_client, namespace: str, metric_name: str, dimensions: list, statistic: str = "Average") -> list:
+    def _metric_averages(
+        self,
+        cw_client,
+        namespace: str,
+        metric_name: str,
+        dimensions: list,
+        statistic: str = "Average",
+    ) -> list:
         stats = cw_client.get_metric_statistics(
             Namespace=namespace,
             MetricName=metric_name,
             Dimensions=dimensions,
-            StartTime=datetime.now(timezone.utc) - timedelta(days=LOOKBACK_DAYS),
-            EndTime=datetime.now(timezone.utc),
+            StartTime=datetime.now(UTC) - timedelta(days=LOOKBACK_DAYS),
+            EndTime=datetime.now(UTC),
             Period=86400,
             Statistics=[statistic],
         )
         return [point[statistic] for point in stats.get("Datapoints", [])]
 
-    def _fallback_metric_statistics_batch(self, cw_client, queries: list[dict[str, Any]]) -> dict[Any, list]:
+    def _fallback_metric_statistics_batch(
+        self, cw_client, queries: list[dict[str, Any]]
+    ) -> dict[Any, list]:
         """Fetch metrics concurrently via get_metric_statistics with bounded workers."""
         results: dict[Any, list] = {q["key"]: [] for q in queries}
         if not queries:
@@ -881,7 +913,9 @@ class AWSEngine:
         if not queries:
             return results
 
-        if self._scan_cache is not None and self._scan_cache.get("get_metric_data_unavailable"):
+        if self._scan_cache is not None and self._scan_cache.get(
+            "get_metric_data_unavailable"
+        ):
             return self._fallback_metric_statistics_batch(cw_client, queries)
 
         get_metric_data = getattr(cw_client, "get_metric_data", None)
@@ -890,29 +924,35 @@ class AWSEngine:
                 self._scan_cache["get_metric_data_unavailable"] = True
             return self._fallback_metric_statistics_batch(cw_client, queries)
 
-        end_time = datetime.now(timezone.utc)
+        end_time = datetime.now(UTC)
         start_time = end_time - timedelta(days=lookback_days)
 
-        for chunk_start in range(0, len(queries), _CLOUDWATCH_GET_METRIC_DATA_MAX_QUERIES):
-            chunk = queries[chunk_start : chunk_start + _CLOUDWATCH_GET_METRIC_DATA_MAX_QUERIES]
+        for chunk_start in range(
+            0, len(queries), _CLOUDWATCH_GET_METRIC_DATA_MAX_QUERIES
+        ):
+            chunk = queries[
+                chunk_start : chunk_start + _CLOUDWATCH_GET_METRIC_DATA_MAX_QUERIES
+            ]
             id_to_key: dict[str, Any] = {}
             metric_data_queries: list[dict[str, Any]] = []
             for idx, q in enumerate(chunk):
                 qid = f"m_{idx}"
                 id_to_key[qid] = q["key"]
-                metric_data_queries.append({
-                    "Id": qid,
-                    "MetricStat": {
-                        "Metric": {
-                            "Namespace": q["namespace"],
-                            "MetricName": q["metric_name"],
-                            "Dimensions": q["dimensions"],
+                metric_data_queries.append(
+                    {
+                        "Id": qid,
+                        "MetricStat": {
+                            "Metric": {
+                                "Namespace": q["namespace"],
+                                "MetricName": q["metric_name"],
+                                "Dimensions": q["dimensions"],
+                            },
+                            "Period": period,
+                            "Stat": q["statistic"],
                         },
-                        "Period": period,
-                        "Stat": q["statistic"],
-                    },
-                    "ReturnData": True,
-                })
+                        "ReturnData": True,
+                    }
+                )
 
             next_token = None
             while True:
@@ -936,7 +976,9 @@ class AWSEngine:
                         )
                         if self._scan_cache is not None:
                             self._scan_cache["get_metric_data_unavailable"] = True
-                        return self._fallback_metric_statistics_batch(cw_client, queries)
+                        return self._fallback_metric_statistics_batch(
+                            cw_client, queries
+                        )
                     raise
 
                 if not isinstance(resp, dict):
@@ -995,7 +1037,9 @@ class AWSEngine:
         for i in range(0, len(volume_ids), 200):
             chunk = volume_ids[i : i + 200]
             try:
-                for page in ec2_client.get_paginator("describe_volumes").paginate(VolumeIds=chunk):
+                for page in ec2_client.get_paginator("describe_volumes").paginate(
+                    VolumeIds=chunk
+                ):
                     for volume in page.get("Volumes", []):
                         monthly = _monthly_ebs_cost(
                             volume["Size"],
@@ -1006,20 +1050,22 @@ class AWSEngine:
                         for iid in volume_to_instances.get(volume["VolumeId"], ()):
                             costs[iid] = round(costs.get(iid, 0.0) + monthly, 2)
             except ClientError as e:
-                logger.info("Could not price attached volumes in %s: %s", self.region, e)
+                logger.info(
+                    "Could not price attached volumes in %s: %s", self.region, e
+                )
                 break
         return costs
 
     @staticmethod
-    def _resource_age_hours(timestamp: Optional[datetime]) -> Optional[float]:
+    def _resource_age_hours(timestamp: datetime | None) -> float | None:
         if not timestamp:
             return None
         if timestamp.tzinfo is None:
-            timestamp = timestamp.replace(tzinfo=timezone.utc)
-        return (datetime.now(timezone.utc) - timestamp).total_seconds() / 3600.0
+            timestamp = timestamp.replace(tzinfo=UTC)
+        return (datetime.now(UTC) - timestamp).total_seconds() / 3600.0
 
     @staticmethod
-    def _instance_age_hours(instance: dict) -> Optional[float]:
+    def _instance_age_hours(instance: dict) -> float | None:
         return AWSEngine._resource_age_hours(instance.get("LaunchTime"))
 
     def _asg_instance_ids(self) -> dict[str, str]:
@@ -1054,8 +1100,8 @@ class AWSEngine:
         return asg_map
 
     def scan_zombie_ec2(self) -> list:
-        ec2_client = self.client('ec2')
-        cw_client = self.client('cloudwatch')
+        ec2_client = self.client("ec2")
+        cw_client = self.client("cloudwatch")
         findings = []
 
         running = self._running_instances(ec2_client)
@@ -1071,33 +1117,37 @@ class AWSEngine:
 
         metric_queries: list[dict[str, Any]] = []
         for instance in running:
-            instance_id = instance['InstanceId']
-            dims = [{'Name': 'InstanceId', 'Value': instance_id}]
-            metric_queries.append({
-                "key": (instance_id, "CPUUtilization"),
-                "namespace": "AWS/EC2",
-                "metric_name": "CPUUtilization",
-                "dimensions": dims,
-                "statistic": "Average",
-            })
-            metric_queries.append({
-                "key": (instance_id, "NetworkIn"),
-                "namespace": "AWS/EC2",
-                "metric_name": "NetworkIn",
-                "dimensions": dims,
-                "statistic": "Average",
-            })
+            instance_id = instance["InstanceId"]
+            dims = [{"Name": "InstanceId", "Value": instance_id}]
+            metric_queries.append(
+                {
+                    "key": (instance_id, "CPUUtilization"),
+                    "namespace": "AWS/EC2",
+                    "metric_name": "CPUUtilization",
+                    "dimensions": dims,
+                    "statistic": "Average",
+                }
+            )
+            metric_queries.append(
+                {
+                    "key": (instance_id, "NetworkIn"),
+                    "namespace": "AWS/EC2",
+                    "metric_name": "NetworkIn",
+                    "dimensions": dims,
+                    "statistic": "Average",
+                }
+            )
 
         metric_results = self._batch_metric_values(cw_client, metric_queries)
         if self._scan_cache is not None:
             cpu_cache = self._scan_cache["ec2_cpu_metrics"]
             for instance in running:
-                iid = instance['InstanceId']
+                iid = instance["InstanceId"]
                 cpu_cache[iid] = list(metric_results.get((iid, "CPUUtilization"), []))
 
         for instance in running:
-            instance_id = instance['InstanceId']
-            instance_type = instance['InstanceType']
+            instance_id = instance["InstanceId"]
+            instance_type = instance["InstanceType"]
             age_hours = self._instance_age_hours(instance)
             asg_name = asg_map.get(instance_id)
 
@@ -1115,7 +1165,9 @@ class AWSEngine:
                     )
                     continue
 
-                blockers = [f"Managed by Auto Scaling Group {asg_name}"] if asg_name else []
+                blockers = (
+                    [f"Managed by Auto Scaling Group {asg_name}"] if asg_name else []
+                )
                 metrics = {
                     "instance_type": instance_type,
                     "state": "running",
@@ -1141,21 +1193,23 @@ class AWSEngine:
                         f" WARNING: Instance belongs to Auto Scaling Group '{asg_name}'. "
                         "Adjust the ASG rather than stopping this instance directly."
                     )
-                findings.append({
-                    "resource_type": "EC2",
-                    "resource_id": instance_id,
-                    "issue": "Unmonitored Instance",
-                    "severity": "low",
-                    "metrics": metrics,
-                    "region": self.region,
-                    "estimated_monthly_cost": _monthly_ec2_cost(
-                        instance_type, region=self.region, db=self._db
-                    ),
-                    "recommendation": rec,
-                    "actionable": False,
-                    "manual_review": True,
-                    "remediation_mode": "manual_review",
-                })
+                findings.append(
+                    {
+                        "resource_type": "EC2",
+                        "resource_id": instance_id,
+                        "issue": "Unmonitored Instance",
+                        "severity": "low",
+                        "metrics": metrics,
+                        "region": self.region,
+                        "estimated_monthly_cost": _monthly_ec2_cost(
+                            instance_type, region=self.region, db=self._db
+                        ),
+                        "recommendation": rec,
+                        "actionable": False,
+                        "manual_review": True,
+                        "remediation_mode": "manual_review",
+                    }
+                )
                 continue
 
             net_in_avgs = metric_results.get((instance_id, "NetworkIn"), [])
@@ -1164,7 +1218,11 @@ class AWSEngine:
             if not net_in_avgs:
                 # Never treat missing NetworkIn datapoints as 0 traffic / actionable stop.
                 if max_avg_cpu < IDLE_CPU_PERCENT:
-                    blockers = [f"Managed by Auto Scaling Group {asg_name}"] if asg_name else []
+                    blockers = (
+                        [f"Managed by Auto Scaling Group {asg_name}"]
+                        if asg_name
+                        else []
+                    )
                     metrics = {
                         "cpu_avg": round(sum(averages) / len(averages), 2),
                         "max_cpu_observed": round(max_avg_cpu, 2),
@@ -1188,29 +1246,36 @@ class AWSEngine:
                             f" WARNING: Instance belongs to Auto Scaling Group '{asg_name}'. "
                             "Adjust the ASG rather than stopping this instance directly."
                         )
-                    findings.append({
-                        "resource_type": "EC2",
-                        "resource_id": instance_id,
-                        "issue": "Unmonitored Instance",
-                        "severity": "low",
-                        "metrics": metrics,
-                        "region": self.region,
-                        "estimated_monthly_cost": _monthly_ec2_cost(
-                            instance_type, region=self.region, db=self._db
-                        ),
-                        "recommendation": rec,
-                        "actionable": False,
-                        "manual_review": True,
-                        "remediation_mode": "manual_review",
-                    })
+                    findings.append(
+                        {
+                            "resource_type": "EC2",
+                            "resource_id": instance_id,
+                            "issue": "Unmonitored Instance",
+                            "severity": "low",
+                            "metrics": metrics,
+                            "region": self.region,
+                            "estimated_monthly_cost": _monthly_ec2_cost(
+                                instance_type, region=self.region, db=self._db
+                            ),
+                            "recommendation": rec,
+                            "actionable": False,
+                            "manual_review": True,
+                            "remediation_mode": "manual_review",
+                        }
+                    )
                 continue
 
             max_net_in = max(net_in_avgs)
 
-            if max_avg_cpu < IDLE_CPU_PERCENT and max_net_in < IDLE_NETWORK_BYTES_PER_SEC:
+            if (
+                max_avg_cpu < IDLE_CPU_PERCENT
+                and max_net_in < IDLE_NETWORK_BYTES_PER_SEC
+            ):
                 actionable = asg_name is None
                 manual_review = asg_name is not None
-                blockers = [f"Managed by Auto Scaling Group {asg_name}"] if asg_name else []
+                blockers = (
+                    [f"Managed by Auto Scaling Group {asg_name}"] if asg_name else []
+                )
                 metrics = {
                     "cpu_avg": round(sum(averages) / len(averages), 2),
                     "max_cpu_observed": round(max_avg_cpu, 2),
@@ -1275,64 +1340,71 @@ class AWSEngine:
                 continue
 
             ebs_monthly = ebs_costs.get(instance_id, 0.0)
-            findings.append({
-                "resource_type": "EC2",
-                "resource_id": instance_id,
-                "issue": "Stopped Instance",
-                "severity": "medium" if ebs_monthly > 0 else "low",
-                "metrics": {
-                    "instance_type": instance_type,
-                    "state": "stopped",
-                    "attached_ebs_monthly_usd": ebs_monthly,
-                    "actionable": True,
-                    "blocking_dependencies": [],
-                },
-                "region": self.region,
-                # Compute is not billed while stopped; attached EBS still is.
-                "estimated_monthly_cost": ebs_monthly,
-                "recommendation": (
-                    "This instance is stopped but attached EBS volumes still incur charges. "
-                    "Snapshot and terminate it if the workload is retired, or start it if "
-                    "it is still needed."
-                ),
-                "actionable": True,
-            })
-        return findings
-
-    def scan_zombie_ebs(self) -> list:
-        ec2_client = self.client('ec2')
-        findings = []
-
-        for page in ec2_client.get_paginator('describe_volumes').paginate(
-            Filters=[{'Name': 'status', 'Values': ['available']}]
-        ):
-            for volume in page.get('Volumes', []):
-                volume_id = volume['VolumeId']
-                size_gb = volume['Size']
-                volume_type = volume['VolumeType']
-                create_time = volume.get('CreateTime')
-
-                if create_time and (datetime.now(timezone.utc) - create_time).days < MIN_VOLUME_AGE_DAYS:
-                    continue
-
-                findings.append({
-                    "resource_type": "EBS_Volume",
-                    "resource_id": volume_id,
-                    "issue": "Unattached Volume",
-                    "severity": "high",
+            findings.append(
+                {
+                    "resource_type": "EC2",
+                    "resource_id": instance_id,
+                    "issue": "Stopped Instance",
+                    "severity": "medium" if ebs_monthly > 0 else "low",
                     "metrics": {
-                        "size_gb": size_gb,
-                        "volume_type": volume_type,
+                        "instance_type": instance_type,
+                        "state": "stopped",
+                        "attached_ebs_monthly_usd": ebs_monthly,
                         "actionable": True,
                         "blocking_dependencies": [],
                     },
                     "region": self.region,
-                    "estimated_monthly_cost": _monthly_ebs_cost(
-                        size_gb, volume_type, region=self.region, db=self._db
+                    # Compute is not billed while stopped; attached EBS still is.
+                    "estimated_monthly_cost": ebs_monthly,
+                    "recommendation": (
+                        "This instance is stopped but attached EBS volumes still incur charges. "
+                        "Snapshot and terminate it if the workload is retired, or start it if "
+                        "it is still needed."
                     ),
-                    "recommendation": "Snapshot data if needed, then delete this orphaned volume immediately.",
                     "actionable": True,
-                })
+                }
+            )
+        return findings
+
+    def scan_zombie_ebs(self) -> list:
+        ec2_client = self.client("ec2")
+        findings = []
+
+        for page in ec2_client.get_paginator("describe_volumes").paginate(
+            Filters=[{"Name": "status", "Values": ["available"]}]
+        ):
+            for volume in page.get("Volumes", []):
+                volume_id = volume["VolumeId"]
+                size_gb = volume["Size"]
+                volume_type = volume["VolumeType"]
+                create_time = volume.get("CreateTime")
+
+                if (
+                    create_time
+                    and (datetime.now(UTC) - create_time).days < MIN_VOLUME_AGE_DAYS
+                ):
+                    continue
+
+                findings.append(
+                    {
+                        "resource_type": "EBS_Volume",
+                        "resource_id": volume_id,
+                        "issue": "Unattached Volume",
+                        "severity": "high",
+                        "metrics": {
+                            "size_gb": size_gb,
+                            "volume_type": volume_type,
+                            "actionable": True,
+                            "blocking_dependencies": [],
+                        },
+                        "region": self.region,
+                        "estimated_monthly_cost": _monthly_ebs_cost(
+                            size_gb, volume_type, region=self.region, db=self._db
+                        ),
+                        "recommendation": "Snapshot data if needed, then delete this orphaned volume immediately.",
+                        "actionable": True,
+                    }
+                )
         return findings
 
     def scan_gp2_volumes(self) -> list:
@@ -1362,39 +1434,41 @@ class AWSEngine:
                 if monthly_savings <= 0.0:
                     continue
 
-                findings.append({
-                    "resource_type": "ebs_volume",
-                    "resource_id": volume_id,
-                    "issue": "EBS gp2 to gp3 Migration",
-                    "severity": "medium" if monthly_savings >= 10.0 else "low",
-                    "region": self.region,
-                    "details": (
-                        f"EBS volume {volume_id} ({size_gb} GB, {state}) uses legacy gp2 storage. "
-                        f"Migrating to gp3 saves ~${monthly_savings:.2f}/month with no downtime."
-                    ),
-                    "estimated_monthly_cost": current_cost,
-                    "estimated_monthly_savings": monthly_savings,
-                    "recommendation": (
-                        "Migrate this gp2 volume to gp3 online using `aws ec2 modify-volume` "
-                        "or Terraform (`type = \"gp3\"`) to save ~20% with 3,000 baseline IOPS."
-                    ),
-                    "actionable": False,
-                    "manual_review": True,
-                    "remediation_mode": "manual_review",
-                    "metrics": {
-                        "size_gb": size_gb,
-                        "volume_type": "gp2",
-                        "target_volume_type": "gp3",
-                        "current_monthly_usd": current_cost,
-                        "target_monthly_usd": target_cost,
-                        "state": state,
-                        "attached_instance_ids": attached_ids,
+                findings.append(
+                    {
+                        "resource_type": "ebs_volume",
+                        "resource_id": volume_id,
+                        "issue": "EBS gp2 to gp3 Migration",
+                        "severity": "medium" if monthly_savings >= 10.0 else "low",
+                        "region": self.region,
+                        "details": (
+                            f"EBS volume {volume_id} ({size_gb} GB, {state}) uses legacy gp2 storage. "
+                            f"Migrating to gp3 saves ~${monthly_savings:.2f}/month with no downtime."
+                        ),
+                        "estimated_monthly_cost": current_cost,
+                        "estimated_monthly_savings": monthly_savings,
+                        "recommendation": (
+                            "Migrate this gp2 volume to gp3 online using `aws ec2 modify-volume` "
+                            'or Terraform (`type = "gp3"`) to save ~20% with 3,000 baseline IOPS.'
+                        ),
                         "actionable": False,
                         "manual_review": True,
                         "remediation_mode": "manual_review",
-                        "blocking_dependencies": [],
-                    },
-                })
+                        "metrics": {
+                            "size_gb": size_gb,
+                            "volume_type": "gp2",
+                            "target_volume_type": "gp3",
+                            "current_monthly_usd": current_cost,
+                            "target_monthly_usd": target_cost,
+                            "state": state,
+                            "attached_instance_ids": attached_ids,
+                            "actionable": False,
+                            "manual_review": True,
+                            "remediation_mode": "manual_review",
+                            "blocking_dependencies": [],
+                        },
+                    }
+                )
         return findings
 
     def scan_public_s3(self) -> list:
@@ -1409,21 +1483,23 @@ class AWSEngine:
         buckets = self._get_s3_buckets(s3_client)
 
         def _check_bucket(bucket: dict) -> list:
-            bucket_name = bucket['Name']
+            bucket_name = bucket["Name"]
 
             try:
                 pab = s3_client.get_public_access_block(Bucket=bucket_name)
-                config = pab.get('PublicAccessBlockConfiguration', {})
+                config = pab.get("PublicAccessBlockConfiguration", {})
 
-                is_exposed = not all([
-                    config.get('BlockPublicAcls', False),
-                    config.get('IgnorePublicAcls', False),
-                    config.get('BlockPublicPolicy', False),
-                    config.get('RestrictPublicBuckets', False)
-                ])
+                is_exposed = not all(
+                    [
+                        config.get("BlockPublicAcls", False),
+                        config.get("IgnorePublicAcls", False),
+                        config.get("BlockPublicPolicy", False),
+                        config.get("RestrictPublicBuckets", False),
+                    ]
+                )
             except ClientError as e:
-                code = e.response.get('Error', {}).get('Code', '')
-                if code == 'NoSuchPublicAccessBlockConfiguration':
+                code = e.response.get("Error", {}).get("Code", "")
+                if code == "NoSuchPublicAccessBlockConfiguration":
                     is_exposed = True
                 else:
                     # AccessDenied and friends are logged rather than silently
@@ -1435,21 +1511,23 @@ class AWSEngine:
                 return []
 
             bucket_region = self._get_s3_bucket_region(s3_client, bucket_name)
-            return [{
-                "resource_type": "S3_Bucket",
-                "resource_id": bucket_name,
-                "issue": "Public Access Block Disabled",
-                "severity": "critical",
-                "metrics": {
-                    "public_sharing_risk": "High",
+            return [
+                {
+                    "resource_type": "S3_Bucket",
+                    "resource_id": bucket_name,
+                    "issue": "Public Access Block Disabled",
+                    "severity": "critical",
+                    "metrics": {
+                        "public_sharing_risk": "High",
+                        "actionable": True,
+                        "blocking_dependencies": [],
+                    },
+                    "region": bucket_region,
+                    "estimated_monthly_cost": 0,
+                    "recommendation": "Enable Public Access Block configuration to secure bucket contents.",
                     "actionable": True,
-                    "blocking_dependencies": [],
-                },
-                "region": bucket_region,
-                "estimated_monthly_cost": 0,
-                "recommendation": "Enable Public Access Block configuration to secure bucket contents.",
-                "actionable": True,
-            }]
+                }
+            ]
 
         return self._run_s3_bucket_checks(buckets, _check_bucket)
 
@@ -1505,42 +1583,54 @@ class AWSEngine:
             try:
                 policy_resp = s3_client.get_bucket_policy(Bucket=bucket_name)
                 raw_policy = policy_resp.get("Policy") or "{}"
-                policy_doc = json.loads(raw_policy) if isinstance(raw_policy, str) else raw_policy
+                policy_doc = (
+                    json.loads(raw_policy)
+                    if isinstance(raw_policy, str)
+                    else raw_policy
+                )
                 if isinstance(policy_doc, dict):
-                    has_public, conditional_only = self._policy_has_wildcard_allow(policy_doc)
+                    has_public, conditional_only = self._policy_has_wildcard_allow(
+                        policy_doc
+                    )
                     if has_public:
-                        bucket_findings.append({
-                            "resource_type": "S3_Bucket",
-                            "resource_id": bucket_name,
-                            "issue": "Public Bucket Policy",
-                            "severity": "high" if conditional_only else "critical",
-                            "region": bucket_region,
-                            "estimated_monthly_cost": 0,
-                            "estimated_monthly_savings": 0,
-                            "actionable": False,
-                            "manual_review": True,
-                            "remediation_mode": "manual_review",
-                            "recommendation": (
-                                "Review and restrict the bucket policy statement granting Allow "
-                                "to Principal '*'."
-                            ),
-                            "details": (
-                                f"Bucket {bucket_name} has a "
-                                f"{'conditional ' if conditional_only else ''}"
-                                "policy statement allowing Principal '*'."
-                            ),
-                            "metrics": {
-                                "conditional_only": conditional_only,
+                        bucket_findings.append(
+                            {
+                                "resource_type": "S3_Bucket",
+                                "resource_id": bucket_name,
+                                "issue": "Public Bucket Policy",
+                                "severity": "high" if conditional_only else "critical",
+                                "region": bucket_region,
+                                "estimated_monthly_cost": 0,
+                                "estimated_monthly_savings": 0,
                                 "actionable": False,
                                 "manual_review": True,
                                 "remediation_mode": "manual_review",
-                                "blocking_dependencies": [],
-                            },
-                        })
+                                "recommendation": (
+                                    "Review and restrict the bucket policy statement granting Allow "
+                                    "to Principal '*'."
+                                ),
+                                "details": (
+                                    f"Bucket {bucket_name} has a "
+                                    f"{'conditional ' if conditional_only else ''}"
+                                    "policy statement allowing Principal '*'."
+                                ),
+                                "metrics": {
+                                    "conditional_only": conditional_only,
+                                    "actionable": False,
+                                    "manual_review": True,
+                                    "remediation_mode": "manual_review",
+                                    "blocking_dependencies": [],
+                                },
+                            }
+                        )
             except ClientError as exc:
                 code = exc.response.get("Error", {}).get("Code", "")
                 if code not in ("NoSuchBucketPolicy", "AccessDenied"):
-                    logger.info("Skipping policy check for bucket %s: %s", bucket_name, code or exc)
+                    logger.info(
+                        "Skipping policy check for bucket %s: %s",
+                        bucket_name,
+                        code or exc,
+                    )
             except (ValueError, TypeError) as exc:
                 logger.info("Malformed bucket policy JSON for %s: %s", bucket_name, exc)
 
@@ -1550,62 +1640,76 @@ class AWSEngine:
             except ClientError as exc:
                 code = exc.response.get("Error", {}).get("Code", "")
                 if code == "ServerSideEncryptionConfigurationNotFoundError":
-                    bucket_findings.append({
-                        "resource_type": "S3_Bucket",
-                        "resource_id": bucket_name,
-                        "issue": "Missing Default Bucket Encryption",
-                        "severity": "medium",
-                        "region": bucket_region,
-                        "estimated_monthly_cost": 0,
-                        "estimated_monthly_savings": 0,
-                        "actionable": False,
-                        "manual_review": True,
-                        "remediation_mode": "manual_review",
-                        "recommendation": "Enable default SSE-S3 (AES256) or SSE-KMS encryption on this bucket.",
-                        "metrics": {
-                            "encryption_enabled": False,
+                    bucket_findings.append(
+                        {
+                            "resource_type": "S3_Bucket",
+                            "resource_id": bucket_name,
+                            "issue": "Missing Default Bucket Encryption",
+                            "severity": "medium",
+                            "region": bucket_region,
+                            "estimated_monthly_cost": 0,
+                            "estimated_monthly_savings": 0,
                             "actionable": False,
                             "manual_review": True,
                             "remediation_mode": "manual_review",
-                            "blocking_dependencies": [],
-                        },
-                    })
+                            "recommendation": "Enable default SSE-S3 (AES256) or SSE-KMS encryption on this bucket.",
+                            "metrics": {
+                                "encryption_enabled": False,
+                                "actionable": False,
+                                "manual_review": True,
+                                "remediation_mode": "manual_review",
+                                "blocking_dependencies": [],
+                            },
+                        }
+                    )
                 elif code != "AccessDenied":
-                    logger.info("Skipping encryption check for bucket %s: %s", bucket_name, code or exc)
+                    logger.info(
+                        "Skipping encryption check for bucket %s: %s",
+                        bucket_name,
+                        code or exc,
+                    )
 
             # 3. Versioning
             try:
                 ver_resp = s3_client.get_bucket_versioning(Bucket=bucket_name)
                 status = ver_resp.get("Status") if isinstance(ver_resp, dict) else None
                 if status != "Enabled":
-                    bucket_findings.append({
-                        "resource_type": "S3_Bucket",
-                        "resource_id": bucket_name,
-                        "issue": "Bucket Versioning Disabled",
-                        "severity": "low",
-                        "region": bucket_region,
-                        "estimated_monthly_cost": 0,
-                        "estimated_monthly_savings": 0,
-                        "actionable": False,
-                        "manual_review": True,
-                        "remediation_mode": "manual_review",
-                        "recommendation": "Enable bucket versioning (with a lifecycle expiry policy) to protect against accidental overwrites/deletes.",
-                        "metrics": {
-                            "versioning_status": status or "Disabled",
+                    bucket_findings.append(
+                        {
+                            "resource_type": "S3_Bucket",
+                            "resource_id": bucket_name,
+                            "issue": "Bucket Versioning Disabled",
+                            "severity": "low",
+                            "region": bucket_region,
+                            "estimated_monthly_cost": 0,
+                            "estimated_monthly_savings": 0,
                             "actionable": False,
                             "manual_review": True,
                             "remediation_mode": "manual_review",
-                            "blocking_dependencies": [],
-                        },
-                    })
+                            "recommendation": "Enable bucket versioning (with a lifecycle expiry policy) to protect against accidental overwrites/deletes.",
+                            "metrics": {
+                                "versioning_status": status or "Disabled",
+                                "actionable": False,
+                                "manual_review": True,
+                                "remediation_mode": "manual_review",
+                                "blocking_dependencies": [],
+                            },
+                        }
+                    )
             except ClientError as exc:
                 code = exc.response.get("Error", {}).get("Code", "")
                 if code != "AccessDenied":
-                    logger.info("Skipping versioning check for bucket %s: %s", bucket_name, code or exc)
+                    logger.info(
+                        "Skipping versioning check for bucket %s: %s",
+                        bucket_name,
+                        code or exc,
+                    )
 
             # 4. Incomplete multipart upload lifecycle rule
             try:
-                lc_resp = s3_client.get_bucket_lifecycle_configuration(Bucket=bucket_name)
+                lc_resp = s3_client.get_bucket_lifecycle_configuration(
+                    Bucket=bucket_name
+                )
                 rules = lc_resp.get("Rules", []) if isinstance(lc_resp, dict) else []
                 has_abort_mpu = any(
                     isinstance(r, dict)
@@ -1614,57 +1718,65 @@ class AWSEngine:
                     for r in rules
                 )
                 if not has_abort_mpu:
-                    bucket_findings.append({
-                        "resource_type": "S3_Bucket",
-                        "resource_id": bucket_name,
-                        "issue": "Missing Incomplete Multipart Upload Lifecycle Rule",
-                        "severity": "low",
-                        "region": bucket_region,
-                        "estimated_monthly_cost": 0,
-                        "estimated_monthly_savings": 0,
-                        "actionable": False,
-                        "manual_review": True,
-                        "remediation_mode": "manual_review",
-                        "recommendation": (
-                            "Add an S3 lifecycle rule with AbortIncompleteMultipartUpload "
-                            "(e.g. DaysAfterInitiation=7) to stop paying for orphaned upload parts."
-                        ),
-                        "metrics": {
-                            "has_abort_incomplete_mpu_rule": False,
+                    bucket_findings.append(
+                        {
+                            "resource_type": "S3_Bucket",
+                            "resource_id": bucket_name,
+                            "issue": "Missing Incomplete Multipart Upload Lifecycle Rule",
+                            "severity": "low",
+                            "region": bucket_region,
+                            "estimated_monthly_cost": 0,
+                            "estimated_monthly_savings": 0,
                             "actionable": False,
                             "manual_review": True,
                             "remediation_mode": "manual_review",
-                            "blocking_dependencies": [],
-                        },
-                    })
+                            "recommendation": (
+                                "Add an S3 lifecycle rule with AbortIncompleteMultipartUpload "
+                                "(e.g. DaysAfterInitiation=7) to stop paying for orphaned upload parts."
+                            ),
+                            "metrics": {
+                                "has_abort_incomplete_mpu_rule": False,
+                                "actionable": False,
+                                "manual_review": True,
+                                "remediation_mode": "manual_review",
+                                "blocking_dependencies": [],
+                            },
+                        }
+                    )
             except ClientError as exc:
                 code = exc.response.get("Error", {}).get("Code", "")
                 if code == "NoSuchLifecycleConfiguration":
-                    bucket_findings.append({
-                        "resource_type": "S3_Bucket",
-                        "resource_id": bucket_name,
-                        "issue": "Missing Incomplete Multipart Upload Lifecycle Rule",
-                        "severity": "low",
-                        "region": bucket_region,
-                        "estimated_monthly_cost": 0,
-                        "estimated_monthly_savings": 0,
-                        "actionable": False,
-                        "manual_review": True,
-                        "remediation_mode": "manual_review",
-                        "recommendation": (
-                            "Add an S3 lifecycle rule with AbortIncompleteMultipartUpload "
-                            "(e.g. DaysAfterInitiation=7) to stop paying for orphaned upload parts."
-                        ),
-                        "metrics": {
-                            "has_abort_incomplete_mpu_rule": False,
+                    bucket_findings.append(
+                        {
+                            "resource_type": "S3_Bucket",
+                            "resource_id": bucket_name,
+                            "issue": "Missing Incomplete Multipart Upload Lifecycle Rule",
+                            "severity": "low",
+                            "region": bucket_region,
+                            "estimated_monthly_cost": 0,
+                            "estimated_monthly_savings": 0,
                             "actionable": False,
                             "manual_review": True,
                             "remediation_mode": "manual_review",
-                            "blocking_dependencies": [],
-                        },
-                    })
+                            "recommendation": (
+                                "Add an S3 lifecycle rule with AbortIncompleteMultipartUpload "
+                                "(e.g. DaysAfterInitiation=7) to stop paying for orphaned upload parts."
+                            ),
+                            "metrics": {
+                                "has_abort_incomplete_mpu_rule": False,
+                                "actionable": False,
+                                "manual_review": True,
+                                "remediation_mode": "manual_review",
+                                "blocking_dependencies": [],
+                            },
+                        }
+                    )
                 elif code != "AccessDenied":
-                    logger.info("Skipping lifecycle check for bucket %s: %s", bucket_name, code or exc)
+                    logger.info(
+                        "Skipping lifecycle check for bucket %s: %s",
+                        bucket_name,
+                        code or exc,
+                    )
 
             return bucket_findings
 
@@ -1786,7 +1898,12 @@ class AWSEngine:
         )
         peerings_by_id = {}
         for p in peerings_raw:
-            if p.get("Status", {}).get("Code") in ("deleted", "deleting", "rejected", "failed"):
+            if p.get("Status", {}).get("Code") in (
+                "deleted",
+                "deleting",
+                "rejected",
+                "failed",
+            ):
                 continue
             peerings_by_id[p["VpcPeeringConnectionId"]] = p
         peerings = list(peerings_by_id.values())
@@ -1802,9 +1919,13 @@ class AWSEngine:
         )
 
         custom_route_tables = [
-            rt for rt in route_tables if not any(a.get("Main") for a in rt.get("Associations", []))
+            rt
+            for rt in route_tables
+            if not any(a.get("Main") for a in rt.get("Associations", []))
         ]
-        non_default_sgs = [sg for sg in security_groups if sg.get("GroupName") != "default"]
+        non_default_sgs = [
+            sg for sg in security_groups if sg.get("GroupName") != "default"
+        ]
         non_default_acls = [acl for acl in network_acls if not acl.get("IsDefault")]
 
         # Hard blockers: Tuff will not auto-remove these (active use / attachments).
@@ -1906,29 +2027,33 @@ class AWSEngine:
                             "Approving will delete the VPC."
                         )
 
-                vpc_findings.append({
-                    "resource_type": "VPC",
-                    "resource_id": vpc_id,
-                    "issue": "Unused VPC",
-                    "severity": "low" if is_default or not actionable else "medium",
-                    "metrics": {
-                        "eni_count": inventory["eni_count"],
-                        "nat_gateway_count": inventory["nat_gateway_count"],
-                        "subnet_count": inventory["subnet_count"],
-                        "internet_gateway_count": inventory["internet_gateway_count"],
-                        "endpoint_count": inventory["endpoint_count"],
-                        "peering_count": inventory["peering_count"],
-                        "is_default": is_default,
+                vpc_findings.append(
+                    {
+                        "resource_type": "VPC",
+                        "resource_id": vpc_id,
+                        "issue": "Unused VPC",
+                        "severity": "low" if is_default or not actionable else "medium",
+                        "metrics": {
+                            "eni_count": inventory["eni_count"],
+                            "nat_gateway_count": inventory["nat_gateway_count"],
+                            "subnet_count": inventory["subnet_count"],
+                            "internet_gateway_count": inventory[
+                                "internet_gateway_count"
+                            ],
+                            "endpoint_count": inventory["endpoint_count"],
+                            "peering_count": inventory["peering_count"],
+                            "is_default": is_default,
+                            "actionable": actionable,
+                            "remediation_mode": remediation_mode,
+                            "blocking_dependencies": hard_blockers,
+                            "cleanup_items": cleanup_items,
+                        },
+                        "region": self.region,
+                        "recommendation": recommendation,
+                        "estimated_monthly_cost": 0,
                         "actionable": actionable,
-                        "remediation_mode": remediation_mode,
-                        "blocking_dependencies": hard_blockers,
-                        "cleanup_items": cleanup_items,
-                    },
-                    "region": self.region,
-                    "recommendation": recommendation,
-                    "estimated_monthly_cost": 0,
-                    "actionable": actionable,
-                })
+                    }
+                )
         return vpc_findings
 
     def delete_vpc_safely(self, vpc_id: str) -> str:
@@ -1988,7 +2113,9 @@ class AWSEngine:
         return "Ordered VPC cleanup complete: " + "; ".join(steps)
 
     def assert_volume_deletable(self, volume_id: str) -> None:
-        volume = self.client("ec2").describe_volumes(VolumeIds=[volume_id])["Volumes"][0]
+        volume = self.client("ec2").describe_volumes(VolumeIds=[volume_id])["Volumes"][
+            0
+        ]
         state = volume.get("State")
         attachments = volume.get("Attachments") or []
         if state != "available" or attachments:
@@ -1998,8 +2125,10 @@ class AWSEngine:
             )
 
     def assert_instance_exists(self, instance_id: str) -> dict:
-        reservations = self.client("ec2").describe_instances(InstanceIds=[instance_id]).get(
-            "Reservations", []
+        reservations = (
+            self.client("ec2")
+            .describe_instances(InstanceIds=[instance_id])
+            .get("Reservations", [])
         )
         instances = [i for r in reservations for i in r.get("Instances", [])]
         if not instances:
@@ -2047,17 +2176,19 @@ class AWSEngine:
             )
         if db.get("DeletionProtection"):
             # Stop is still allowed with deletion protection; just note it in logs.
-            logger.info("RDS %s has deletion protection enabled (stop still allowed)", db_id)
+            logger.info(
+                "RDS %s has deletion protection enabled (stop still allowed)", db_id
+            )
 
     def scan_rds(self) -> list:
-        rds_client = self.client('rds')
-        cw_client = self.client('cloudwatch')
+        rds_client = self.client("rds")
+        cw_client = self.client("cloudwatch")
         rds_findings = []
 
         available_dbs = []
-        for page in rds_client.get_paginator('describe_db_instances').paginate():
-            for db in page.get('DBInstances', []):
-                if db['DBInstanceStatus'] != 'available':
+        for page in rds_client.get_paginator("describe_db_instances").paginate():
+            for db in page.get("DBInstances", []):
+                if db["DBInstanceStatus"] != "available":
                     continue
                 available_dbs.append(db)
 
@@ -2066,10 +2197,15 @@ class AWSEngine:
 
         metric_queries = [
             {
-                "key": db['DBInstanceIdentifier'],
+                "key": db["DBInstanceIdentifier"],
                 "namespace": "AWS/RDS",
                 "metric_name": "DatabaseConnections",
-                "dimensions": [{'Name': 'DBInstanceIdentifier', 'Value': db['DBInstanceIdentifier']}],
+                "dimensions": [
+                    {
+                        "Name": "DBInstanceIdentifier",
+                        "Value": db["DBInstanceIdentifier"],
+                    }
+                ],
                 "statistic": "Maximum",
             }
             for db in available_dbs
@@ -2077,7 +2213,7 @@ class AWSEngine:
         metric_results = self._batch_metric_values(cw_client, metric_queries)
 
         for db in available_dbs:
-            db_id = db['DBInstanceIdentifier']
+            db_id = db["DBInstanceIdentifier"]
             connection_peaks = metric_results.get(db_id, [])
             # Without datapoints there is no evidence the database is idle.
             # Treating "no metrics" as "zero connections" flagged healthy
@@ -2086,17 +2222,17 @@ class AWSEngine:
                 continue
 
             if max(connection_peaks) == 0:
-                instance_class = db['DBInstanceClass']
+                instance_class = db["DBInstanceClass"]
                 engine = db.get("Engine") or ""
                 is_aurora = "aurora" in engine.lower()
                 deletion_protection = bool(db.get("DeletionProtection"))
                 blockers = []
                 if is_aurora:
-                    blockers.append("Aurora engines must be stopped via the cluster in AWS")
+                    blockers.append(
+                        "Aurora engines must be stopped via the cluster in AWS"
+                    )
                 actionable = not is_aurora
-                recommendation = (
-                    "Snapshot the database, then stop or delete it if the workload is genuinely retired."
-                )
+                recommendation = "Snapshot the database, then stop or delete it if the workload is genuinely retired."
                 if is_aurora:
                     recommendation = (
                         "This Aurora database looks idle, but Tuff will not stop it directly. "
@@ -2107,35 +2243,37 @@ class AWSEngine:
                         " Deletion protection is enabled — Tuff can still stop it, but "
                         "termination from AWS requires disabling protection first."
                     )
-                rds_findings.append({
-                    "resource_type": "RDS",
-                    "resource_id": db_id,
-                    "issue": "Idle Database Instance",
-                    "severity": "high",
-                    "metrics": {
-                        "engine": engine,
-                        "instance_class": instance_class,
-                        "max_connections_observed": max(connection_peaks),
-                        "observation_days": LOOKBACK_DAYS,
-                        "multi_az": db.get('MultiAZ', False),
-                        "deletion_protection": deletion_protection,
+                rds_findings.append(
+                    {
+                        "resource_type": "RDS",
+                        "resource_id": db_id,
+                        "issue": "Idle Database Instance",
+                        "severity": "high",
+                        "metrics": {
+                            "engine": engine,
+                            "instance_class": instance_class,
+                            "max_connections_observed": max(connection_peaks),
+                            "observation_days": LOOKBACK_DAYS,
+                            "multi_az": db.get("MultiAZ", False),
+                            "deletion_protection": deletion_protection,
+                            "actionable": actionable,
+                            "blocking_dependencies": blockers,
+                        },
+                        "region": self.region,
+                        "recommendation": recommendation,
+                        "estimated_monthly_cost": _monthly_rds_cost(
+                            instance_class,
+                            region=self.region,
+                            multi_az=bool(db.get("MultiAZ", False)),
+                            db=self._db,
+                        ),
                         "actionable": actionable,
-                        "blocking_dependencies": blockers,
-                    },
-                    "region": self.region,
-                    "recommendation": recommendation,
-                    "estimated_monthly_cost": _monthly_rds_cost(
-                        instance_class,
-                        region=self.region,
-                        multi_az=bool(db.get("MultiAZ", False)),
-                        db=self._db,
-                    ),
-                    "actionable": actionable,
-                })
+                    }
+                )
         return rds_findings
 
     def scan_scaling_candidates(self) -> list:
-        ec2_client = self.client('ec2')
+        ec2_client = self.client("ec2")
         findings = []
 
         running = self._running_instances(ec2_client)
@@ -2143,24 +2281,30 @@ class AWSEngine:
             return findings
         asg_map = self._asg_instance_ids()
 
-        cpu_cache = self._scan_cache["ec2_cpu_metrics"] if self._scan_cache is not None else None
+        cpu_cache = (
+            self._scan_cache["ec2_cpu_metrics"]
+            if self._scan_cache is not None
+            else None
+        )
         cpu_by_instance: dict[str, list] = {}
         missing_queries: list[dict[str, Any]] = []
         for instance in running:
-            instance_id = instance['InstanceId']
+            instance_id = instance["InstanceId"]
             if cpu_cache is not None and instance_id in cpu_cache:
                 cpu_by_instance[instance_id] = cpu_cache[instance_id]
             else:
-                missing_queries.append({
-                    "key": instance_id,
-                    "namespace": "AWS/EC2",
-                    "metric_name": "CPUUtilization",
-                    "dimensions": [{'Name': 'InstanceId', 'Value': instance_id}],
-                    "statistic": "Average",
-                })
+                missing_queries.append(
+                    {
+                        "key": instance_id,
+                        "namespace": "AWS/EC2",
+                        "metric_name": "CPUUtilization",
+                        "dimensions": [{"Name": "InstanceId", "Value": instance_id}],
+                        "statistic": "Average",
+                    }
+                )
 
         if missing_queries:
-            cw_client = self.client('cloudwatch')
+            cw_client = self.client("cloudwatch")
             fetched = self._batch_metric_values(cw_client, missing_queries)
             for iid, vals in fetched.items():
                 cpu_by_instance[iid] = vals
@@ -2168,8 +2312,8 @@ class AWSEngine:
                     cpu_cache[iid] = list(vals)
 
         for instance in running:
-            instance_id = instance['InstanceId']
-            current_type = instance['InstanceType']
+            instance_id = instance["InstanceId"]
+            current_type = instance["InstanceType"]
             asg_name = asg_map.get(instance_id)
 
             averages = cpu_by_instance.get(instance_id, [])
@@ -2177,15 +2321,23 @@ class AWSEngine:
                 continue
 
             avg_cpu = sum(averages) / len(averages)
-            if avg_cpu >= RIGHTSIZE_CPU_PERCENT or 'nano' in current_type or 'micro' in current_type:
+            if (
+                avg_cpu >= RIGHTSIZE_CPU_PERCENT
+                or "nano" in current_type
+                or "micro" in current_type
+            ):
                 continue
 
             suggested_type = suggest_smaller_type(current_type)
             if suggested_type == current_type:
                 continue
 
-            current_cost = _monthly_ec2_cost(current_type, region=self.region, db=self._db)
-            suggested_cost = _monthly_ec2_cost(suggested_type, region=self.region, db=self._db)
+            current_cost = _monthly_ec2_cost(
+                current_type, region=self.region, db=self._db
+            )
+            suggested_cost = _monthly_ec2_cost(
+                suggested_type, region=self.region, db=self._db
+            )
             actionable = asg_name is None
             manual_review = asg_name is not None
             blockers = [f"Managed by Auto Scaling Group {asg_name}"] if asg_name else []
@@ -2217,7 +2369,9 @@ class AWSEngine:
                 "metrics": metrics,
                 "region": self.region,
                 "estimated_monthly_cost": current_cost,
-                "estimated_monthly_savings": round(max(0.0, current_cost - suggested_cost), 2),
+                "estimated_monthly_savings": round(
+                    max(0.0, current_cost - suggested_cost), 2
+                ),
                 "recommendation": rec,
                 "actionable": actionable,
             }
@@ -2251,20 +2405,24 @@ class AWSEngine:
         for gw in available_gws:
             nat_id = gw["NatGatewayId"]
             dims = [{"Name": "NatGatewayId", "Value": nat_id}]
-            metric_queries.append({
-                "key": (nat_id, "BytesOutToDestination"),
-                "namespace": "AWS/NATGateway",
-                "metric_name": "BytesOutToDestination",
-                "dimensions": dims,
-                "statistic": "Sum",
-            })
-            metric_queries.append({
-                "key": (nat_id, "BytesInFromSource"),
-                "namespace": "AWS/NATGateway",
-                "metric_name": "BytesInFromSource",
-                "dimensions": dims,
-                "statistic": "Sum",
-            })
+            metric_queries.append(
+                {
+                    "key": (nat_id, "BytesOutToDestination"),
+                    "namespace": "AWS/NATGateway",
+                    "metric_name": "BytesOutToDestination",
+                    "dimensions": dims,
+                    "statistic": "Sum",
+                }
+            )
+            metric_queries.append(
+                {
+                    "key": (nat_id, "BytesInFromSource"),
+                    "namespace": "AWS/NATGateway",
+                    "metric_name": "BytesInFromSource",
+                    "dimensions": dims,
+                    "statistic": "Sum",
+                }
+            )
 
         metric_results = self._batch_metric_values(cw_client, metric_queries)
 
@@ -2277,39 +2435,41 @@ class AWSEngine:
                 age_hours = self._resource_age_hours(gw.get("CreateTime"))
                 if age_hours is not None and age_hours < MIN_INSTANCE_METRICS_AGE_HOURS:
                     continue
-                findings.append({
-                    "resource_id": nat_id,
-                    "resource_type": "nat_gateway",
-                    "issue": "Unmonitored NAT Gateway",
-                    "severity": "low",
-                    "region": self.region,
-                    "details": (
-                        f"NAT Gateway {nat_id} has no CloudWatch traffic datapoints "
-                        f"over the last {LOOKBACK_DAYS} days; verify manually before deleting."
-                    ),
-                    "recommendation": (
-                        "CloudWatch metrics are missing for this NAT Gateway. "
-                        "Verify VPC route tables and IAM cloudwatch:GetMetricStatistics permission "
-                        "before considering deletion."
-                    ),
-                    "estimated_monthly_cost": 32.40,
-                    "estimated_monthly_savings": 32.40,
-                    "actionable": False,
-                    "manual_review": True,
-                    "remediation_mode": "manual_review",
-                    "metrics": {
-                        "bytes_out_to_destination": None,
-                        "bytes_in_from_source": None,
-                        "missing_metrics": True,
-                        "vpc_id": gw.get("VpcId"),
-                        "subnet_id": gw.get("SubnetId"),
-                        "observation_days": LOOKBACK_DAYS,
+                findings.append(
+                    {
+                        "resource_id": nat_id,
+                        "resource_type": "nat_gateway",
+                        "issue": "Unmonitored NAT Gateway",
+                        "severity": "low",
+                        "region": self.region,
+                        "details": (
+                            f"NAT Gateway {nat_id} has no CloudWatch traffic datapoints "
+                            f"over the last {LOOKBACK_DAYS} days; verify manually before deleting."
+                        ),
+                        "recommendation": (
+                            "CloudWatch metrics are missing for this NAT Gateway. "
+                            "Verify VPC route tables and IAM cloudwatch:GetMetricStatistics permission "
+                            "before considering deletion."
+                        ),
+                        "estimated_monthly_cost": 32.40,
+                        "estimated_monthly_savings": 32.40,
                         "actionable": False,
                         "manual_review": True,
                         "remediation_mode": "manual_review",
-                        "blocking_dependencies": [],
-                    },
-                })
+                        "metrics": {
+                            "bytes_out_to_destination": None,
+                            "bytes_in_from_source": None,
+                            "missing_metrics": True,
+                            "vpc_id": gw.get("VpcId"),
+                            "subnet_id": gw.get("SubnetId"),
+                            "observation_days": LOOKBACK_DAYS,
+                            "actionable": False,
+                            "manual_review": True,
+                            "remediation_mode": "manual_review",
+                            "blocking_dependencies": [],
+                        },
+                    }
+                )
                 continue
 
             bytes_out = float(sum(out_pts))
@@ -2321,29 +2481,31 @@ class AWSEngine:
                 f"NAT Gateway {nat_id} is available but transferred 0 bytes "
                 f"over the last {LOOKBACK_DAYS} days."
             )
-            findings.append({
-                "resource_id": nat_id,
-                "resource_type": "nat_gateway",
-                "issue": "Idle NAT Gateway",
-                "severity": "high",
-                "region": self.region,
-                "details": details,
-                "recommendation": "Delete this idle NAT Gateway (and release its Elastic IP if unused) to save ~$32.40/month.",
-                "estimated_monthly_cost": 32.40,
-                "estimated_monthly_savings": 32.40,
-                "actionable": True,
-                "remediation_mode": "safe_delete",
-                "metrics": {
-                    "bytes_out_to_destination": bytes_out,
-                    "bytes_in_from_source": bytes_in,
-                    "vpc_id": gw.get("VpcId"),
-                    "subnet_id": gw.get("SubnetId"),
-                    "observation_days": LOOKBACK_DAYS,
+            findings.append(
+                {
+                    "resource_id": nat_id,
+                    "resource_type": "nat_gateway",
+                    "issue": "Idle NAT Gateway",
+                    "severity": "high",
+                    "region": self.region,
+                    "details": details,
+                    "recommendation": "Delete this idle NAT Gateway (and release its Elastic IP if unused) to save ~$32.40/month.",
+                    "estimated_monthly_cost": 32.40,
+                    "estimated_monthly_savings": 32.40,
                     "actionable": True,
                     "remediation_mode": "safe_delete",
-                    "blocking_dependencies": [],
-                },
-            })
+                    "metrics": {
+                        "bytes_out_to_destination": bytes_out,
+                        "bytes_in_from_source": bytes_in,
+                        "vpc_id": gw.get("VpcId"),
+                        "subnet_id": gw.get("SubnetId"),
+                        "observation_days": LOOKBACK_DAYS,
+                        "actionable": True,
+                        "remediation_mode": "safe_delete",
+                        "blocking_dependencies": [],
+                    },
+                }
+            )
         return findings
 
     def scan_elastic_ips(self) -> list:
@@ -2358,28 +2520,32 @@ class AWSEngine:
             if not resource_id:
                 continue
             public_ip = addr.get("PublicIp", "")
-            details = f"Elastic IP {public_ip or resource_id} has no active AssociationId."
-            findings.append({
-                "resource_id": resource_id,
-                "resource_type": "elastic_ip",
-                "issue": "Unattached Elastic IP",
-                "severity": "medium",
-                "region": self.region,
-                "details": details,
-                "recommendation": "Release this unattached Elastic IP to eliminate idle public IPv4 charges (~$3.65/month).",
-                "estimated_monthly_cost": 3.65,
-                "estimated_monthly_savings": 3.65,
-                "actionable": True,
-                "remediation_mode": "safe_delete",
-                "metrics": {
-                    "PublicIp": public_ip,
-                    "allocation_id": addr.get("AllocationId"),
-                    "domain": addr.get("Domain", "vpc"),
+            details = (
+                f"Elastic IP {public_ip or resource_id} has no active AssociationId."
+            )
+            findings.append(
+                {
+                    "resource_id": resource_id,
+                    "resource_type": "elastic_ip",
+                    "issue": "Unattached Elastic IP",
+                    "severity": "medium",
+                    "region": self.region,
+                    "details": details,
+                    "recommendation": "Release this unattached Elastic IP to eliminate idle public IPv4 charges (~$3.65/month).",
+                    "estimated_monthly_cost": 3.65,
+                    "estimated_monthly_savings": 3.65,
                     "actionable": True,
                     "remediation_mode": "safe_delete",
-                    "blocking_dependencies": [],
-                },
-            })
+                    "metrics": {
+                        "PublicIp": public_ip,
+                        "allocation_id": addr.get("AllocationId"),
+                        "domain": addr.get("Domain", "vpc"),
+                        "actionable": True,
+                        "remediation_mode": "safe_delete",
+                        "blocking_dependencies": [],
+                    },
+                }
+            )
         return findings
 
     def scan_aged_snapshots(self, min_age_days: int = 90) -> list:
@@ -2399,13 +2565,13 @@ class AWSEngine:
             if not isinstance(next_token, str) or not next_token:
                 break
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         for snap in snapshots:
             start_time = snap.get("StartTime")
             if not start_time:
                 continue
             if start_time.tzinfo is None:
-                start_time = start_time.replace(tzinfo=timezone.utc)
+                start_time = start_time.replace(tzinfo=UTC)
             age_days = (now - start_time).days
             if age_days < min_age_days:
                 continue
@@ -2417,27 +2583,29 @@ class AWSEngine:
                 f"EBS snapshot {snap_id} is {age_days} days old "
                 f"({volume_size} GB, source volume {snap.get('VolumeId', 'unknown')})."
             )
-            findings.append({
-                "resource_id": snap_id,
-                "resource_type": "ebs_snapshot",
-                "issue": "Aged EBS Snapshot",
-                "severity": "medium",
-                "region": self.region,
-                "details": details,
-                "recommendation": "Verify AMI/compliance retention needs before deleting this aged snapshot.",
-                "estimated_monthly_cost": cost,
-                "estimated_monthly_savings": cost,
-                "actionable": False,
-                "remediation_mode": "manual_review",
-                "metrics": {
-                    "age_days": age_days,
-                    "volume_size_gb": volume_size,
-                    "volume_id": snap.get("VolumeId"),
+            findings.append(
+                {
+                    "resource_id": snap_id,
+                    "resource_type": "ebs_snapshot",
+                    "issue": "Aged EBS Snapshot",
+                    "severity": "medium",
+                    "region": self.region,
+                    "details": details,
+                    "recommendation": "Verify AMI/compliance retention needs before deleting this aged snapshot.",
+                    "estimated_monthly_cost": cost,
+                    "estimated_monthly_savings": cost,
                     "actionable": False,
                     "remediation_mode": "manual_review",
-                    "blocking_dependencies": [],
-                },
-            })
+                    "metrics": {
+                        "age_days": age_days,
+                        "volume_size_gb": volume_size,
+                        "volume_id": snap.get("VolumeId"),
+                        "actionable": False,
+                        "remediation_mode": "manual_review",
+                        "blocking_dependencies": [],
+                    },
+                }
+            )
         return findings
 
     def scan_idle_load_balancers(self) -> list:
@@ -2468,18 +2636,28 @@ class AWSEngine:
 
             lb_arn = lb.get("LoadBalancerArn", "")
             lb_name = lb.get("LoadBalancerName") or lb_arn
-            dim_value = lb_arn.split(":loadbalancer/", 1)[-1] if ":loadbalancer/" in lb_arn else lb_name
-            namespace = "AWS/ApplicationELB" if lb_type == "application" else "AWS/NetworkELB"
-            metric_name = "RequestCount" if lb_type == "application" else "ActiveFlowCount"
+            dim_value = (
+                lb_arn.split(":loadbalancer/", 1)[-1]
+                if ":loadbalancer/" in lb_arn
+                else lb_name
+            )
+            namespace = (
+                "AWS/ApplicationELB" if lb_type == "application" else "AWS/NetworkELB"
+            )
+            metric_name = (
+                "RequestCount" if lb_type == "application" else "ActiveFlowCount"
+            )
             idx = len(eligible_lbs)
             eligible_lbs.append((idx, lb, lb_type, lb_arn, lb_name, metric_name))
-            metric_queries.append({
-                "key": idx,
-                "namespace": namespace,
-                "metric_name": metric_name,
-                "dimensions": [{"Name": "LoadBalancer", "Value": dim_value}],
-                "statistic": "Sum",
-            })
+            metric_queries.append(
+                {
+                    "key": idx,
+                    "namespace": namespace,
+                    "metric_name": metric_name,
+                    "dimensions": [{"Name": "LoadBalancer", "Value": dim_value}],
+                    "statistic": "Sum",
+                }
+            )
 
         if not eligible_lbs:
             return findings
@@ -2492,39 +2670,41 @@ class AWSEngine:
                 age_hours = self._resource_age_hours(lb.get("CreatedTime"))
                 if age_hours is not None and age_hours < MIN_INSTANCE_METRICS_AGE_HOURS:
                     continue
-                findings.append({
-                    "resource_id": lb_name,
-                    "resource_type": "load_balancer",
-                    "issue": "Unmonitored Load Balancer",
-                    "severity": "low",
-                    "region": self.region,
-                    "details": (
-                        f"{lb_type.upper()} load balancer {lb_name} has no CloudWatch "
-                        f"{metric_name} datapoints over the last {LOOKBACK_DAYS} days."
-                    ),
-                    "recommendation": (
-                        "CloudWatch metrics are missing for this load balancer. "
-                        "Verify DNS records, target groups, and monitoring permissions manually."
-                    ),
-                    "estimated_monthly_cost": 16.20,
-                    "estimated_monthly_savings": 16.20,
-                    "actionable": False,
-                    "manual_review": True,
-                    "remediation_mode": "manual_review",
-                    "metrics": {
-                        "lb_type": lb_type,
-                        "load_balancer_arn": lb_arn,
-                        "dns_name": lb.get("DNSName"),
-                        "metric_name": metric_name,
-                        "traffic_sum": None,
-                        "missing_metrics": True,
-                        "observation_days": LOOKBACK_DAYS,
+                findings.append(
+                    {
+                        "resource_id": lb_name,
+                        "resource_type": "load_balancer",
+                        "issue": "Unmonitored Load Balancer",
+                        "severity": "low",
+                        "region": self.region,
+                        "details": (
+                            f"{lb_type.upper()} load balancer {lb_name} has no CloudWatch "
+                            f"{metric_name} datapoints over the last {LOOKBACK_DAYS} days."
+                        ),
+                        "recommendation": (
+                            "CloudWatch metrics are missing for this load balancer. "
+                            "Verify DNS records, target groups, and monitoring permissions manually."
+                        ),
+                        "estimated_monthly_cost": 16.20,
+                        "estimated_monthly_savings": 16.20,
                         "actionable": False,
                         "manual_review": True,
                         "remediation_mode": "manual_review",
-                        "blocking_dependencies": [],
-                    },
-                })
+                        "metrics": {
+                            "lb_type": lb_type,
+                            "load_balancer_arn": lb_arn,
+                            "dns_name": lb.get("DNSName"),
+                            "metric_name": metric_name,
+                            "traffic_sum": None,
+                            "missing_metrics": True,
+                            "observation_days": LOOKBACK_DAYS,
+                            "actionable": False,
+                            "manual_review": True,
+                            "remediation_mode": "manual_review",
+                            "blocking_dependencies": [],
+                        },
+                    }
+                )
                 continue
 
             traffic_sum = float(sum(pts))
@@ -2535,30 +2715,32 @@ class AWSEngine:
                 f"{lb_type.upper()} load balancer {lb_name} recorded 0 {metric_name} "
                 f"over the last {LOOKBACK_DAYS} days."
             )
-            findings.append({
-                "resource_id": lb_name,
-                "resource_type": "load_balancer",
-                "issue": "Idle Load Balancer",
-                "severity": "high",
-                "region": self.region,
-                "details": details,
-                "recommendation": "Review Route53/DNS aliases and target groups before deleting this idle load balancer.",
-                "estimated_monthly_cost": 16.20,
-                "estimated_monthly_savings": 16.20,
-                "actionable": False,
-                "remediation_mode": "manual_review",
-                "metrics": {
-                    "lb_type": lb_type,
-                    "load_balancer_arn": lb_arn,
-                    "dns_name": lb.get("DNSName"),
-                    "metric_name": metric_name,
-                    "traffic_sum": traffic_sum,
-                    "observation_days": LOOKBACK_DAYS,
+            findings.append(
+                {
+                    "resource_id": lb_name,
+                    "resource_type": "load_balancer",
+                    "issue": "Idle Load Balancer",
+                    "severity": "high",
+                    "region": self.region,
+                    "details": details,
+                    "recommendation": "Review Route53/DNS aliases and target groups before deleting this idle load balancer.",
+                    "estimated_monthly_cost": 16.20,
+                    "estimated_monthly_savings": 16.20,
                     "actionable": False,
                     "remediation_mode": "manual_review",
-                    "blocking_dependencies": [],
-                },
-            })
+                    "metrics": {
+                        "lb_type": lb_type,
+                        "load_balancer_arn": lb_arn,
+                        "dns_name": lb.get("DNSName"),
+                        "metric_name": metric_name,
+                        "traffic_sum": traffic_sum,
+                        "observation_days": LOOKBACK_DAYS,
+                        "actionable": False,
+                        "remediation_mode": "manual_review",
+                        "blocking_dependencies": [],
+                    },
+                }
+            )
         return findings
 
     def scan_cloudwatch_logs(self) -> list:
@@ -2584,34 +2766,36 @@ class AWSEngine:
                 continue
 
             lg_name = lg["logGroupName"]
-            gb = stored_bytes / (1024 ** 3)
+            gb = stored_bytes / (1024**3)
             cost = round(max(gb * 0.03, 0.01), 2)
             savings = round(cost * 0.7, 2)
             details = (
                 f"Log group {lg_name} has unbounded retention ('Never Expire') "
                 f"with {round(gb, 3)} GB stored."
             )
-            findings.append({
-                "resource_id": lg_name,
-                "resource_type": "cloudwatch_log_group",
-                "issue": "Unbounded Log Retention",
-                "severity": "low",
-                "region": self.region,
-                "details": details,
-                "recommendation": "Apply a 30-day retention policy to prevent unbounded CloudWatch Logs storage costs.",
-                "estimated_monthly_cost": cost,
-                "estimated_monthly_savings": savings,
-                "actionable": True,
-                "remediation_mode": "set_retention",
-                "metrics": {
-                    "stored_bytes": stored_bytes,
-                    "stored_gb": round(gb, 4),
-                    "retention_in_days": None,
+            findings.append(
+                {
+                    "resource_id": lg_name,
+                    "resource_type": "cloudwatch_log_group",
+                    "issue": "Unbounded Log Retention",
+                    "severity": "low",
+                    "region": self.region,
+                    "details": details,
+                    "recommendation": "Apply a 30-day retention policy to prevent unbounded CloudWatch Logs storage costs.",
+                    "estimated_monthly_cost": cost,
+                    "estimated_monthly_savings": savings,
                     "actionable": True,
                     "remediation_mode": "set_retention",
-                    "blocking_dependencies": [],
-                },
-            })
+                    "metrics": {
+                        "stored_bytes": stored_bytes,
+                        "stored_gb": round(gb, 4),
+                        "retention_in_days": None,
+                        "actionable": True,
+                        "remediation_mode": "set_retention",
+                        "blocking_dependencies": [],
+                    },
+                }
+            )
         return findings
 
     @staticmethod
@@ -2653,15 +2837,17 @@ class AWSEngine:
             if not cidrs:
                 continue
 
-            exposed.append({
-                "protocol": proto,
-                "from_port": from_port,
-                "to_port": to_port,
-                "cidrs": cidrs,
-                "ipv4_public": ipv4_public,
-                "ipv6_public": ipv6_public,
-                "matched_ports": matched_ports,
-            })
+            exposed.append(
+                {
+                    "protocol": proto,
+                    "from_port": from_port,
+                    "to_port": to_port,
+                    "cidrs": cidrs,
+                    "ipv4_public": ipv4_public,
+                    "ipv6_public": ipv6_public,
+                    "matched_ports": matched_ports,
+                }
+            )
         return exposed
 
     def scan_open_security_groups(self) -> list:
@@ -2687,7 +2873,9 @@ class AWSEngine:
             if not sg_id:
                 continue
 
-            raw_exposed = self._extract_exposed_sg_permissions(sg.get("IpPermissions", []))
+            raw_exposed = self._extract_exposed_sg_permissions(
+                sg.get("IpPermissions", [])
+            )
             if not raw_exposed:
                 continue
 
@@ -2715,7 +2903,11 @@ class AWSEngine:
                 if r["protocol"] == "-1":
                     port_desc = "all traffic"
                 elif r["from_port"] == r["to_port"]:
-                    svc_name = SENSITIVE_PUBLIC_PORTS.get(int(r["from_port"])) if r["from_port"] is not None else None
+                    svc_name = (
+                        SENSITIVE_PUBLIC_PORTS.get(int(r["from_port"]))
+                        if r["from_port"] is not None
+                        else None
+                    )
                     port_desc = (
                         f"{r['protocol']}:{r['from_port']} ({svc_name})"
                         if svc_name
@@ -2728,37 +2920,39 @@ class AWSEngine:
             sg_label = f"{sg_id} ({group_name})" if group_name else sg_id
             details = f"Security group {sg_label} allows public ingress: {'; '.join(rule_summaries)}."
 
-            findings.append({
-                "resource_id": sg_id,
-                "resource_type": "security_group",
-                "issue": "Open Security Group Ingress",
-                "severity": severity,
-                "region": self.region,
-                "details": details,
-                "recommendation": "Restrict public 0.0.0.0/0 or ::/0 ingress on sensitive ports (SSH/RDP/DB/cache/admin/all-traffic) to known VPN or bastion CIDRs.",
-                "estimated_monthly_cost": 0,
-                "estimated_monthly_savings": 0,
-                "actionable": True,
-                "remediation_mode": "revoke_sg_ingress",
-                "metrics": {
-                    "group_name": group_name,
-                    "vpc_id": sg.get("VpcId"),
-                    "exposed_rules": exposed_rules,
-                    "primary_protocol": primary["protocol"],
-                    "primary_port": primary["from_port"],
-                    "primary_cidr": primary["cidrs"][0],
+            findings.append(
+                {
+                    "resource_id": sg_id,
+                    "resource_type": "security_group",
+                    "issue": "Open Security Group Ingress",
+                    "severity": severity,
+                    "region": self.region,
+                    "details": details,
+                    "recommendation": "Restrict public 0.0.0.0/0 or ::/0 ingress on sensitive ports (SSH/RDP/DB/cache/admin/all-traffic) to known VPN or bastion CIDRs.",
+                    "estimated_monthly_cost": 0,
+                    "estimated_monthly_savings": 0,
                     "actionable": True,
                     "remediation_mode": "revoke_sg_ingress",
-                    "blocking_dependencies": [],
-                },
-            })
+                    "metrics": {
+                        "group_name": group_name,
+                        "vpc_id": sg.get("VpcId"),
+                        "exposed_rules": exposed_rules,
+                        "primary_protocol": primary["protocol"],
+                        "primary_port": primary["from_port"],
+                        "primary_cidr": primary["cidrs"][0],
+                        "actionable": True,
+                        "remediation_mode": "revoke_sg_ingress",
+                        "blocking_dependencies": [],
+                    },
+                }
+            )
         return findings
 
     def revoke_security_group_ingress(
         self,
         group_id: str,
         protocol: str = "",
-        port: Optional[int] = None,
+        port: int | None = None,
         cidr: str = "",
     ) -> str:
         """Revoke overly permissive public ingress rules from a security group.
@@ -2792,7 +2986,11 @@ class AWSEngine:
                 GroupId=group_id,
                 IpPermissions=[perm],
             )
-            port_desc = f"port {port}" if proto_clean != "-1" and port is not None else "all ports"
+            port_desc = (
+                f"port {port}"
+                if proto_clean != "-1" and port is not None
+                else "all ports"
+            )
             return (
                 f"Revoked public ingress rule ({proto_clean}, {port_desc}, {cidr_clean}) "
                 f"from security group {group_id}."
@@ -2803,7 +3001,9 @@ class AWSEngine:
         if not groups:
             raise RuntimeError(f"Security group {group_id} not found.")
 
-        raw_exposed = self._extract_exposed_sg_permissions(groups[0].get("IpPermissions", []))
+        raw_exposed = self._extract_exposed_sg_permissions(
+            groups[0].get("IpPermissions", [])
+        )
         to_revoke = []
         for rule in raw_exposed:
             perm_revoke: dict = {"IpProtocol": rule["protocol"]}
@@ -2815,9 +3015,13 @@ class AWSEngine:
                 perm_revoke["FromPort"] = rule["from_port"]
                 perm_revoke["ToPort"] = rule["to_port"]
             if rule["ipv4_public"]:
-                perm_revoke["IpRanges"] = [{"CidrIp": c} for c in dict.fromkeys(rule["ipv4_public"])]
+                perm_revoke["IpRanges"] = [
+                    {"CidrIp": c} for c in dict.fromkeys(rule["ipv4_public"])
+                ]
             if rule["ipv6_public"]:
-                perm_revoke["Ipv6Ranges"] = [{"CidrIpv6": c} for c in dict.fromkeys(rule["ipv6_public"])]
+                perm_revoke["Ipv6Ranges"] = [
+                    {"CidrIpv6": c} for c in dict.fromkeys(rule["ipv6_public"])
+                ]
             to_revoke.append(perm_revoke)
 
         if not to_revoke:
@@ -2864,21 +3068,31 @@ class AWSEngine:
                 ep_desc = {}
 
             creation_time = ep_desc.get("CreationTime") or ep.get("CreationTime")
-            age_hours = self._resource_age_hours(creation_time) if isinstance(creation_time, datetime) else None
+            age_hours = (
+                self._resource_age_hours(creation_time)
+                if isinstance(creation_time, datetime)
+                else None
+            )
             if age_hours is not None and age_hours < MIN_INSTANCE_METRICS_AGE_HOURS:
                 continue
 
             idx = len(eligible_sm_endpoints)
             eligible_sm_endpoints.append((idx, ep, ep_desc, endpoint_name))
-            sm_metric_queries.append({
-                "key": idx,
-                "namespace": "AWS/SageMaker",
-                "metric_name": "Invocations",
-                "dimensions": [{"Name": "EndpointName", "Value": endpoint_name}],
-                "statistic": "Sum",
-            })
+            sm_metric_queries.append(
+                {
+                    "key": idx,
+                    "namespace": "AWS/SageMaker",
+                    "metric_name": "Invocations",
+                    "dimensions": [{"Name": "EndpointName", "Value": endpoint_name}],
+                    "statistic": "Sum",
+                }
+            )
 
-        sm_metric_results = self._batch_metric_values(cw, sm_metric_queries) if sm_metric_queries else {}
+        sm_metric_results = (
+            self._batch_metric_values(cw, sm_metric_queries)
+            if sm_metric_queries
+            else {}
+        )
 
         for idx, ep, ep_desc, endpoint_name in eligible_sm_endpoints:
             inv_pts = sm_metric_results.get(idx, [])
@@ -2908,17 +3122,53 @@ class AWSEngine:
                     f"SageMaker endpoint {endpoint_name} ({primary_type} x{total_count}) "
                     f"has no CloudWatch Invocations datapoints over the last {LOOKBACK_DAYS} days."
                 )
-                findings.append({
+                findings.append(
+                    {
+                        "resource_id": endpoint_name,
+                        "resource_type": "sagemaker_endpoint",
+                        "issue": "Unmonitored AI Endpoint",
+                        "severity": "low",
+                        "region": self.region,
+                        "details": details,
+                        "recommendation": (
+                            "CloudWatch Invocations metrics are missing for this SageMaker endpoint. "
+                            "Verify monitoring permissions and endpoint usage manually."
+                        ),
+                        "estimated_monthly_cost": cost,
+                        "estimated_monthly_savings": cost,
+                        "actionable": False,
+                        "manual_review": True,
+                        "remediation_mode": "manual_review",
+                        "metrics": {
+                            "instance_type": primary_type,
+                            "instance_count": total_count,
+                            "invocations": None,
+                            "missing_metrics": True,
+                            "endpoint_arn": ep_desc.get("EndpointArn")
+                            or ep.get("EndpointArn"),
+                            "observation_days": LOOKBACK_DAYS,
+                            "actionable": False,
+                            "manual_review": True,
+                            "remediation_mode": "manual_review",
+                            "blocking_dependencies": [],
+                        },
+                    }
+                )
+                continue
+
+            details = (
+                f"SageMaker endpoint {endpoint_name} ({primary_type} x{total_count}) "
+                f"recorded 0 Invocations over the last {LOOKBACK_DAYS} days."
+            )
+            findings.append(
+                {
                     "resource_id": endpoint_name,
                     "resource_type": "sagemaker_endpoint",
-                    "issue": "Unmonitored AI Endpoint",
-                    "severity": "low",
+                    "issue": "Idle AI Endpoint",
+                    "severity": "high",
                     "region": self.region,
                     "details": details,
-                    "recommendation": (
-                        "CloudWatch Invocations metrics are missing for this SageMaker endpoint. "
-                        "Verify monitoring permissions and endpoint usage manually."
-                    ),
+                    "recommendation": "Delete or scale down idle SageMaker real-time endpoint to serverless inference.",
                     "estimated_monthly_cost": cost,
                     "estimated_monthly_savings": cost,
                     "actionable": False,
@@ -2927,47 +3177,17 @@ class AWSEngine:
                     "metrics": {
                         "instance_type": primary_type,
                         "instance_count": total_count,
-                        "invocations": None,
-                        "missing_metrics": True,
-                        "endpoint_arn": ep_desc.get("EndpointArn") or ep.get("EndpointArn"),
+                        "invocations": total_invocations,
+                        "endpoint_arn": ep_desc.get("EndpointArn")
+                        or ep.get("EndpointArn"),
                         "observation_days": LOOKBACK_DAYS,
                         "actionable": False,
                         "manual_review": True,
                         "remediation_mode": "manual_review",
                         "blocking_dependencies": [],
                     },
-                })
-                continue
-
-            details = (
-                f"SageMaker endpoint {endpoint_name} ({primary_type} x{total_count}) "
-                f"recorded 0 Invocations over the last {LOOKBACK_DAYS} days."
+                }
             )
-            findings.append({
-                "resource_id": endpoint_name,
-                "resource_type": "sagemaker_endpoint",
-                "issue": "Idle AI Endpoint",
-                "severity": "high",
-                "region": self.region,
-                "details": details,
-                "recommendation": "Delete or scale down idle SageMaker real-time endpoint to serverless inference.",
-                "estimated_monthly_cost": cost,
-                "estimated_monthly_savings": cost,
-                "actionable": False,
-                "manual_review": True,
-                "remediation_mode": "manual_review",
-                "metrics": {
-                    "instance_type": primary_type,
-                    "instance_count": total_count,
-                    "invocations": total_invocations,
-                    "endpoint_arn": ep_desc.get("EndpointArn") or ep.get("EndpointArn"),
-                    "observation_days": LOOKBACK_DAYS,
-                    "actionable": False,
-                    "manual_review": True,
-                    "remediation_mode": "manual_review",
-                    "blocking_dependencies": [],
-                },
-            })
 
         try:
             bedrock = self.client("bedrock")
@@ -2989,19 +3209,23 @@ class AWSEngine:
             for item in summaries:
                 if item.get("status") != "InService":
                     continue
-                model_name = item.get("provisionedModelName") or item.get("provisionedModelArn")
+                model_name = item.get("provisionedModelName") or item.get(
+                    "provisionedModelArn"
+                )
                 if not model_name:
                     continue
                 model_metric_id = item.get("provisionedModelArn") or model_name
                 idx = len(eligible_bedrock)
                 eligible_bedrock.append((idx, item, model_name))
-                bedrock_queries.append({
-                    "key": idx,
-                    "namespace": "AWS/Bedrock",
-                    "metric_name": "Invocations",
-                    "dimensions": [{"Name": "ModelId", "Value": model_metric_id}],
-                    "statistic": "Sum",
-                })
+                bedrock_queries.append(
+                    {
+                        "key": idx,
+                        "namespace": "AWS/Bedrock",
+                        "metric_name": "Invocations",
+                        "dimensions": [{"Name": "ModelId", "Value": model_metric_id}],
+                        "statistic": "Sum",
+                    }
+                )
 
             bedrock_results: dict[Any, list] = {}
             if bedrock_queries:
@@ -3030,37 +3254,41 @@ class AWSEngine:
                     f"Bedrock provisioned model throughput {model_name} ({model_units} model unit(s)) "
                     f"recorded 0 Invocations over the last {LOOKBACK_DAYS} days."
                 )
-                findings.append({
-                    "resource_id": model_name,
-                    "resource_type": "bedrock_provisioned_model",
-                    "issue": "Idle AI Endpoint",
-                    "severity": "high",
-                    "region": self.region,
-                    "details": details,
-                    "recommendation": "Review Bedrock provisioned throughput utilization and commitment status before deleting or downgrading.",
-                    "estimated_monthly_cost": 0.0,
-                    "estimated_monthly_savings": 0.0,
-                    "cost_estimate_source": "unknown",
-                    "actionable": False,
-                    "manual_review": True,
-                    "remediation_mode": "manual_review",
-                    "metrics": {
-                        "provisioned_model_arn": item.get("provisionedModelArn"),
-                        "model_arn": item.get("modelArn"),
-                        "model_units": model_units,
-                        "commitment_duration": item.get("commitmentDuration"),
-                        "status": item.get("status"),
-                        "invocations": total_bedrock_inv,
+                findings.append(
+                    {
+                        "resource_id": model_name,
+                        "resource_type": "bedrock_provisioned_model",
+                        "issue": "Idle AI Endpoint",
+                        "severity": "high",
+                        "region": self.region,
+                        "details": details,
+                        "recommendation": "Review Bedrock provisioned throughput utilization and commitment status before deleting or downgrading.",
+                        "estimated_monthly_cost": 0.0,
+                        "estimated_monthly_savings": 0.0,
                         "cost_estimate_source": "unknown",
-                        "observation_days": LOOKBACK_DAYS,
                         "actionable": False,
                         "manual_review": True,
                         "remediation_mode": "manual_review",
-                        "blocking_dependencies": [],
-                    },
-                })
+                        "metrics": {
+                            "provisioned_model_arn": item.get("provisionedModelArn"),
+                            "model_arn": item.get("modelArn"),
+                            "model_units": model_units,
+                            "commitment_duration": item.get("commitmentDuration"),
+                            "status": item.get("status"),
+                            "invocations": total_bedrock_inv,
+                            "cost_estimate_source": "unknown",
+                            "observation_days": LOOKBACK_DAYS,
+                            "actionable": False,
+                            "manual_review": True,
+                            "remediation_mode": "manual_review",
+                            "blocking_dependencies": [],
+                        },
+                    }
+                )
         except (ClientError, BotoCoreError, Exception) as e:
-            logger.info("Bedrock provisioned throughput scan skipped in %s: %s", self.region, e)
+            logger.info(
+                "Bedrock provisioned throughput scan skipped in %s: %s", self.region, e
+            )
 
         return findings
 
@@ -3068,7 +3296,7 @@ class AWSEngine:
         """Create a tagged pre-deletion safety snapshot for an EBS volume."""
         if not volume_id:
             raise ValueError("volume_id must not be empty")
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+        timestamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
         snap_name = f"tuff-pre-delete-{volume_id}-{timestamp}"
         resp = self.client("ec2").create_snapshot(
             VolumeId=volume_id,
@@ -3086,7 +3314,9 @@ class AWSEngine:
         )
         return resp.get("SnapshotId", "")
 
-    def set_log_group_retention(self, log_group_name: str, retention_days: int = 30) -> str:
+    def set_log_group_retention(
+        self, log_group_name: str, retention_days: int = 30
+    ) -> str:
         """Apply a retention policy (in days) to a CloudWatch log group."""
         if not log_group_name:
             raise ValueError("log_group_name must not be empty")
@@ -3117,7 +3347,7 @@ class AWSEngine:
     ) -> dict:
         """Synthesize a least-privilege IAM policy from CloudTrail events and validate it."""
         cloudtrail = self.client("cloudtrail")
-        end_time = datetime.now(timezone.utc)
+        end_time = datetime.now(UTC)
         start_time = end_time - timedelta(days=lookback_days)
 
         events = []
@@ -3163,12 +3393,14 @@ class AWSEngine:
         sorted_actions = sorted(actions)
         statements = []
         if sorted_actions:
-            statements.append({
-                "Sid": "TuffCloudTrailLeastPrivilege",
-                "Effect": "Allow",
-                "Action": sorted_actions,
-                "Resource": "*",
-            })
+            statements.append(
+                {
+                    "Sid": "TuffCloudTrailLeastPrivilege",
+                    "Effect": "Allow",
+                    "Action": sorted_actions,
+                    "Resource": "*",
+                }
+            )
 
         policy = {
             "Version": "2012-10-17",
@@ -3206,7 +3438,7 @@ class AWSEngine:
     def execute_full_scan(
         self,
         include_global: bool = False,
-        services: Optional[Iterable[str]] = None,
+        services: Iterable[str] | None = None,
     ) -> list:
         """Run regional scanners, tolerating individual failures.
 
@@ -3262,7 +3494,9 @@ class AWSEngine:
                     logger.warning("%s scan failed in %s: %s", label, self.region, e)
                     failures.append(label)
                 except Exception as e:
-                    logger.exception("%s scan raised unexpectedly in %s: %s", label, self.region, e)
+                    logger.exception(
+                        "%s scan raised unexpectedly in %s: %s", label, self.region, e
+                    )
                     failures.append(label)
         finally:
             self._scan_cache = None
@@ -3322,9 +3556,11 @@ class AWSEngine:
 
 if __name__ == "__main__":
     import os
+
     from dotenv import load_dotenv
+
     load_dotenv()
-    
+
     KEY = os.getenv("TEST_AWS_ACCESS_KEY")
     SECRET = os.getenv("TEST_AWS_SECRET_KEY")
 
@@ -3334,6 +3570,9 @@ if __name__ == "__main__":
         report = engine.execute_full_scan(include_global=True)
         print(f"📊 Scan Complete. Found {len(report)} items needing attention.")
         import json
+
         print(json.dumps(report, indent=2))
     else:
-        print("ℹ️ Set TEST_AWS_ACCESS_KEY and TEST_AWS_SECRET_KEY in your .env file to run a localized scan test.")
+        print(
+            "ℹ️ Set TEST_AWS_ACCESS_KEY and TEST_AWS_SECRET_KEY in your .env file to run a localized scan test."
+        )

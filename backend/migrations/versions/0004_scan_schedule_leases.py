@@ -5,15 +5,15 @@ Revises: 0003_saas_launch_tables
 Create Date: 2026-12-31 00:00:00
 """
 
-from typing import Sequence, Union
+from collections.abc import Sequence
 
-from alembic import op
 import sqlalchemy as sa
+from alembic import op
 
 revision: str = "0004_scan_schedule_leases"
-down_revision: Union[str, Sequence[str], None] = "0003_saas_launch_tables"
-branch_labels: Union[str, Sequence[str], None] = None
-depends_on: Union[str, Sequence[str], None] = None
+down_revision: str | Sequence[str] | None = "0003_saas_launch_tables"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
 
 
 def _has_column(inspector: sa.Inspector, table: str, column: str) -> bool:
@@ -40,9 +40,14 @@ def upgrade() -> None:
         return
 
     if not _has_column(inspector, "scan_schedules", "lease_owner"):
-        op.add_column("scan_schedules", sa.Column("lease_owner", sa.String(), nullable=True))
+        op.add_column(
+            "scan_schedules", sa.Column("lease_owner", sa.String(), nullable=True)
+        )
     if not _has_column(inspector, "scan_schedules", "lease_expires_at"):
-        op.add_column("scan_schedules", sa.Column("lease_expires_at", sa.DateTime(), nullable=True))
+        op.add_column(
+            "scan_schedules",
+            sa.Column("lease_expires_at", sa.DateTime(), nullable=True),
+        )
 
     inspector = sa.inspect(bind)
     _ensure_index(

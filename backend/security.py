@@ -12,7 +12,6 @@ import os
 import threading
 import time
 from collections import deque
-from typing import Deque, Dict, Optional, Tuple
 
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import padding as sym_padding
@@ -43,7 +42,11 @@ if not FIREBASE_PROJECT_ID:
         "FIREBASE_PROJECT_ID is not set. Tuff cannot verify user identity without it."
     )
 
-FIREBASE_ISSUER = f"https://securetoken.google.com/{FIREBASE_PROJECT_ID}" if FIREBASE_PROJECT_ID else ""
+FIREBASE_ISSUER = (
+    f"https://securetoken.google.com/{FIREBASE_PROJECT_ID}"
+    if FIREBASE_PROJECT_ID
+    else ""
+)
 
 # Firebase mints tokens with a 1 hour lifetime; a small skew allowance keeps
 # clients with slightly wrong clocks working without meaningfully widening the
@@ -55,7 +58,7 @@ _CLOCK_SKEW_SECONDS = 30
 _TOKEN_CACHE_MAX = 2_048
 _TOKEN_CACHE_SKEW_SECONDS = 60
 _TOKEN_CACHE_MAX_TTL_SECONDS = 300
-_token_cache: Dict[str, Tuple[float, dict]] = {}
+_token_cache: dict[str, tuple[float, dict]] = {}
 _token_cache_lock = threading.Lock()
 
 
@@ -63,7 +66,7 @@ def _token_cache_key(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def _token_cache_get(token: str) -> Optional[dict]:
+def _token_cache_get(token: str) -> dict | None:
     key = _token_cache_key(token)
     now = time.time()
     with _token_cache_lock:
@@ -82,7 +85,11 @@ def _token_cache_put(token: str, claims: dict) -> None:
     max_expires_at = now + _TOKEN_CACHE_MAX_TTL_SECONDS
     exp = claims.get("exp")
     try:
-        exp_based = float(exp) - _TOKEN_CACHE_SKEW_SECONDS if exp is not None else max_expires_at
+        exp_based = (
+            float(exp) - _TOKEN_CACHE_SKEW_SECONDS
+            if exp is not None
+            else max_expires_at
+        )
     except (TypeError, ValueError):
         exp_based = max_expires_at
     expires_at = min(exp_based, max_expires_at)
@@ -92,7 +99,9 @@ def _token_cache_put(token: str, claims: dict) -> None:
     with _token_cache_lock:
         if len(_token_cache) >= _TOKEN_CACHE_MAX:
             # Evict expired entries first without dropping valid cached sessions.
-            expired_keys = [k for k, (stale_exp, _) in _token_cache.items() if stale_exp <= now]
+            expired_keys = [
+                k for k, (stale_exp, _) in _token_cache.items() if stale_exp <= now
+            ]
             for stale_key in expired_keys:
                 _token_cache.pop(stale_key, None)
             if len(_token_cache) >= _TOKEN_CACHE_MAX:
@@ -117,10 +126,12 @@ _raw_encryption_key = os.getenv("ENCRYPTION_KEY", "").strip()
 
 if not _raw_encryption_key:
     logger.debug("Legacy server-side credential decryption is disabled.")
-    ENCRYPTION_KEY: Optional[bytes] = None
+    ENCRYPTION_KEY: bytes | None = None
 else:
     if len(_raw_encryption_key) < 16:
-        logger.error("ENCRYPTION_KEY must be at least 16 characters long. Disabling decryption.")
+        logger.error(
+            "ENCRYPTION_KEY must be at least 16 characters long. Disabling decryption."
+        )
         ENCRYPTION_KEY = None
     else:
         ENCRYPTION_KEY = _raw_encryption_key.ljust(32, "0")[:32].encode("utf-8")
@@ -168,9 +179,7 @@ def decrypt_credential(value: str, field_name: str = "credential") -> str:
         iv = base64.b64decode(parts[1], validate=True)
         ciphertext = base64.b64decode(parts[2], validate=True)
     except Exception as exc:
-        raise CredentialDecryptionError(
-            f"{field_name} is not valid base64"
-        ) from exc
+        raise CredentialDecryptionError(f"{field_name} is not valid base64") from exc
 
     if len(iv) != 16 or not ciphertext or len(ciphertext) % 16 != 0:
         raise CredentialDecryptionError(f"{field_name} has an invalid block layout")
@@ -195,7 +204,7 @@ def decrypt_credential(value: str, field_name: str = "credential") -> str:
 # ---------------------------------------------------------------------------
 
 _firebase_admin_ready = False
-_TERMINAL_FIREBASE_AUTH_ERRORS: Tuple[type, ...] = ()
+_TERMINAL_FIREBASE_AUTH_ERRORS: tuple[type, ...] = ()
 
 try:  # pragma: no cover - depends on deployment credentials
     import firebase_admin
@@ -216,10 +225,14 @@ try:  # pragma: no cover - depends on deployment credentials
         firebase_admin.initialize_app(options={"projectId": FIREBASE_PROJECT_ID})
     if FIREBASE_PROJECT_ID:
         _firebase_admin_ready = True
-        logger.info("Firebase Admin SDK initialised for project %s", FIREBASE_PROJECT_ID)
+        logger.info(
+            "Firebase Admin SDK initialised for project %s", FIREBASE_PROJECT_ID
+        )
     else:
         _firebase_admin_ready = False
-        logger.warning("Firebase Admin SDK not initialised because FIREBASE_PROJECT_ID is missing.")
+        logger.warning(
+            "Firebase Admin SDK not initialised because FIREBASE_PROJECT_ID is missing."
+        )
 except Exception as exc:  # pragma: no cover
     logger.warning(
         "Firebase Admin SDK unavailable (%s); falling back to direct ID token "
@@ -272,7 +285,7 @@ def _verify_firebase_token(token: str) -> dict:
         )
         return cached
 
-    claims: Optional[dict] = None
+    claims: dict | None = None
     verify_path = "none"
 
     if _firebase_admin_ready:
@@ -349,7 +362,7 @@ def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Your session is invalid or has expired. Please sign in again.",
             headers={"WWW-Authenticate": "Bearer"},
-        )
+        ) from exc
 
 
 def verify_mcp_bearer_token(auth_header: str) -> dict:
@@ -374,7 +387,10 @@ def verify_mcp_bearer_token(auth_header: str) -> dict:
                 "TUFF_MCP_BEARER_TOKEN must be at least 32 characters long; ignoring weak static token."
             )
         elif hmac.compare_digest(token, expected_mcp_token):
-            uid = os.getenv("TUFF_MCP_USER_ID", "mcp-local-user").strip() or "mcp-local-user"
+            uid = (
+                os.getenv("TUFF_MCP_USER_ID", "mcp-local-user").strip()
+                or "mcp-local-user"
+            )
             return {"uid": uid, "auth_type": "mcp_bearer"}
 
     if not FIREBASE_PROJECT_ID:
@@ -420,9 +436,7 @@ def verify_razorpay_webhook_signature(
     if payload is None or not signature or not secret:
         return False
 
-    expected = hmac.new(
-        secret.encode("utf-8"), payload, hashlib.sha256
-    ).hexdigest()
+    expected = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
     return hmac.compare_digest(signature.strip().lower(), expected)
 
 
@@ -527,10 +541,10 @@ class SlidingWindowLimiter:
     """
 
     def __init__(self) -> None:
-        self._hits: Dict[str, Deque[float]] = {}
+        self._hits: dict[str, deque[float]] = {}
         self._lock = threading.Lock()
 
-    def check(self, key: str, limit: int, window_seconds: int) -> Optional[int]:
+    def check(self, key: str, limit: int, window_seconds: int) -> int | None:
         """Record a hit. Returns seconds to wait if the caller is over budget."""
         now = time.monotonic()
         cutoff = now - window_seconds
@@ -553,7 +567,7 @@ class SlidingWindowLimiter:
 _limiter = SlidingWindowLimiter()
 
 
-def check_rate_limit(key: str, limit: int, window_seconds: int) -> Optional[int]:
+def check_rate_limit(key: str, limit: int, window_seconds: int) -> int | None:
     """Check rate limit via Upstash ``rate_limit_store`` when available, else in-memory."""
     try:
         import rate_limit_store
