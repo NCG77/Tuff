@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import styles from "@/app/src/main_page/page.module.css";
+import FormField from "@/app/components/FormField";
 import { useAuth } from "@/app/context/AuthContext";
 import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
 import type { TierEntitlements } from "@/app/lib/types";
@@ -25,6 +26,7 @@ export default function ReportBuilderModal({
   onUpgradeClick,
 }: ReportBuilderModalProps) {
   const { user } = useAuth();
+  const formErrorId = useId();
   const canExportAudit = Boolean(entitlements?.audit_reports);
   const canWhiteLabel = Boolean(entitlements?.white_label_reports);
 
@@ -36,16 +38,17 @@ export default function ReportBuilderModal({
   const [includeDriftDelta, setIncludeDriftDelta] = useState(true);
   const [busyMode, setBusyMode] = useState<"download" | "print" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [invalidField, setInvalidField] = useState<"brandName" | "logoUrl" | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   if (!isOpen) return null;
 
-  const validateInputs = (): string | null => {
+  const validateInputs = (): { field: "brandName" | "logoUrl"; message: string } | null => {
     if (canWhiteLabel && logoUrl.trim() && !VALID_HTTPS_LOGO.test(logoUrl.trim())) {
-      return "Logo URL must start with https://";
+      return { field: "logoUrl", message: "Logo URL must start with https://" };
     }
     if (canWhiteLabel && !brandName.trim()) {
-      return "Brand name is required.";
+      return { field: "brandName", message: "Brand name is required." };
     }
     return null;
   };
@@ -93,12 +96,14 @@ export default function ReportBuilderModal({
     }
     const validationErr = validateInputs();
     if (validationErr) {
-      setError(validationErr);
+      setError(validationErr.message);
+      setInvalidField(validationErr.field);
       return;
     }
 
     setBusyMode("download");
     setError(null);
+    setInvalidField(null);
     setNotice(null);
     try {
       const res = await fetchReport();
@@ -142,12 +147,14 @@ export default function ReportBuilderModal({
     }
     const validationErr = validateInputs();
     if (validationErr) {
-      setError(validationErr);
+      setError(validationErr.message);
+      setInvalidField(validationErr.field);
       return;
     }
 
     setBusyMode("print");
     setError(null);
+    setInvalidField(null);
     setNotice(null);
     try {
       const res = await fetchReport("html");
@@ -247,7 +254,7 @@ export default function ReportBuilderModal({
         )}
 
         {error && (
-          <p role="alert" className={styles.awsError}>
+          <p id={formErrorId} role="alert" className={styles.awsError}>
             {error}
           </p>
         )}
@@ -259,65 +266,89 @@ export default function ReportBuilderModal({
 
         <form onSubmit={handleDownload} className={styles.awsForm}>
           <div className={styles.awsInlineFields}>
-            <div className={styles.formGroup}>
-              <label htmlFor="report-brand-name">
-                Brand Name {!canWhiteLabel && <span className={styles.statMuted}>(Agency)</span>}
-              </label>
-              <input
-                id="report-brand-name"
-                type="text"
-                maxLength={100}
-                value={canWhiteLabel ? brandName : "Tuff FinOps"}
-                onChange={(e) => setBrandName(e.target.value)}
-                disabled={!canWhiteLabel}
-                placeholder="Acme Cloud Advisory"
-                className={styles.formInput}
-              />
-            </div>
-
-            <div className={styles.formGroup}>
-              <label htmlFor="report-account-alias">Account Alias (optional)</label>
-              <input
-                id="report-account-alias"
-                type="text"
-                maxLength={100}
-                value={accountAlias}
-                onChange={(e) => setAccountAlias(e.target.value)}
-                placeholder="e.g. prod-aws"
-                className={styles.formInput}
-              />
-            </div>
-          </div>
-
-          <div className={styles.formGroup}>
-            <label htmlFor="report-logo-url">
-              Logo URL (HTTPS only){" "}
-              {!canWhiteLabel && <span className={styles.statMuted}>(Agency)</span>}
-            </label>
-            <input
-              id="report-logo-url"
-              type="url"
-              value={canWhiteLabel ? logoUrl : ""}
-              onChange={(e) => setLogoUrl(e.target.value)}
-              disabled={!canWhiteLabel}
-              placeholder="https://example.com/logo.png"
-              className={styles.formInput}
-            />
-          </div>
-
-          <div className={styles.formGroup}>
-            <label htmlFor="report-format">Export Format</label>
-            <select
-              id="report-format"
-              value={format}
-              onChange={(e) => setFormat(e.target.value as ReportFormat)}
-              className={styles.formInput}
+            <FormField
+              label={
+                <>
+                  Brand Name {!canWhiteLabel && <span className={styles.statMuted}>(Agency)</span>}
+                </>
+              }
+              className={styles.formGroup}
+              invalid={invalidField === "brandName"}
+              externalErrorId={invalidField === "brandName" && error ? formErrorId : undefined}
             >
-              <option value="html">Branded HTML Report (.html)</option>
-              <option value="markdown">Markdown Summary (.md)</option>
-              <option value="json">Structured JSON (.json)</option>
-            </select>
+              {(fieldProps) => (
+                <input
+                  {...fieldProps}
+                  type="text"
+                  maxLength={100}
+                  value={canWhiteLabel ? brandName : "Tuff FinOps"}
+                  onChange={(e) => {
+                    setBrandName(e.target.value);
+                    if (invalidField === "brandName") setInvalidField(null);
+                  }}
+                  disabled={!canWhiteLabel}
+                  placeholder="Acme Cloud Advisory"
+                  className={styles.formInput}
+                />
+              )}
+            </FormField>
+
+            <FormField label="Account Alias (optional)" className={styles.formGroup}>
+              {(fieldProps) => (
+                <input
+                  {...fieldProps}
+                  type="text"
+                  maxLength={100}
+                  value={accountAlias}
+                  onChange={(e) => setAccountAlias(e.target.value)}
+                  placeholder="e.g. prod-aws"
+                  className={styles.formInput}
+                />
+              )}
+            </FormField>
           </div>
+
+          <FormField
+            label={
+              <>
+                Logo URL (HTTPS only){" "}
+                {!canWhiteLabel && <span className={styles.statMuted}>(Agency)</span>}
+              </>
+            }
+            className={styles.formGroup}
+            invalid={invalidField === "logoUrl"}
+            externalErrorId={invalidField === "logoUrl" && error ? formErrorId : undefined}
+          >
+            {(fieldProps) => (
+              <input
+                {...fieldProps}
+                type="url"
+                value={canWhiteLabel ? logoUrl : ""}
+                onChange={(e) => {
+                  setLogoUrl(e.target.value);
+                  if (invalidField === "logoUrl") setInvalidField(null);
+                }}
+                disabled={!canWhiteLabel}
+                placeholder="https://example.com/logo.png"
+                className={styles.formInput}
+              />
+            )}
+          </FormField>
+
+          <FormField label="Export Format" className={styles.formGroup}>
+            {(fieldProps) => (
+              <select
+                {...fieldProps}
+                value={format}
+                onChange={(e) => setFormat(e.target.value as ReportFormat)}
+                className={styles.formInput}
+              >
+                <option value="html">Branded HTML Report (.html)</option>
+                <option value="markdown">Markdown Summary (.md)</option>
+                <option value="json">Structured JSON (.json)</option>
+              </select>
+            )}
+          </FormField>
 
           <label className={styles.checkboxRow}>
             <input
