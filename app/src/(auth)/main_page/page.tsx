@@ -61,6 +61,11 @@ import {
 } from "@/app/lib/credentials";
 import { formatCurrency, sumSavings } from "@/app/lib/format";
 import {
+  extractPartialScanWarning,
+  mergeRetriedFindings,
+  parseAnalyzeWarningFields,
+} from "@/app/lib/partialScan";
+import {
   clearDashboardCache,
   readDashboardCache,
   writeDashboardCache,
@@ -72,7 +77,9 @@ import type {
   DryRunArtifact,
   Finding,
   InfrastructureLogItem,
+  PartialScanWarning,
   RemediationJob,
+  ScanCompletionMeta,
   ScanDriftSummary,
   TierEntitlements,
   TriggeredAlert,
@@ -272,9 +279,17 @@ export default function MainPage() {
   const [activeTab, setActiveTab] = useState<DashboardTab>("all");
   const [selectedFinding, setSelectedFinding] = useState<Finding | null>(null);
   const [showAwsForm, setShowAwsForm] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setErrorState] = useState<string | null>(null);
+  const [errorRetry, setErrorRetry] = useState<{ run: () => void } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [partialScanWarning, setPartialScanWarning] = useState<PartialScanWarning | null>(null);
+  const [retryingFailedRegions, setRetryingFailedRegions] = useState(false);
   const [scanningResource, setScanningResource] = useState<string | null>(null);
+
+  const setError = useCallback((message: string | null, retry?: (() => void) | null) => {
+    setErrorState(message);
+    setErrorRetry(message && retry ? { run: retry } : null);
+  }, []);
   const [actionHistory, setActionHistory] = useState<ActionRecord[]>([]);
   const [costTabScanned, setCostTabScanned] = useState(false);
   const [useAi, setUseAi] = useState(true);
@@ -486,13 +501,16 @@ export default function MainPage() {
               res,
               "Could not load your profile. Some features may be unavailable.",
             ),
+            () => setProfileVersion((version) => version + 1),
           );
         }
       } catch (err) {
         if (!cancelled) {
           const elapsed = Date.now() - startedAt;
           setIsColdStarting(isColdStartLikely(err, elapsed));
-          setError(getFriendlyFetchErrorMessage(err, elapsed));
+          setError(getFriendlyFetchErrorMessage(err, elapsed), () =>
+            setProfileVersion((version) => version + 1),
+          );
           devError("Failed to load profile:", err);
         }
       } finally {
@@ -504,7 +522,7 @@ export default function MainPage() {
     return () => {
       cancelled = true;
     };
-  }, [user, profileVersion]);
+  }, [user, profileVersion, setError]);
 
   // Alerts tab (and after a scan): load configs + history in one bootstrap call.
   useEffect(() => {
@@ -550,7 +568,9 @@ export default function MainPage() {
             devLog(`bootstrap alerts ${data.timing_ms}ms`);
           }
         } else {
-          setError(await extractErrorMessage(res, "Could not load your alerts."));
+          setError(await extractErrorMessage(res, "Could not load your alerts."), () =>
+            setAlertsLoadedFor(null),
+          );
         }
       } catch (err) {
         if (!cancelled) devError("Failed to load alerts:", err);
@@ -561,7 +581,7 @@ export default function MainPage() {
     return () => {
       cancelled = true;
     };
-  }, [user, activeTab, findings.length, alertsLoadedFor]);
+  }, [user, activeTab, findings.length, alertsLoadedFor, setError]);
 
   // Logs tab only.
   useEffect(() => {
@@ -602,7 +622,9 @@ export default function MainPage() {
             devLog(`bootstrap logs ${data.timing_ms}ms`);
           }
         } else {
-          setError(await extractErrorMessage(res, "Could not load your action history."));
+          setError(await extractErrorMessage(res, "Could not load your action history."), () =>
+            setLogsLoadedFor(null),
+          );
         }
       } catch (err) {
         if (!cancelled) devError("Failed to load logs:", err);
@@ -613,7 +635,7 @@ export default function MainPage() {
     return () => {
       cancelled = true;
     };
-  }, [user, activeTab, logsLoadedFor]);
+  }, [user, activeTab, logsLoadedFor, setError]);
 
   const activeFindings = useMemo(
     () => findings.filter((f) => !dismissed.has(f.uid)),
@@ -854,6 +876,7 @@ export default function MainPage() {
       setDriftVersion((version) => version + 1);
       setFindings([]);
       setSelectedFinding(null);
+      setPartialScanWarning(null);
       setCostTabScanned(false);
       if (typeof nextCount === "number") {
         setAwsAccountsCount(nextCount);
@@ -872,7 +895,7 @@ export default function MainPage() {
   );
 
   const handleScanSuccess = useCallback(
-    (liveData: Finding[], meta?: { region: string; roleArn?: string; useAi?: boolean }) => {
+    (liveData: Finding[], meta?: ScanCompletionMeta) => {
       setFindings(liveData);
       setScanSeq((prev) => prev + 1);
       if (meta?.region) setPreferredRegion(meta.region);
@@ -882,16 +905,158 @@ export default function MainPage() {
       setSelectedFinding(liveData.length > 0 ? liveData[0] : null);
       setCostTabScanned(true);
       setShowAwsForm(false);
-      setNotice(
-        liveData.length > 0
-          ? `Scan complete — ${liveData.length} finding(s) need review.`
-          : "Scan complete — no waste or exposure detected.",
-      );
+
+      const warning = extractPartialScanWarning(meta);
+      setPartialScanWarning(warning);
+      if (warning) {
+        setNotice(null);
+      } else {
+        setNotice(
+          liveData.length > 0
+            ? `Scan complete — ${liveData.length} finding(s) need review.`
+            : "Scan complete — no waste or exposure detected.",
+        );
+      }
       setDriftVersion((version) => version + 1);
       setProfileVersion((version) => version + 1);
     },
     [],
   );
+
+  async function handleRetryFailedRegions() {
+    if (!partialScanWarning || partialScanWarning.failedRegions.length === 0 || retryingFailedRegions) {
+      return;
+    }
+
+    const regionsToRetry = [...partialScanWarning.failedRegions];
+    const headers = await authHeaders();
+    if (!headers || !user) {
+      setError("Your session expired. Please sign in again.");
+      return;
+    }
+
+    const conn = loadAwsConnection(user.uid);
+    const devKeys = getDevSessionKeys();
+    const roleArnToUse = partialScanWarning.roleArn || conn?.roleArn;
+    if (!roleArnToUse && !devKeys) {
+      setError("Connect your AWS account first, then retry the failed regions.");
+      setShowAwsForm(true);
+      return;
+    }
+
+    const awsAuthPayload = roleArnToUse
+      ? { role_arn: roleArnToUse }
+      : {
+          aws_access_key: devKeys!.accessKey,
+          aws_secret_key: devKeys!.secretKey,
+        };
+    const effectiveUseAi =
+      typeof partialScanWarning.useAi === "boolean" ? partialScanWarning.useAi : useAi;
+    const services = partialScanWarning.services;
+
+    setRetryingFailedRegions(true);
+    setError(null);
+
+    const startedAt = Date.now();
+    const wakeTimer = setTimeout(() => setIsColdStarting(true), COLD_START_HINT_MS);
+
+    try {
+      const response = await fetchWithTimeout(
+        api.endpoints.analyze,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            ...awsAuthPayload,
+            region: regionsToRetry[0],
+            regions: regionsToRetry,
+            include_global: false,
+            use_ai: effectiveUseAi,
+            ...(services?.length ? { services } : {}),
+          }),
+        },
+        120_000,
+      );
+      setIsColdStarting(false);
+
+      if (!response.ok) {
+        const bodyText = await response.text();
+        const detail = parseErrorDetail(bodyText);
+        if (isTuffCreditsExhausted(response.status, detail)) {
+          setIsPricingModalOpen(true);
+          return;
+        }
+        setError(
+          extractSafeErrorMessageFromBody(
+            response.status,
+            bodyText,
+            "We couldn't retry the failed regions right now. Please try again.",
+          ),
+          () => {
+            void handleRetryFailedRegions();
+          },
+        );
+        return;
+      }
+
+      const data = await response.json();
+      if (!Array.isArray(data?.data)) {
+        setError("The server returned an unexpected response.", () => {
+          void handleRetryFailedRegions();
+        });
+        return;
+      }
+
+      if (typeof data.credits_remaining === "number") {
+        setCredits(data.credits_remaining);
+        if (user?.uid) {
+          writeDashboardCache<ProfileSlice>(user.uid, "profile", {
+            tier,
+            credits: data.credits_remaining,
+            entitlements,
+            awsAccountsCount,
+          });
+        }
+      }
+
+      const incoming: Finding[] = data.data;
+      const { failedRegions, degradedCount, deferredCount } = parseAnalyzeWarningFields(data);
+
+      setFindings((prev) => {
+        const merged = mergeRetriedFindings(prev, incoming, regionsToRetry, failedRegions);
+        setSelectedFinding((curr) => curr ?? (merged.length > 0 ? merged[0] : null));
+        return merged;
+      });
+      setScanSeq((prev) => prev + 1);
+      setDriftVersion((version) => version + 1);
+      setProfileVersion((version) => version + 1);
+
+      const nextWarning = extractPartialScanWarning({
+        failedRegions,
+        degradedCount,
+        deferredCount,
+        roleArn: roleArnToUse,
+        useAi: effectiveUseAi,
+        services,
+      });
+      setPartialScanWarning(nextWarning);
+      if (!nextWarning) {
+        setNotice(
+          `Retried ${regionsToRetry.join(", ")} — scan complete (${incoming.length} finding(s) merged).`,
+        );
+      }
+    } catch (err) {
+      const elapsed = Date.now() - startedAt;
+      setIsColdStarting(isColdStartLikely(err, elapsed));
+      devError("Retry failed regions request failed", err);
+      setError(getFriendlyFetchErrorMessage(err, elapsed, networkErrorMessage()), () => {
+        void handleRetryFailedRegions();
+      });
+    } finally {
+      clearTimeout(wakeTimer);
+      setRetryingFailedRegions(false);
+    }
+  }
 
   const pollRemediationJob = useCallback(
     (uid: string, jobId: string, targetFinding: Finding) => {
@@ -921,7 +1086,10 @@ export default function MainPage() {
               headers,
             });
             if (!res.ok) {
-              setError(await extractErrorMessage(res, "Could not check remediation job status."));
+              setError(
+                await extractErrorMessage(res, "Could not check remediation job status."),
+                () => scheduleNext(attempt),
+              );
               return;
             }
             const job = (await res.json()) as RemediationJob;
@@ -967,7 +1135,7 @@ export default function MainPage() {
 
       scheduleNext(0);
     },
-    [authHeaders],
+    [authHeaders, setError],
   );
 
   const handleApprove = async (
@@ -1052,7 +1220,18 @@ export default function MainPage() {
       });
 
       if (!response.ok) {
-        setError(await extractErrorMessage(response, "Failed to execute that action."));
+        setError(
+          await extractErrorMessage(response, "Failed to execute that action."),
+          () =>
+            void handleApprove(
+              uid,
+              actionTypeOverride,
+              targetTypeOverride,
+              dryRun,
+              confirmationToken,
+              confirmResourceId,
+            ),
+        );
         revertApproval();
         return;
       }
@@ -1132,7 +1311,16 @@ export default function MainPage() {
       setSelectedFinding((prev) => (prev?.uid === uid ? null : prev));
     } catch (err) {
       devError("Remediation request failed", err);
-      setError(networkErrorMessage());
+      setError(networkErrorMessage(), () =>
+        void handleApprove(
+          uid,
+          actionTypeOverride,
+          targetTypeOverride,
+          dryRun,
+          confirmationToken,
+          confirmResourceId,
+        ),
+      );
       revertApproval();
     }
   };
@@ -1204,13 +1392,16 @@ export default function MainPage() {
             bodyText,
             `We couldn't scan your ${resourceType} resources right now. Please try again.`,
           ),
+          () => void handleScanResourceType(resourceType, regionOverride, useAiOverride),
         );
         return;
       }
 
       const data = await response.json();
       if (!Array.isArray(data?.data)) {
-        setError("The server returned an unexpected response.");
+        setError("The server returned an unexpected response.", () =>
+          void handleScanResourceType(resourceType, regionOverride, useAiOverride),
+        );
         return;
       }
 
@@ -1226,15 +1417,27 @@ export default function MainPage() {
         }
       }
 
+      const { failedRegions, degradedCount, deferredCount } = parseAnalyzeWarningFields(data);
+      const scanMeta: ScanCompletionMeta = {
+        region: targetRegion,
+        roleArn: conn?.roleArn,
+        useAi: effectiveUseAi,
+        services,
+        failedRegions,
+        degradedCount,
+        deferredCount,
+      };
+      const hasPartialWarning = Boolean(extractPartialScanWarning(scanMeta));
+
       const all: Finding[] = data.data;
       if (resourceType === "all") {
-        handleScanSuccess(all, { region: targetRegion, useAi: effectiveUseAi });
+        handleScanSuccess(all, scanMeta);
         return;
       }
 
       const filtered = all.filter((f) => matchesResourceCategory(f.type, resourceType));
-      handleScanSuccess(filtered, { region: targetRegion, useAi: effectiveUseAi });
-      if (filtered.length === 0 && all.length > 0) {
+      handleScanSuccess(filtered, scanMeta);
+      if (!hasPartialWarning && filtered.length === 0 && all.length > 0) {
         setNotice(
           `No ${resourceType} findings. Tuff found ${all.length} finding(s) in other resource types — switch to "All Resources" to see them.`,
         );
@@ -1243,7 +1446,9 @@ export default function MainPage() {
       const elapsed = Date.now() - startedAt;
       setIsColdStarting(isColdStartLikely(err, elapsed));
       devError("Scan request failed", err);
-      setError(getFriendlyFetchErrorMessage(err, elapsed, networkErrorMessage()));
+      setError(getFriendlyFetchErrorMessage(err, elapsed, networkErrorMessage()), () =>
+        void handleScanResourceType(resourceType, regionOverride, useAiOverride),
+      );
     } finally {
       clearTimeout(wakeTimer);
       setScanningResource(null);
@@ -1270,7 +1475,9 @@ export default function MainPage() {
       });
 
       if (!res.ok) {
-        setError(await extractErrorMessage(res, "Failed to save the alert."));
+        setError(await extractErrorMessage(res, "Failed to save the alert."), () =>
+          void handleAddAlert(alertData),
+        );
         return;
       }
 
@@ -1287,7 +1494,7 @@ export default function MainPage() {
       }
     } catch (err) {
       devError("Alert creation failed", err);
-      setError(networkErrorMessage());
+      setError(networkErrorMessage(), () => void handleAddAlert(alertData));
     }
   };
 
@@ -1306,12 +1513,14 @@ export default function MainPage() {
       if (!res.ok) {
         // Put the row back rather than leaving the UI out of step with the server.
         setAlertConfigs(previous);
-        setError(await extractErrorMessage(res, "Could not remove that alert."));
+        setError(await extractErrorMessage(res, "Could not remove that alert."), () =>
+          void handleRemoveAlert(alertId),
+        );
       }
     } catch (err) {
       setAlertConfigs(previous);
       devError("Alert removal failed", err);
-      setError(networkErrorMessage());
+      setError(networkErrorMessage(), () => void handleRemoveAlert(alertId));
     }
   };
 
@@ -1571,12 +1780,89 @@ export default function MainPage() {
         {error && (
           <div className={styles.errorBanner} role="alert">
             <div className={styles.errorContent}>
-              <span className={styles.errorIcon}>⚠</span>
+              <span className={styles.errorIcon} aria-hidden="true">⚠</span>
               <span className={styles.errorMessage}>{error}</span>
             </div>
-            <button className={styles.errorClose} onClick={() => setError(null)} aria-label="Dismiss error">
-              ✕
-            </button>
+            <div className={styles.bannerActions}>
+              {errorRetry && (
+                <button
+                  type="button"
+                  className={styles.bannerRetryBtn}
+                  onClick={() => {
+                    const retryFn = errorRetry.run;
+                    setError(null);
+                    retryFn();
+                  }}
+                >
+                  Retry
+                </button>
+              )}
+              <button
+                type="button"
+                className={styles.errorClose}
+                onClick={() => setError(null)}
+                aria-label="Dismiss error"
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        )}
+
+        {partialScanWarning && (
+          <div className={styles.warningBanner} role="alert" aria-live="assertive">
+            <div className={styles.warningContent}>
+              <span className={styles.warningIcon} aria-hidden="true">⚠</span>
+              <div className={styles.warningBody}>
+                <strong className={styles.warningTitle}>
+                  Partial scan completed with warnings
+                </strong>
+                <div className={styles.warningDetails}>
+                  {partialScanWarning.failedRegions.length > 0 && (
+                    <span>
+                      Failed regions ({partialScanWarning.failedRegions.length}):{" "}
+                      <code>{partialScanWarning.failedRegions.join(", ")}</code>.
+                    </span>
+                  )}
+                  {partialScanWarning.degradedCount > 0 && (
+                    <span>
+                      {" "}
+                      {partialScanWarning.degradedCount} finding
+                      {partialScanWarning.degradedCount === 1 ? "" : "s"} used fallback analysis
+                      because AI was temporarily unavailable.
+                    </span>
+                  )}
+                  {partialScanWarning.deferredCount > 0 && (
+                    <span>
+                      {" "}
+                      {partialScanWarning.deferredCount} finding
+                      {partialScanWarning.deferredCount === 1 ? "" : "s"} used rule-based analysis
+                      after reaching the monthly AI limit.
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+            <div className={styles.bannerActions}>
+              {partialScanWarning.failedRegions.length > 0 && (
+                <button
+                  type="button"
+                  className={styles.warningRetryBtn}
+                  onClick={() => void handleRetryFailedRegions()}
+                  disabled={retryingFailedRegions}
+                >
+                  {retryingFailedRegions ? "Retrying Failed Regions…" : "Retry Failed Regions"}
+                </button>
+              )}
+              <button
+                type="button"
+                className={styles.warningClose}
+                onClick={() => setPartialScanWarning(null)}
+                aria-label="Dismiss partial scan warning"
+              >
+                ✕
+              </button>
+            </div>
           </div>
         )}
 

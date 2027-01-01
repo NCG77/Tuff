@@ -312,3 +312,25 @@ export interface DryRunArtifact {
   terraform_diff?: string;
   timestamp: string;
 }
+
+/** Metadata returned alongside scan findings from `POST /api/analyze`. */
+export interface ScanCompletionMeta {
+  region: string;
+  roleArn?: string;
+  useAi?: boolean;
+  services?: string[];
+  failedRegions?: string[];
+  degradedCount?: number;
+  deferredCount?: number;
+}
+
+/** Persistent dashboard warning state when a scan completes with partial failures or AI fallbacks. */
+export interface PartialScanWarning {
+  failedRegions: string[];
+  degradedCount: number;
+  deferredCount: number;
+  roleArn?: string;
+  useAi?: boolean;
+  services?: string[];
+}
+

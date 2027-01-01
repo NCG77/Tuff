@@ -3,6 +3,7 @@
 import { useEffect } from "react";
 import Link from "next/link";
 import { logErrorForDebug } from "./lib/errorHandler";
+import { buildSupportHref, getSupportConfig } from "./lib/support";
 
 /**
  * Route-level error boundary.
@@ -21,6 +22,13 @@ export default function GlobalError({
     document.title = "Something Went Wrong | Tuff";
     logErrorForDebug(error, "app/error");
   }, [error]);
+
+  const supportConfig = getSupportConfig();
+  const supportHref = buildSupportHref({
+    subject: "Tuff Application Error",
+    reference: error.digest,
+  });
+  const isExternalSupport = Boolean(supportConfig.supportPortalUrl);
 
   return (
     <main
@@ -45,13 +53,38 @@ export default function GlobalError({
         Tuff hit an unexpected error while rendering this page. Your cloud resources were not
         modified.
       </p>
-      {error.digest && (
-        <code style={{ fontSize: "12px", color: "var(--text-muted)" }}>
-          Reference: {error.digest}
-        </code>
-      )}
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          gap: "12px",
+          flexWrap: "wrap",
+          fontSize: "13px",
+          color: "var(--text-muted)",
+        }}
+      >
+        {error.digest && (
+          <code style={{ fontSize: "12px", color: "var(--text-muted)" }}>
+            Reference: {error.digest}
+          </code>
+        )}
+        <a
+          href={supportHref}
+          target={isExternalSupport ? "_blank" : undefined}
+          rel={isExternalSupport ? "noopener noreferrer" : undefined}
+          style={{
+            color: "var(--accent-strong)",
+            fontWeight: 600,
+            textDecoration: "underline",
+          }}
+        >
+          Contact Support
+        </a>
+      </div>
       <div style={{ display: "flex", gap: "12px", marginTop: "8px", flexWrap: "wrap", justifyContent: "center" }}>
         <button
+          type="button"
           onClick={reset}
           style={{
             padding: "10px 20px",

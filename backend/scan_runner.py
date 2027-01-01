@@ -509,6 +509,8 @@ def execute_scan(
     use_ai: bool = False,
     services: Optional[list[str]] = None,
     *,
+    regions: Optional[list[str]] = None,
+    include_global: bool = True,
     creds: Optional[dict] = None,
     scan_id: Optional[str] = None,
     region_scanner: Optional[Callable[[dict, str], list]] = None,
@@ -556,17 +558,31 @@ def execute_scan(
     if callable(in_tx) and in_tx():
         db.rollback()
 
+    explicit_regions = list(
+        dict.fromkeys(r.strip().lower() for r in (regions or []) if r and r.strip())
+    )
+    logged_region = (
+        explicit_regions[0]
+        if len(explicit_regions) == 1
+        else ", ".join(explicit_regions)
+        if explicit_regions
+        else region
+    )
+
     logger.info(
         "Starting cloud audit region=%s scan=%s tier=%s use_ai=%s services=%s",
-        region, resolved_scan_id, user_tier, use_ai, service_list or "all",
+        logged_region, resolved_scan_id, user_tier, use_ai, service_list or "all",
     )
 
     try:
-        if region == "all":
-            regions = list_enabled_regions(resolved_creds, engine_builder=engine_builder, db=db)
-            logger.info("All-regions scan will cover %s region(s)", len(regions))
+        if explicit_regions:
+            target_regions = list(dict.fromkeys(explicit_regions))
+            logger.info("Targeted scan will cover %s region(s)", len(target_regions))
+        elif region == "all":
+            target_regions = list_enabled_regions(resolved_creds, engine_builder=engine_builder, db=db)
+            logger.info("All-regions scan will cover %s region(s)", len(target_regions))
         else:
-            regions = [region]
+            target_regions = [region]
 
         raw_findings: list = []
         failed_regions: list[str] = []
@@ -583,9 +599,9 @@ def execute_scan(
                 db=use_db,
             )
 
-        if len(regions) == 1:
+        if len(target_regions) == 1:
             # Single region runs directly on caller thread so db price cache is thread-safe.
-            reg = regions[0]
+            reg = target_regions[0]
             try:
                 raw_findings.extend(_invoke_region(reg, db))
             except Exception as exc:
@@ -595,7 +611,7 @@ def execute_scan(
         else:
             # Multi-region fans out over the shared bounded executor (no shared Session across threads).
             future_map = {
-                _REGION_EXECUTOR.submit(_invoke_region, reg, None): reg for reg in regions
+                _REGION_EXECUTOR.submit(_invoke_region, reg, None): reg for reg in target_regions
             }
             for future in concurrent.futures.as_completed(future_map):
                 reg = future_map[future]
@@ -607,8 +623,10 @@ def execute_scan(
                         first_region_error = exc
                     failed_regions.append(reg)
 
-        # Run account-global S3 checks once per scan unless filtered out.
-        if global_scanner is not None:
+        # Run account-global S3 checks once per scan unless filtered out or skipped for targeted retries.
+        if not include_global:
+            global_findings = []
+        elif global_scanner is not None:
             global_findings = global_scanner(resolved_creds) if (normalized_services is None or "s3" in normalized_services) else []
         else:
             global_findings = scan_global_resources(
@@ -621,7 +639,7 @@ def execute_scan(
             logger.info("Global scanners added %s finding(s)", len(global_findings))
             raw_findings.extend(global_findings)
 
-        if failed_regions and len(failed_regions) == len(regions) and not raw_findings:
+        if failed_regions and len(failed_regions) == len(target_regions) and not raw_findings:
             raise AllRegionsFailedError(
                 "We couldn't read any of the selected AWS regions. Double-check your connection and permissions.",
                 first_error=first_region_error,
@@ -684,7 +702,7 @@ def execute_scan(
         if use_ai and quota_error and not any(analysis for _, analysis, _, _ in results):
             if reserved_ai > 0:
                 refund_ai_quota(db, uid, reserved_ai, reserved_month)
-            log_scan_failure(db, resolved_scan_id, uid, region, quota_error, role_arn=role_arn)
+            log_scan_failure(db, resolved_scan_id, uid, logged_region, quota_error, role_arn=role_arn)
             if "ERROR_INSUFFICIENT_FUNDS" in quota_error:
                 raise AiUnavailableError(
                     "The AI provider is temporarily unavailable. Please try again later.",
@@ -736,7 +754,7 @@ def execute_scan(
                 scan_id=resolved_scan_id,
                 user_id=uid,
                 role_arn=role_arn,
-                region=region,
+                region=logged_region,
                 findings=stored_findings,
                 findings_count=len(stored_findings),
                 status="completed" if not failed_regions else "partial",
@@ -766,5 +784,5 @@ def execute_scan(
     except Exception as exc:
         if use_ai and 'reserved_ai' in locals() and reserved_ai > 0:
             refund_ai_quota(db, uid, reserved_ai, reserved_month)
-        log_scan_failure(db, resolved_scan_id, uid, region, str(exc), role_arn=role_arn)
+        log_scan_failure(db, resolved_scan_id, uid, logged_region, str(exc), role_arn=role_arn)
         raise

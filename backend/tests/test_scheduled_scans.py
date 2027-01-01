@@ -649,3 +649,64 @@ def test_scan_runner_non_ec2_cpu_is_none_and_quota_refund(db_factory):
         assert res["degraded_count"] == 1
         # Failed AI explanation refunded the reserved unit!
         assert db.get(UserSubscription, uid).ai_used == 14
+
+
+def test_scan_runner_targeted_regions_retry_skips_global_and_preserves_fields(db_factory):
+    uid = "user-retry-regions"
+    scanned_regions: list[str] = []
+    global_called = False
+
+    def fake_region_scanner(_creds, reg):
+        scanned_regions.append(reg)
+        return [
+            {
+                "resource_id": f"i-{reg}",
+                "resource_type": "EC2",
+                "issue": "Idle Instance",
+                "severity": "medium",
+                "region": reg,
+                "estimated_monthly_cost": 12.0,
+                "recommendation": "Stop instance.",
+                "metrics": {"cpu_avg": 0.5, "instance_type": "t3.micro"},
+            }
+        ]
+
+    def fake_global_scanner(_creds):
+        nonlocal global_called
+        global_called = True
+        return []
+
+    with db_factory() as db:
+        db.add(UserSubscription(user_id=uid, subscription_tier="free"))
+        conn = AwsConnection(
+            user_id=uid,
+            role_arn="arn:aws:iam::123456789012:role/RetryRole",
+            external_id="ext-retry",
+            is_default=True,
+        )
+        db.add(conn)
+        db.commit()
+
+        res = scan_runner.execute_scan(
+            db,
+            uid,
+            conn,
+            "us-east-1",
+            use_ai=False,
+            regions=["eu-west-1", "ap-south-1", "eu-west-1"],
+            include_global=False,
+            region_scanner=fake_region_scanner,
+            global_scanner=fake_global_scanner,
+        )
+
+        assert sorted(scanned_regions) == ["ap-south-1", "eu-west-1"]
+        assert global_called is False
+        assert res["status"] == "success"
+        assert res["failed_regions"] == []
+        assert res["degraded_count"] == 0
+        assert res["deferred_count"] == 0
+        assert res["findings_count"] == 2
+        log = db.query(InfrastructureLog).filter_by(scan_id=res["scan_id"]).one()
+        assert log.region == "eu-west-1, ap-south-1"
+        assert log.status == "completed"
+

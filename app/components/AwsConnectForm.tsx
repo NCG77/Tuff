@@ -26,18 +26,20 @@ import {
   validateRoleArn,
 } from "@/app/lib/credentials";
 import { formatCurrency } from "@/app/lib/format";
+import { parseAnalyzeWarningFields } from "@/app/lib/partialScan";
 import type {
   AwsConnectionItem,
   AwsOnboardingData,
   Finding,
   PortfolioSummary,
+  ScanCompletionMeta,
   TierEntitlements,
 } from "@/app/lib/types";
 
 interface AwsConnectFormProps {
   onScanComplete: (
     findings: Finding[],
-    meta?: { region: string; roleArn?: string; useAi?: boolean },
+    meta?: ScanCompletionMeta,
   ) => void;
   onTokenLimit?: () => void;
   onCreditsChange?: (credits: number) => void;
@@ -298,21 +300,30 @@ export default function AwsConnectForm({
 
     const result = await response.json();
     const findings: Finding[] = Array.isArray(result?.data) ? result.data : [];
+    const { failedRegions, degradedCount, deferredCount } = parseAnalyzeWarningFields(result);
 
     if (typeof result?.credits_remaining === "number") {
       onCreditsChange?.(result.credits_remaining);
     }
 
     const notes: string[] = [`Connected. ${findings.length} finding(s) returned.`];
-    if (result?.failed_regions?.length) {
-      notes.push(`Could not read: ${result.failed_regions.join(", ")}.`);
+    if (failedRegions.length > 0) {
+      notes.push(`Could not read: ${failedRegions.join(", ")}.`);
     }
-    if (result?.deferred_count) {
-      notes.push(`${result.deferred_count} finding(s) used rule-based analysis after reaching the monthly AI limit.`);
+    if (degradedCount > 0) {
+      notes.push(`${degradedCount} finding(s) used fallback analysis because AI was temporarily unavailable.`);
+    }
+    if (deferredCount > 0) {
+      notes.push(`${deferredCount} finding(s) used rule-based analysis after reaching the monthly AI limit.`);
     }
     setSuccess(notes.join(" "));
 
-    onScanComplete(findings, meta);
+    onScanComplete(findings, {
+      ...meta,
+      failedRegions,
+      degradedCount,
+      deferredCount,
+    });
   };
 
   const runRoleScan = async (e: React.FormEvent) => {
