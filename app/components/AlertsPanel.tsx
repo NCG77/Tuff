@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useState } from "react";
 import styles from "@/app/src/(auth)/main_page/page.module.css";
 import CheckboxGroup from "@/app/components/CheckboxGroup";
+import ConfirmDestructiveDialog from "@/app/components/ConfirmDestructiveDialog";
 import FormField from "@/app/components/FormField";
 import DataTable from "@/app/components/DataTable";
 import { useAuth } from "@/app/context/AuthContext";
@@ -41,6 +42,11 @@ interface AlertsPanelProps {
   entitlements?: TierEntitlements | null;
   onUpgradeClick?: () => void;
 }
+
+type PendingAlertPanelDelete =
+  | { kind: "channel"; channel: NotificationChannel; summary: string }
+  | { kind: "schedule"; schedule: ScanSchedule; summary: string }
+  | { kind: "alert"; alert: AlertConfig; summary: string };
 
 function maskWebhookUrl(url: string): string {
   if (!url) return "Configured (hidden)";
@@ -91,6 +97,7 @@ export default function AlertsPanel({
   const [scheduleSendDigest, setScheduleSendDigest] = useState(true);
   const [scheduleError, setScheduleError] = useState<string | null>(null);
   const [scheduleNotice, setScheduleNotice] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<PendingAlertPanelDelete | null>(null);
 
   const loadingChannels = Boolean(user && !notificationsLocked && channelsLoadedFor !== user.uid);
   const loadingSchedules = Boolean(user && !schedulesLocked && schedulesLoadedFor !== user.uid);
@@ -367,6 +374,47 @@ export default function AlertsPanel({
     }
   };
 
+  const handleConfirmDelete = () => {
+    if (!pendingDelete) return;
+    const target = pendingDelete;
+    setPendingDelete(null);
+    if (target.kind === "channel") {
+      void handleDeleteChannel(target.channel.id);
+    } else if (target.kind === "schedule") {
+      void handleDeleteSchedule(target.schedule.id);
+    } else {
+      onRemoveAlert(target.alert.id);
+    }
+  };
+
+  const confirmDialogCopy = useMemo(() => {
+    if (!pendingDelete) {
+      return { title: "", description: "", confirmLabel: "Delete" };
+    }
+    if (pendingDelete.kind === "channel") {
+      return {
+        title: "Remove Notification Channel?",
+        description:
+          "This permanently removes this notification channel. Drift digests and alert notifications will no longer be delivered here.",
+        confirmLabel: "Remove channel",
+      };
+    }
+    if (pendingDelete.kind === "schedule") {
+      return {
+        title: "Delete Scheduled Scan?",
+        description:
+          "This permanently deletes this scan schedule. Automated scans for these regions will stop running.",
+        confirmLabel: "Delete schedule",
+      };
+    }
+    return {
+      title: "Remove Alert Rule?",
+      description:
+        "This permanently deletes this threshold alert rule. Future scans will no longer trigger alerts for this condition.",
+      confirmLabel: "Remove alert",
+    };
+  }, [pendingDelete]);
+
   const handleCreateAlert = () => {
     if (!Number.isFinite(newAlert.threshold)) {
       setFormError("Enter a numeric threshold value.");
@@ -520,7 +568,13 @@ export default function AlertsPanel({
                       </div>
                       <button
                         type="button"
-                        onClick={() => handleDeleteChannel(ch.id)}
+                        onClick={() =>
+                          setPendingDelete({
+                            kind: "channel",
+                            channel: ch,
+                            summary: `${String(ch.channel_type).toUpperCase()} — ${preview}`,
+                          })
+                        }
                         className={styles.removeAlertBtn}
                         aria-label={`Remove ${ch.channel_type} channel`}
                       >
@@ -679,7 +733,13 @@ export default function AlertsPanel({
                     </div>
                     <button
                       type="button"
-                      onClick={() => handleDeleteSchedule(s.id)}
+                      onClick={() =>
+                        setPendingDelete({
+                          kind: "schedule",
+                          schedule: s,
+                          summary: `${String(s.cadence).toUpperCase()} scan — ${(s.regions ?? []).join(", ") || "us-east-1"}`,
+                        })
+                      }
                       className={styles.removeAlertBtn}
                       aria-label={`Delete ${s.cadence} schedule`}
                     >
@@ -889,7 +949,13 @@ export default function AlertsPanel({
                   <button
                     type="button"
                     className={styles.removeAlertBtn}
-                    onClick={() => onRemoveAlert(config.id)}
+                    onClick={() =>
+                      setPendingDelete({
+                        kind: "alert",
+                        alert: config,
+                        summary: `${config.resourceType} · ${METRIC_LABELS[config.metric] ?? config.metric} ${config.thresholdType} ${config.threshold}`,
+                      })
+                    }
                     aria-label={`Remove ${config.resourceType} ${config.metric} alert`}
                   >
                     Remove
@@ -972,6 +1038,16 @@ export default function AlertsPanel({
           ]}
         />
       </div>
+
+      <ConfirmDestructiveDialog
+        isOpen={pendingDelete !== null}
+        title={confirmDialogCopy.title}
+        targetSummary={pendingDelete?.summary ?? ""}
+        description={confirmDialogCopy.description}
+        confirmLabel={confirmDialogCopy.confirmLabel}
+        onCancel={() => setPendingDelete(null)}
+        onConfirm={handleConfirmDelete}
+      />
     </>
   );
 }

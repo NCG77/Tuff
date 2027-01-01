@@ -9,6 +9,7 @@ export interface AccessibleDialogProps {
   onClose: () => void;
   children: ReactNode;
   ariaLabelledBy?: string;
+  ariaDescribedBy?: string;
   ariaLabel?: string;
   backdropClassName?: string;
   backdropStyle?: CSSProperties;
@@ -29,6 +30,7 @@ export default function AccessibleDialog({
   onClose,
   children,
   ariaLabelledBy,
+  ariaDescribedBy,
   ariaLabel,
   backdropClassName,
   backdropStyle,
@@ -80,6 +82,7 @@ export default function AccessibleDialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby={ariaLabelledBy}
+        aria-describedby={ariaDescribedBy}
         aria-label={ariaLabel}
         tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
