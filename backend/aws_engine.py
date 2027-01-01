@@ -149,6 +149,96 @@ def normalize_service_filter(services: Optional[Iterable[str]]) -> Optional[set[
     return normalized
 
 
+def is_global_service(service_key: Optional[str]) -> bool:
+    """Return True when ``service_key`` is an account-global scanner (e.g. ``s3``)."""
+    if not service_key:
+        return False
+    return bool(SCANNER_GROUPS.get(service_key, {}).get("global", False))
+
+
+def _normalize_service_token(raw: object) -> Optional[str]:
+    if not raw or not isinstance(raw, str):
+        return None
+    token = raw.strip().lower().replace("-", "_").replace(" ", "_")
+    if not token:
+        return None
+    canonical = _SERVICE_ALIASES.get(token, token)
+    return canonical if canonical in SCANNER_GROUPS else None
+
+
+def finding_service_category(finding: dict) -> Optional[str]:
+    """Map a raw, API-formatted, or persisted finding dict to its canonical ``SCANNER_GROUPS`` key.
+
+    Checks explicit ``service``, ``res_type`` / ``resource_type``, parenthesized suffixes in
+    ``type``, and ordered substring fallbacks (checking ``snapshot`` before ``ebs``/``volume``
+    so ``ebs_snapshot`` is never misclassified as an EBS volume).
+    """
+    if not isinstance(finding, dict):
+        return None
+
+    for key in ("service", "res_type", "resource_type"):
+        canonical = _normalize_service_token(finding.get(key))
+        if canonical:
+            return canonical
+
+    raw_type = str(finding.get("type") or "")
+    if "(" in raw_type and ")" in raw_type:
+        suffix = raw_type.rsplit("(", 1)[-1].split(")", 1)[0]
+        canonical = _normalize_service_token(suffix)
+        if canonical:
+            return canonical
+
+    combined = " ".join(
+        str(finding.get(k) or "")
+        for k in ("type", "res_type", "resource_type", "issue", "inst")
+    ).lower()
+    if not combined.strip():
+        return None
+
+    if "snapshot" in combined:
+        return "snapshots"
+    if "security_group" in combined or "security group" in combined or "sg ingress" in combined:
+        return "sg"
+    if "elastic_ip" in combined or "elastic ip" in combined or "eip" in combined:
+        return "eip"
+    if "nat_gateway" in combined or "nat gateway" in combined or "nat" in combined:
+        return "nat"
+    if (
+        "load_balancer" in combined
+        or "load balancer" in combined
+        or "elbv2" in combined
+        or "alb" in combined
+        or "nlb" in combined
+        or "elb" in combined
+    ):
+        return "elb"
+    if (
+        "log_group" in combined
+        or "log group" in combined
+        or "log retention" in combined
+        or "cloudwatch" in combined
+    ):
+        return "logs"
+    if (
+        "sagemaker" in combined
+        or "bedrock" in combined
+        or "ai_endpoint" in combined
+        or "ai endpoint" in combined
+    ):
+        return "ai"
+    if "s3" in combined:
+        return "s3"
+    if "rds" in combined:
+        return "rds"
+    if "vpc" in combined:
+        return "vpc"
+    if "volume" in combined or "ebs" in combined or "gp2" in combined:
+        return "ebs"
+    if "ec2" in combined or "scaling candidate" in combined or "idle instance" in combined or "stopped instance" in combined:
+        return "ec2"
+    return None
+
+
 def _shell_quote(value: object) -> str:
     """Safely quote a single POSIX shell argument."""
     return shlex.quote(str(value))

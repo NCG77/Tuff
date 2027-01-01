@@ -22,6 +22,7 @@ import { useAuth } from "@/app/context/AuthContext";
 import { useLiveAnnouncer } from "@/app/context/LiveAnnouncerContext";
 import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
 import { formatCurrency } from "@/app/lib/format";
+import { getServiceLabel, matchesServiceCategory } from "@/app/lib/services";
 import {
   getDevSessionKeys,
   getPreferredRegion,
@@ -71,6 +72,8 @@ interface FindingsPanelProps {
   dryRunArtifacts?: Record<string, DryRunArtifact>;
   activeJobs?: Record<string, RemediationJob>;
   defaultActionForFinding?: (finding: Finding) => string;
+  serviceFilter?: string | null;
+  onClearServiceFilter?: () => void;
   onDriftItemSnoozed?: (payload: {
     resourceId: string;
     resourceType: string;
@@ -246,6 +249,8 @@ export default function FindingsPanel({
   dryRunArtifacts,
   activeJobs,
   defaultActionForFinding,
+  serviceFilter = null,
+  onClearServiceFilter,
   onDriftItemSnoozed,
 }: FindingsPanelProps) {
   const { user } = useAuth();
@@ -607,24 +612,34 @@ export default function FindingsPanel({
   const effectiveTableFilter: "all" | "cost" | "security" =
     localFilterOverride && localFilterOverride.tab === activeTab
       ? localFilterOverride.filter
-      : activeTab === "cost" || activeTab === "security"
-        ? activeTab
-        : "all";
+      : serviceFilter
+        ? "all"
+        : activeTab === "cost" || activeTab === "security"
+          ? activeTab
+          : "all";
 
   const visibleFindings = useMemo(
     () => findings.filter((f) => !dismissed.has(f.uid)),
     [findings, dismissed],
   );
 
+  const serviceScopedFindings = useMemo(
+    () =>
+      serviceFilter
+        ? visibleFindings.filter((f) => matchesServiceCategory(f, serviceFilter))
+        : visibleFindings,
+    [visibleFindings, serviceFilter],
+  );
+
   const filteredFindings = useMemo(
     () =>
-      visibleFindings.filter((f) => {
+      serviceScopedFindings.filter((f) => {
         if (regionFilter !== "all" && f.region !== regionFilter && f.region !== "global") return false;
         if (effectiveTableFilter === "cost") return isCostFinding(f);
         if (effectiveTableFilter === "security") return isSecurityFinding(f);
         return true;
       }),
-    [visibleFindings, regionFilter, effectiveTableFilter],
+    [serviceScopedFindings, regionFilter, effectiveTableFilter],
   );
 
   const availableRegions = useMemo(
@@ -632,9 +647,18 @@ export default function FindingsPanel({
     [findings],
   );
 
-  const costCount = visibleFindings.filter(isCostFinding).length;
-  const securityCount = visibleFindings.filter(isSecurityFinding).length;
-  const allCount = visibleFindings.length;
+  const costCount = serviceScopedFindings.filter(isCostFinding).length;
+  const securityCount = serviceScopedFindings.filter(isSecurityFinding).length;
+  const allCount = serviceScopedFindings.length;
+  const serviceLabel = serviceFilter ? getServiceLabel(serviceFilter) : null;
+  const otherServicesCount = serviceFilter
+    ? Math.max(0, visibleFindings.length - serviceScopedFindings.length)
+    : 0;
+
+  const handleClearServiceFilter = useCallback(() => {
+    setLocalFilterOverride({ tab: activeTab, filter: "all" });
+    onClearServiceFilter?.();
+  }, [activeTab, onClearServiceFilter]);
 
   const requestApproval = (finding: Finding, actionType?: string, targetType?: string) => {
     if (!isActionable(finding) && !actionType) {
@@ -773,6 +797,32 @@ export default function FindingsPanel({
             </div>
           </div>
         )}
+        {serviceFilter && serviceLabel && (
+          <div
+            className={styles.serviceFilterBar}
+            role="region"
+            aria-label="Active service filter"
+          >
+            <div className={styles.serviceFilterMeta}>
+              <span className={styles.serviceFilterBadge}>
+                Service filter: {serviceLabel}
+              </span>
+              <span className={styles.serviceFilterCount}>
+                Showing {serviceScopedFindings.length} of {visibleFindings.length} open finding
+                {visibleFindings.length === 1 ? "" : "s"}
+              </span>
+            </div>
+            {onClearServiceFilter && (
+              <button
+                type="button"
+                onClick={handleClearServiceFilter}
+                className={styles.serviceFilterResetBtn}
+              >
+                Show All Resources
+              </button>
+            )}
+          </div>
+        )}
         <TabFilters
           activeTab={effectiveTableFilter}
           setActiveTab={(next) => {
@@ -805,7 +855,32 @@ export default function FindingsPanel({
         stickyHeader
         onRowClick={(f) => handleSelectFinding(f)}
         emptyState={
-          findings.length === 0 ? (
+          serviceFilter && serviceLabel ? (
+            <div className={styles.emptyStateFiltered}>
+              <p>No findings detected for {serviceLabel}.</p>
+              {otherServicesCount > 0 ? (
+                <p>
+                  {otherServicesCount} finding{otherServicesCount === 1 ? "" : "s"} from other
+                  services are still preserved in your account snapshot.
+                </p>
+              ) : (
+                <p>No open findings in other services either.</p>
+              )}
+              {onClearServiceFilter && (
+                <div className={styles.emptyStateActions}>
+                  <button
+                    type="button"
+                    onClick={handleClearServiceFilter}
+                    className={styles.emptyStateResetBtn}
+                  >
+                    {otherServicesCount > 0
+                      ? `Show All Resources (${otherServicesCount})`
+                      : `Clear ${serviceLabel} filter`}
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : findings.length === 0 ? (
             <div className={styles.emptyState}>
               No scan results yet. Connect an AWS account and run a scan to see findings here.
             </div>

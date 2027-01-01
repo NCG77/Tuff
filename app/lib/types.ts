@@ -10,6 +10,8 @@ export interface Finding {
   /** The AWS resource id, used for display and for remediation calls. */
   id: string;
   type: string;
+  /** Canonical AWS scanner group key (e.g. "ec2", "ebs", "s3", "snapshots"). */
+  service?: string;
   inst: string;
   region: string;
   cur: string;
