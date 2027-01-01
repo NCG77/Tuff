@@ -4,7 +4,14 @@ import CheckboxGroup from "@/app/components/CheckboxGroup";
 import FormField from "@/app/components/FormField";
 import DataTable from "@/app/components/DataTable";
 import { useAuth } from "@/app/context/AuthContext";
-import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
+import {
+  api,
+  extractFeatureUpgradeContext,
+  extractSafeErrorMessageFromBody,
+  networkErrorMessage,
+  parseErrorDetail,
+  type FeatureUpgradeContext,
+} from "@/app/lib/config";
 import { formatTimestamp } from "@/app/lib/format";
 import {
   ALERT_RESOURCE_TYPES,
@@ -39,7 +46,7 @@ interface AlertsPanelProps {
   onAddAlert: (alert: Omit<AlertConfig, "id">) => void;
   onRemoveAlert: (alertId: string) => void;
   entitlements?: TierEntitlements | null;
-  onUpgradeClick?: () => void;
+  onUpgradeClick?: (context?: FeatureUpgradeContext) => void;
 }
 
 function maskWebhookUrl(url: string): string {
@@ -216,8 +223,14 @@ export default function AlertsPanel({
         }),
       });
       if (!res.ok) {
+        const body = await res.text();
+        const featureCtx = extractFeatureUpgradeContext(res.status, parseErrorDetail(body));
+        if (featureCtx && onUpgradeClick) {
+          onUpgradeClick(featureCtx);
+          return;
+        }
         setDigestError(
-          await extractErrorMessage(res, "Could not add notification channel."),
+          extractSafeErrorMessageFromBody(res.status, body, "Could not add notification channel."),
         );
         return;
       }
@@ -250,8 +263,14 @@ export default function AlertsPanel({
       });
       if (!res.ok) {
         setChannels(prevChannels);
+        const body = await res.text();
+        const featureCtx = extractFeatureUpgradeContext(res.status, parseErrorDetail(body));
+        if (featureCtx && onUpgradeClick) {
+          onUpgradeClick(featureCtx);
+          return;
+        }
         setDigestError(
-          await extractErrorMessage(res, "Could not remove notification channel."),
+          extractSafeErrorMessageFromBody(res.status, body, "Could not remove notification channel."),
         );
       }
     } catch {
@@ -276,8 +295,14 @@ export default function AlertsPanel({
         },
       });
       if (!res.ok) {
+        const body = await res.text();
+        const featureCtx = extractFeatureUpgradeContext(res.status, parseErrorDetail(body));
+        if (featureCtx && onUpgradeClick) {
+          onUpgradeClick(featureCtx);
+          return;
+        }
         setDigestError(
-          await extractErrorMessage(res, "Could not send drift & savings digest."),
+          extractSafeErrorMessageFromBody(res.status, body, "Could not send drift & savings digest."),
         );
         return;
       }
@@ -330,7 +355,15 @@ export default function AlertsPanel({
         }),
       });
       if (!res.ok) {
-        setScheduleError(await extractErrorMessage(res, "Could not create scan schedule."));
+        const body = await res.text();
+        const featureCtx = extractFeatureUpgradeContext(res.status, parseErrorDetail(body));
+        if (featureCtx && onUpgradeClick) {
+          onUpgradeClick(featureCtx);
+          return;
+        }
+        setScheduleError(
+          extractSafeErrorMessageFromBody(res.status, body, "Could not create scan schedule."),
+        );
         return;
       }
       const data = await res.json();
@@ -359,7 +392,15 @@ export default function AlertsPanel({
       });
       if (!res.ok) {
         setSchedules(prev);
-        setScheduleError(await extractErrorMessage(res, "Could not delete scan schedule."));
+        const body = await res.text();
+        const featureCtx = extractFeatureUpgradeContext(res.status, parseErrorDetail(body));
+        if (featureCtx && onUpgradeClick) {
+          onUpgradeClick(featureCtx);
+          return;
+        }
+        setScheduleError(
+          extractSafeErrorMessageFromBody(res.status, body, "Could not delete scan schedule."),
+        );
       }
     } catch {
       setSchedules(prev);
@@ -425,7 +466,14 @@ export default function AlertsPanel({
             {onUpgradeClick && (
               <button
                 type="button"
-                onClick={onUpgradeClick}
+                onClick={() =>
+                  onUpgradeClick({
+                    feature: "notifications",
+                    featureLabel: "Slack, Discord & Email digests",
+                    requiredTier: "indie",
+                    message: "Slack, Discord, and Email drift digests require an Indie or higher plan.",
+                  })
+                }
                 className={styles.upgradeInlineBtn}
               >
                 Upgrade plan
@@ -556,7 +604,14 @@ export default function AlertsPanel({
             {onUpgradeClick && (
               <button
                 type="button"
-                onClick={onUpgradeClick}
+                onClick={() =>
+                  onUpgradeClick({
+                    feature: "scheduled_scans",
+                    featureLabel: "Scheduled scans",
+                    requiredTier: "indie",
+                    message: "Self-serve daily and weekly scans require an Indie or higher plan.",
+                  })
+                }
                 className={styles.upgradeInlineBtn}
               >
                 Upgrade plan
@@ -716,7 +771,14 @@ export default function AlertsPanel({
                 <button
                   type="button"
                   className={styles.createAlertBtn}
-                  onClick={onUpgradeClick}
+                  onClick={() =>
+                    onUpgradeClick({
+                      feature: "alerts",
+                      featureLabel: "Automated waste alerts",
+                      requiredTier: "indie",
+                      message: "Custom threshold alerts require an Indie or higher plan.",
+                    })
+                  }
                 >
                   Upgrade plan
                 </button>

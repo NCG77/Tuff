@@ -69,6 +69,8 @@ _TENANT_EXPR = f"NULLIF(current_setting('{TENANT_SETTING}', true), '')"
 TENANT_TABLES = (
     "user_subscriptions",
     "payment_orders",
+    "billing_profiles",
+    "billing_invoices",
     "alert_configs",
     "triggered_alerts",
     "infrastructure_logs",

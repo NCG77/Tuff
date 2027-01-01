@@ -46,7 +46,24 @@ import {
   Menu,
   X,
 } from "lucide-react";
-import { api, devLog, devError, extractErrorMessage, extractSafeErrorMessageFromBody, networkErrorMessage, isTuffCreditsExhausted, parseErrorDetail } from "@/app/lib/config";
+import {
+  api,
+  devLog,
+  devError,
+  extractErrorMessage,
+  extractSafeErrorMessageFromBody,
+  networkErrorMessage,
+  isTuffCreditsExhausted,
+  extractFeatureUpgradeContext,
+  parseErrorDetail,
+  type FeatureUpgradeContext,
+} from "@/app/lib/config";
+import type { PricingModalTab } from "@/app/components/PricingModal";
+import {
+  consumePlanIntentFromSession,
+  parsePlanIntent,
+  type PlanIntent,
+} from "@/app/lib/planIntent";
 import {
   COLD_START_HINT_MS,
   fetchWithTimeout,
@@ -286,7 +303,26 @@ export default function MainPage() {
   const [awsAccountsCount, setAwsAccountsCount] = useState<number>(0);
   const [driftSummary, setDriftSummary] = useState<ScanDriftSummary | null>(null);
   const [isPricingModalOpen, setIsPricingModalOpen] = useState(false);
+  const [pricingModalTab, setPricingModalTab] = useState<PricingModalTab>("plans");
+  const [initialPlanIntent, setInitialPlanIntent] = useState<PlanIntent | null>(null);
+  const [upgradeContext, setUpgradeContext] = useState<FeatureUpgradeContext | null>(null);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+
+  const openPricingModal = useCallback(
+    (options?: {
+      tab?: PricingModalTab;
+      upgradeContext?: FeatureUpgradeContext | null;
+      planIntent?: PlanIntent | null;
+    }) => {
+      setPricingModalTab(options?.tab ?? "plans");
+      setUpgradeContext(options?.upgradeContext ?? null);
+      if (options?.planIntent !== undefined) {
+        setInitialPlanIntent(options.planIntent);
+      }
+      setIsPricingModalOpen(true);
+    },
+    [],
+  );
 
   const [alertConfigs, setAlertConfigs] = useState<AlertConfig[]>([]);
   const [triggeredAlerts, setTriggeredAlerts] = useState<TriggeredAlert[]>([]);
@@ -340,6 +376,25 @@ export default function MainPage() {
       if (timer) clearInterval(timer);
     };
   }, [user]);
+
+  useEffect(() => {
+    if (!user || typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    const urlIntent = parsePlanIntent(url.searchParams);
+    const sessionIntent = consumePlanIntentFromSession();
+    const resolvedIntent = urlIntent ?? sessionIntent;
+    if (urlIntent) {
+      for (const param of ["tier", "cycle", "currency"]) {
+        url.searchParams.delete(param);
+      }
+      window.history.replaceState(null, "", url);
+    }
+    if (!resolvedIntent) return;
+    const timer = setTimeout(() => {
+      openPricingModal({ tab: "plans", planIntent: resolvedIntent, upgradeContext: null });
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [user, openPricingModal]);
 
   const [isMobileViewport, setIsMobileViewport] = useState(false);
   const sidebarRef = useRef<HTMLElement | null>(null);
@@ -1052,7 +1107,15 @@ export default function MainPage() {
       });
 
       if (!response.ok) {
-        setError(await extractErrorMessage(response, "Failed to execute that action."));
+        const body = await response.text();
+        const detail = parseErrorDetail(body);
+        const featureCtx = extractFeatureUpgradeContext(response.status, detail);
+        if (featureCtx) {
+          revertApproval();
+          openPricingModal({ tab: "plans", upgradeContext: featureCtx });
+          return;
+        }
+        setError(extractSafeErrorMessageFromBody(response.status, body, "Failed to execute that action."));
         revertApproval();
         return;
       }
@@ -1270,7 +1333,14 @@ export default function MainPage() {
       });
 
       if (!res.ok) {
-        setError(await extractErrorMessage(res, "Failed to save the alert."));
+        const body = await res.text();
+        const detail = parseErrorDetail(body);
+        const featureCtx = extractFeatureUpgradeContext(res.status, detail);
+        if (featureCtx) {
+          openPricingModal({ tab: "plans", upgradeContext: featureCtx });
+          return;
+        }
+        setError(extractSafeErrorMessageFromBody(res.status, body, "Failed to save the alert."));
         return;
       }
 
@@ -1306,7 +1376,14 @@ export default function MainPage() {
       if (!res.ok) {
         // Put the row back rather than leaving the UI out of step with the server.
         setAlertConfigs(previous);
-        setError(await extractErrorMessage(res, "Could not remove that alert."));
+        const body = await res.text();
+        const detail = parseErrorDetail(body);
+        const featureCtx = extractFeatureUpgradeContext(res.status, detail);
+        if (featureCtx) {
+          openPricingModal({ tab: "plans", upgradeContext: featureCtx });
+          return;
+        }
+        setError(extractSafeErrorMessageFromBody(res.status, body, "Could not remove that alert."));
       }
     } catch (err) {
       setAlertConfigs(previous);
@@ -1542,7 +1619,13 @@ export default function MainPage() {
               </div>
               <button
                 type="button"
-                onClick={() => setIsPricingModalOpen(true)}
+                onClick={() =>
+                  openPricingModal({
+                    tab: tier === "free" ? "plans" : "billing",
+                    upgradeContext: null,
+                    planIntent: null,
+                  })
+                }
                 className={styles.upgradeBtn}
               >
                 {tier === "free" ? "Upgrade" : "Manage billing"}
@@ -1678,7 +1761,9 @@ export default function MainPage() {
               onAddAlert={handleAddAlert}
               onRemoveAlert={handleRemoveAlert}
               entitlements={entitlements}
-              onUpgradeClick={() => setIsPricingModalOpen(true)}
+              onUpgradeClick={(ctx) =>
+                openPricingModal({ tab: "plans", upgradeContext: ctx ?? null, planIntent: null })
+              }
             />
           ) : (
             (activeTab !== "cost" || costTabScanned) && (
@@ -1693,7 +1778,9 @@ export default function MainPage() {
                 onDismiss={handleDismissWithHistory}
                 setActiveTab={setActiveTab}
                 onScanAgain={() => setCostTabScanned(false)}
-                onUpgradeClick={() => setIsPricingModalOpen(true)}
+                onUpgradeClick={(ctx) =>
+                  openPricingModal({ tab: "plans", upgradeContext: ctx ?? null, planIntent: null })
+                }
                 driftSummary={entitlements?.drift_history === true ? driftSummary : null}
                 entitlements={entitlements}
                 defaultAccountAlias={loadAwsConnection(user.uid)?.accountAlias}
@@ -1726,7 +1813,14 @@ export default function MainPage() {
       {isPricingModalOpen && (
         <PricingModal
           isOpen={isPricingModalOpen}
-          onClose={() => setIsPricingModalOpen(false)}
+          initialTab={pricingModalTab}
+          initialPlanIntent={initialPlanIntent}
+          upgradeContext={upgradeContext}
+          onClose={() => {
+            setIsPricingModalOpen(false);
+            setUpgradeContext(null);
+            setInitialPlanIntent(null);
+          }}
           onSuccess={(newCredits, newTier) => {
             setCredits(newCredits);
             setTier(newTier);

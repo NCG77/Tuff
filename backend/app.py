@@ -22,7 +22,7 @@ from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import bindparam, desc, func, text
 from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
@@ -68,7 +68,9 @@ from db import (
     AlertConfig,
     AwsConnection,
     AwsWebhookEvent,
+    BillingInvoice,
     BillingPlan,
+    BillingProfile,
     ExecutionLog,
     InfrastructureLog,
     NotificationChannel,
@@ -85,6 +87,7 @@ from db import (
     redact_db_credentials,
     utcnow,
 )
+from invoice_pdf import format_minor_amount, render_invoice_pdf
 from egress import (
     EgressValidationError,
     mask_email,
@@ -814,6 +817,42 @@ class SubscriptionUpgradeRequest(BaseModel):
         return value
 
 
+class BillingProfileRequest(BaseModel):
+    billing_name: Optional[str] = Field(default=None, max_length=160)
+    billing_email: Optional[str] = Field(default=None, max_length=160)
+    address_line1: Optional[str] = Field(default=None, max_length=200)
+    address_line2: Optional[str] = Field(default=None, max_length=200)
+    city: Optional[str] = Field(default=None, max_length=100)
+    state: Optional[str] = Field(default=None, max_length=100)
+    postal_code: Optional[str] = Field(default=None, max_length=32)
+    country: Optional[str] = Field(default=None, max_length=80)
+    tax_id: Optional[str] = Field(default=None, max_length=64)
+
+    @field_validator("billing_email")
+    @classmethod
+    def check_billing_email(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if not _EMAIL_PATTERN.fullmatch(cleaned):
+            raise ValueError("must be a valid email address")
+        return cleaned
+
+    @field_validator("tax_id")
+    @classmethod
+    def check_tax_id(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if not re.fullmatch(r"[A-Za-z0-9 ._/-]{3,64}", cleaned):
+            raise ValueError("contains unsupported characters")
+        return cleaned
+
+
 # ---------------------------------------------------------------------------
 # Helpers & RLS Tenant Session
 # ---------------------------------------------------------------------------
@@ -1531,7 +1570,84 @@ def _fetch_razorpay_sub(rzp_sub_id: str) -> dict:
     return _gateway(razorpay_client.subscription.fetch, rzp_sub_id)
 
 
-def _apply_razorpay_sub(user: UserSubscription, sub: dict) -> None:
+def _clear_scheduled_change(user: UserSubscription) -> None:
+    user.scheduled_tier = None
+    user.scheduled_cycle = None
+    user.scheduled_currency = None
+    user.scheduled_effective_at = None
+
+
+def _make_invoice_number(provider: str, payment_ref: str, issued_at: datetime) -> str:
+    digest = hashlib.sha256(f"{provider}:{payment_ref}".encode()).hexdigest()[:8].upper()
+    return f"TUFF-{issued_at.strftime('%Y%m')}-{digest}"
+
+
+def _record_billing_invoice(
+    db: Optional[Session],
+    *,
+    user_id: str,
+    provider: str,
+    provider_payment_id: str,
+    subscription_id: Optional[str],
+    tier: str,
+    billing_cycle: str,
+    amount_minor: int,
+    currency: str,
+    status: str = "paid",
+    period_start: Optional[datetime] = None,
+    period_end: Optional[datetime] = None,
+    issued_at: Optional[datetime] = None,
+) -> Optional[BillingInvoice]:
+    if db is None:
+        return None
+    existing = (
+        db.query(BillingInvoice)
+        .filter(
+            BillingInvoice.user_id == user_id,
+            BillingInvoice.provider == provider,
+            BillingInvoice.provider_payment_id == provider_payment_id,
+        )
+        .first()
+    )
+    if existing is not None:
+        return existing
+
+    ts = issued_at or utcnow()
+    inv_num = _make_invoice_number(provider, f"{user_id}:{provider_payment_id}", ts)
+    invoice = BillingInvoice(
+        id=f"inv_{uuid.uuid4().hex[:16]}",
+        user_id=user_id,
+        invoice_number=inv_num,
+        provider=provider,
+        provider_payment_id=provider_payment_id,
+        subscription_id=subscription_id,
+        tier=tier,
+        billing_cycle=billing_cycle,
+        amount_minor=int(amount_minor),
+        currency=(currency or "USD").upper(),
+        status=status,
+        period_start=period_start,
+        period_end=period_end,
+        issued_at=ts,
+    )
+    try:
+        with db.begin_nested():
+            db.add(invoice)
+            db.flush()
+    except IntegrityError:
+        return (
+            db.query(BillingInvoice)
+            .filter(
+                BillingInvoice.user_id == user_id,
+                BillingInvoice.provider == provider,
+                BillingInvoice.provider_payment_id == provider_payment_id,
+            )
+            .first()
+        )
+    return invoice
+
+
+def _apply_razorpay_sub(user: UserSubscription, sub: dict, db: Optional[Session] = None) -> None:
     """Apply an already-fetched Razorpay subscription payload onto a locked row."""
     if (sub["id"] != user.razorpay_subscription_id or sub["plan_id"] != user.billing_plan_id
             or sub.get("quantity") != 1):
@@ -1544,11 +1660,37 @@ def _apply_razorpay_sub(user: UserSubscription, sub: dict) -> None:
     if count > (user.paid_cycles or 0):
         if not sub.get("current_end"):
             raise HTTPException(502, "Awaiting Razorpay billing period.")
-        user.paid_until = datetime.fromtimestamp(sub["current_end"], timezone.utc).replace(tzinfo=None)
+        period_end = datetime.fromtimestamp(sub["current_end"], timezone.utc).replace(tzinfo=None)
+        period_start = (
+            datetime.fromtimestamp(sub["current_start"], timezone.utc).replace(tzinfo=None)
+            if sub.get("current_start")
+            else utcnow()
+        )
+        user.paid_until = period_end
         user.subscription_tier = user.billing_tier
-        grant = PLAN_CATALOG[user.billing_tier][user.billing_cycle]["credits"]
+        _clear_scheduled_change(user)
+        catalog_entry = PLAN_CATALOG[user.billing_tier][user.billing_cycle]
+        grant = catalog_entry["credits"]
         user.credits += grant * (count - (user.paid_cycles or 0))
         user.paid_cycles = count
+        session = db or Session.object_session(user)
+        currency = (user.billing_currency or "INR").upper()
+        amount_minor = catalog_entry["usd_cents" if currency == "USD" else "inr_paise"]
+        _record_billing_invoice(
+            session,
+            user_id=user.user_id,
+            provider="razorpay",
+            provider_payment_id=f"{user.razorpay_subscription_id}:cycle:{count}",
+            subscription_id=user.razorpay_subscription_id,
+            tier=user.billing_tier,
+            billing_cycle=user.billing_cycle or "monthly",
+            amount_minor=amount_minor,
+            currency=currency,
+            status="paid",
+            period_start=period_start,
+            period_end=period_end,
+            issued_at=period_start,
+        )
 
 
 def _reconcile(user: UserSubscription) -> None:
@@ -1672,12 +1814,25 @@ def _start_paypal_checkout(db, user, req, origin):
 
 
 def _billing_info(user):
+    provider = (
+        "paypal"
+        if user.paypal_subscription_id
+        else ("razorpay" if user.razorpay_subscription_id else None)
+    )
     return {
-        "status": user.billing_status, "cancel_requested": bool(user.cancel_requested),
-        "paid_until": format_datetime(user.paid_until), "plan": user.billing_cycle,
+        "status": user.billing_status,
+        "cancel_requested": bool(user.cancel_requested),
+        "paid_until": format_datetime(user.paid_until),
+        "plan": user.billing_cycle,
         "has_access": bool(user.paid_until and user.paid_until > utcnow()),
-        "currency": user.billing_currency, "tier": user.billing_tier,
-        "provider": "paypal" if user.paypal_subscription_id else "razorpay",
+        "currency": user.billing_currency,
+        "tier": user.billing_tier,
+        "effective_tier": normalize_tier(user.effective_tier),
+        "provider": provider,
+        "scheduled_tier": user.scheduled_tier,
+        "scheduled_cycle": user.scheduled_cycle,
+        "scheduled_currency": user.scheduled_currency,
+        "scheduled_effective_at": format_datetime(user.scheduled_effective_at),
     }
 
 
@@ -1798,22 +1953,53 @@ def upgrade_subscription(
     current_user: dict = Depends(rate_limit(10, 300, "upgrade")),
     db: Session = Depends(get_tenant_db),
 ):
-    """Start an Indie -> Startup -> Agency upgrade without revoking active access until paid."""
-    if req.currency == "INR" and not razorpay_client:
-        raise HTTPException(503, "Configure Razorpay keys and the webhook secret before upgrading.")
-
+    """Modify an active subscription: upgrade tier, switch billing cycle, or schedule a downgrade."""
     uid = current_user["uid"]
     user = _ensure_user(db, uid)
     current_tier = normalize_tier(user.effective_tier)
-    if _TIER_RANK.get(req.tier, 0) <= _TIER_RANK.get(current_tier, 0):
+    current_rank = _TIER_RANK.get(current_tier, 0)
+    target_rank = _TIER_RANK.get(req.tier, 0)
+    current_cycle = (user.billing_cycle or "monthly").strip().lower()
+
+    if target_rank == current_rank and req.plan == current_cycle:
         raise HTTPException(
             status_code=400,
-            detail=f"Cannot upgrade from '{current_tier}' to '{req.tier}'. Choose a higher plan.",
+            detail=f"You are already on the '{current_tier}' ({current_cycle}) plan.",
         )
 
+    # Lower-tier downgrade: schedule at end of current paid period without revoking access early.
+    if target_rank < current_rank:
+        locked = _lock_subscription(db, uid)
+        locked.scheduled_tier = req.tier
+        locked.scheduled_cycle = req.plan
+        locked.scheduled_currency = req.currency
+        locked.scheduled_effective_at = locked.paid_until
+        locked.updated_at = utcnow()
+        db.commit()
+        return {
+            "status": "scheduled",
+            "change_type": "downgrade",
+            "current_tier": current_tier,
+            "target_tier": req.tier,
+            "plan": req.plan,
+            "currency": req.currency,
+            "effective_at": format_datetime(locked.scheduled_effective_at),
+            "requires_confirmation": False,
+            "message": (
+                f"Downgrade to {req.tier.title()} ({req.plan}) scheduled for the end of your "
+                "current billing period. Your current plan access continues until then."
+            ),
+            "billing": _billing_info(locked),
+        }
+
+    # Upgrades and same-tier cycle switches (e.g. monthly -> yearly) require provider checkout.
+    if req.currency == "INR" and not razorpay_client:
+        raise HTTPException(503, "Configure Razorpay keys and the webhook secret before changing plans.")
+
+    change_type = "upgrade" if target_rank > current_rank else "cycle_switch"
     old_pp_id = user.paypal_subscription_id
     old_rzp_id = user.razorpay_subscription_id
-    salt = f"upgrade:{req.tier}:{req.plan}:{uuid.uuid4().hex[:8]}"
+    salt = f"{change_type}:{req.tier}:{req.plan}:{uuid.uuid4().hex[:8]}"
 
     if req.currency == "USD":
         plan_id, subscription_id, approval_url = _create_paypal_remote(
@@ -1831,9 +2017,11 @@ def upgrade_subscription(
         locked.billing_cycle = req.plan
         locked.billing_status = "created"
         locked.cancel_requested = False
+        _clear_scheduled_change(locked)
         db.commit()
         return {
             "status": "pending_approval",
+            "change_type": change_type,
             "provider": "paypal",
             "approval_url": approval_url,
             "subscription_id": subscription_id,
@@ -1860,15 +2048,364 @@ def upgrade_subscription(
     locked.billing_cycle = req.plan
     locked.billing_status = "created"
     locked.cancel_requested = False
+    _clear_scheduled_change(locked)
     db.commit()
     return {
         "status": "pending_confirmation",
+        "change_type": change_type,
         "provider": "razorpay",
         "subscription_id": sub["id"],
         "key": RAZORPAY_KEY_ID,
         "target_tier": req.tier,
         "plan": req.plan,
         "requires_confirmation": True,
+    }
+
+
+@app.delete("/api/subscriptions/scheduled-change")
+def cancel_scheduled_change(
+    current_user: dict = Depends(rate_limit(20, 300, "scheduled-change")),
+    db: Session = Depends(get_tenant_db),
+):
+    """Cancel a pending end-of-cycle downgrade."""
+    uid = current_user["uid"]
+    _ensure_user(db, uid)
+    locked = _lock_subscription(db, uid)
+    _clear_scheduled_change(locked)
+    locked.updated_at = utcnow()
+    db.commit()
+    return _billing_info(locked)
+
+
+def _serialize_billing_profile(profile: Optional[BillingProfile]) -> dict:
+    if profile is None:
+        return {
+            "billing_name": "",
+            "billing_email": "",
+            "address_line1": "",
+            "address_line2": "",
+            "city": "",
+            "state": "",
+            "postal_code": "",
+            "country": "",
+            "tax_id": "",
+            "updated_at": None,
+        }
+    return {
+        "billing_name": profile.billing_name or "",
+        "billing_email": profile.billing_email or "",
+        "address_line1": profile.address_line1 or "",
+        "address_line2": profile.address_line2 or "",
+        "city": profile.city or "",
+        "state": profile.state or "",
+        "postal_code": profile.postal_code or "",
+        "country": profile.country or "",
+        "tax_id": profile.tax_id or "",
+        "updated_at": format_datetime(profile.updated_at),
+    }
+
+
+def _serialize_billing_invoice(inv: BillingInvoice) -> dict:
+    return {
+        "id": inv.id,
+        "invoice_number": inv.invoice_number,
+        "provider": inv.provider,
+        "provider_payment_id": inv.provider_payment_id,
+        "subscription_id": inv.subscription_id,
+        "tier": inv.tier,
+        "billing_cycle": inv.billing_cycle,
+        "amount_minor": inv.amount_minor,
+        "amount_formatted": format_minor_amount(inv.amount_minor, inv.currency),
+        "currency": inv.currency,
+        "status": inv.status,
+        "period_start": format_datetime(inv.period_start),
+        "period_end": format_datetime(inv.period_end),
+        "issued_at": format_datetime(inv.issued_at),
+    }
+
+
+def _backfill_tenant_invoices(db: Session, user: UserSubscription) -> None:
+    """Ensure recorded PayPal sales and paid Razorpay orders appear in billing_invoices."""
+    uid = user.user_id
+    changed = False
+
+    if user.paypal_subscription_id:
+        sales = (
+            db.query(PayPalSale)
+            .filter(PayPalSale.subscription_id == user.paypal_subscription_id)
+            .all()
+        )
+        tier = normalize_tier(user.billing_tier or user.subscription_tier or "indie")
+        if tier == "free":
+            tier = "indie"
+        cycle = user.billing_cycle if user.billing_cycle in PURCHASABLE_CYCLES else "monthly"
+        amount_minor = PLAN_CATALOG[tier][cycle]["usd_cents"]
+        for sale in sales:
+            existing = (
+                db.query(BillingInvoice)
+                .filter(
+                    BillingInvoice.user_id == uid,
+                    BillingInvoice.provider == "paypal",
+                    BillingInvoice.provider_payment_id == sale.sale_id,
+                )
+                .first()
+            )
+            if existing is None:
+                _record_billing_invoice(
+                    db,
+                    user_id=uid,
+                    provider="paypal",
+                    provider_payment_id=sale.sale_id,
+                    subscription_id=sale.subscription_id,
+                    tier=tier,
+                    billing_cycle=cycle,
+                    amount_minor=amount_minor,
+                    currency="USD",
+                    status="paid",
+                    period_start=None,
+                    period_end=sale.paid_until,
+                    issued_at=sale.paid_until,
+                )
+                changed = True
+
+    paid_orders = (
+        db.query(PaymentOrder)
+        .filter(PaymentOrder.user_id == uid, PaymentOrder.status == "paid")
+        .all()
+    )
+    for order in paid_orders:
+        ref = order.payment_id or order.order_id
+        existing = (
+            db.query(BillingInvoice)
+            .filter(
+                BillingInvoice.user_id == uid,
+                BillingInvoice.provider == "razorpay",
+                BillingInvoice.provider_payment_id == ref,
+            )
+            .first()
+        )
+        if existing is None:
+            try:
+                tier, cycle = _parse_order_plan(order.plan)
+            except ValueError:
+                tier, cycle = "indie", "monthly"
+            _record_billing_invoice(
+                db,
+                user_id=uid,
+                provider="razorpay",
+                provider_payment_id=ref,
+                subscription_id=order.order_id,
+                tier=tier,
+                billing_cycle=cycle,
+                amount_minor=int(order.amount or 0),
+                currency=(order.currency or "INR").upper(),
+                status="paid",
+                period_start=order.created_at,
+                period_end=None,
+                issued_at=order.updated_at or order.created_at or utcnow(),
+            )
+            changed = True
+
+    if changed:
+        db.commit()
+
+
+@app.get("/api/billing/profile")
+def get_billing_profile(
+    current_user: dict = Depends(rate_limit(30, 60, "billing-profile")),
+    db: Session = Depends(get_tenant_db),
+):
+    """Fetch the authenticated tenant's billing profile and tax/VAT/GST ID."""
+    uid = current_user["uid"]
+    profile = db.query(BillingProfile).filter(BillingProfile.user_id == uid).first()
+    return _serialize_billing_profile(profile)
+
+
+@app.put("/api/billing/profile")
+def update_billing_profile(
+    req: BillingProfileRequest,
+    current_user: dict = Depends(rate_limit(20, 300, "billing-profile-write")),
+    db: Session = Depends(get_tenant_db),
+):
+    """Create or update the authenticated tenant's billing profile and tax ID."""
+    uid = current_user["uid"]
+    profile = db.query(BillingProfile).filter(BillingProfile.user_id == uid).first()
+    if profile is None:
+        profile = BillingProfile(user_id=uid)
+        db.add(profile)
+
+    def _clean(val: Optional[str]) -> Optional[str]:
+        if val is None:
+            return None
+        stripped = val.strip()
+        return stripped or None
+
+    profile.billing_name = _clean(req.billing_name)
+    profile.billing_email = _clean(req.billing_email)
+    profile.address_line1 = _clean(req.address_line1)
+    profile.address_line2 = _clean(req.address_line2)
+    profile.city = _clean(req.city)
+    profile.state = _clean(req.state)
+    profile.postal_code = _clean(req.postal_code)
+    profile.country = _clean(req.country)
+    profile.tax_id = _clean(req.tax_id)
+    profile.updated_at = utcnow()
+    db.commit()
+    db.refresh(profile)
+    return _serialize_billing_profile(profile)
+
+
+@app.get("/api/billing/invoices")
+def list_billing_invoices(
+    current_user: dict = Depends(rate_limit(30, 60, "billing-invoices")),
+    db: Session = Depends(get_tenant_db),
+):
+    """List recorded invoices and receipts for the authenticated tenant."""
+    uid = current_user["uid"]
+    user = _ensure_user(db, uid)
+    _backfill_tenant_invoices(db, user)
+    invoices = (
+        db.query(BillingInvoice)
+        .filter(BillingInvoice.user_id == uid)
+        .order_by(BillingInvoice.issued_at.desc(), BillingInvoice.created_at.desc())
+        .limit(100)
+        .all()
+    )
+    return {"invoices": [_serialize_billing_invoice(inv) for inv in invoices]}
+
+
+@app.get("/api/billing/invoices/{invoice_id}/pdf")
+def download_billing_invoice_pdf(
+    invoice_id: str,
+    current_user: dict = Depends(rate_limit(30, 60, "billing-invoice-pdf")),
+    db: Session = Depends(get_tenant_db),
+):
+    """Generate and download a PDF tax receipt for a tenant-owned invoice."""
+    uid = current_user["uid"]
+    invoice = (
+        db.query(BillingInvoice)
+        .filter(BillingInvoice.id == invoice_id, BillingInvoice.user_id == uid)
+        .first()
+    )
+    if invoice is None:
+        raise HTTPException(status_code=404, detail="Invoice not found.")
+
+    profile = db.query(BillingProfile).filter(BillingProfile.user_id == uid).first()
+    address_lines: list[str] = []
+    if profile:
+        if profile.address_line1:
+            address_lines.append(profile.address_line1)
+        if profile.address_line2:
+            address_lines.append(profile.address_line2)
+        locality = ", ".join(
+            part for part in (profile.city, profile.state, profile.postal_code) if part
+        )
+        if locality:
+            address_lines.append(locality)
+        if profile.country:
+            address_lines.append(profile.country)
+
+    pdf_bytes = render_invoice_pdf(
+        invoice_number=invoice.invoice_number,
+        issued_at=invoice.issued_at,
+        status=invoice.status,
+        provider=invoice.provider,
+        provider_payment_id=invoice.provider_payment_id,
+        tier=invoice.tier,
+        billing_cycle=invoice.billing_cycle,
+        amount_minor=invoice.amount_minor,
+        currency=invoice.currency,
+        period_start=invoice.period_start,
+        period_end=invoice.period_end,
+        billing_name=(profile.billing_name if profile else None) or current_user.get("email"),
+        billing_email=(profile.billing_email if profile else None) or current_user.get("email"),
+        address_lines=address_lines,
+        tax_id=profile.tax_id if profile else None,
+    )
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", invoice.invoice_number)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_name}.pdf"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
+def _is_safe_payment_portal_url(url: Optional[str], provider: str) -> bool:
+    if not url:
+        return False
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        return False
+    host = parsed.netloc.lower()
+    if provider == "paypal":
+        return host in {"www.paypal.com", "www.sandbox.paypal.com"}
+    if provider == "razorpay":
+        return host in {"rzp.io", "api.razorpay.com", "subscriptions.razorpay.com"}
+    return False
+
+
+@app.post("/api/billing/payment-method")
+def manage_payment_method(
+    current_user: dict = Depends(rate_limit(15, 300, "billing-payment-method")),
+    db: Session = Depends(get_tenant_db),
+):
+    """Return a hosted payment method update link or safe re-authorization instructions."""
+    uid = current_user["uid"]
+    user = db.query(UserSubscription).filter(UserSubscription.user_id == uid).first()
+    if not user or not (user.paypal_subscription_id or user.razorpay_subscription_id):
+        raise HTTPException(status_code=404, detail="No active billing subscription found.")
+
+    if user.paypal_subscription_id:
+        mode = os.getenv("PAYPAL_MODE", "sandbox").strip().lower()
+        host = "www.paypal.com" if mode == "live" else "www.sandbox.paypal.com"
+        manage_url = f"https://{host}/myaccount/autopay/"
+        return {
+            "provider": "paypal",
+            "mode": "hosted_portal",
+            "manage_url": manage_url,
+            "instructions": (
+                "Update your funding source directly in PayPal Automatic Payments. "
+                "Your existing Tuff subscription continues seamlessly with no double charge."
+            ),
+        }
+
+    # Razorpay subscription: attempt to retrieve hosted short_url for card/mandate update.
+    manage_url: Optional[str] = None
+    if razorpay_client and user.razorpay_subscription_id:
+        try:
+            remote = _fetch_razorpay_sub(user.razorpay_subscription_id)
+            candidate = remote.get("short_url")
+            if _is_safe_payment_portal_url(candidate, "razorpay"):
+                manage_url = candidate
+        except HTTPException:
+            manage_url = None
+
+    if manage_url:
+        return {
+            "provider": "razorpay",
+            "mode": "hosted_portal",
+            "manage_url": manage_url,
+            "instructions": (
+                "Open the Razorpay hosted subscription page to update your saved card or mandate. "
+                "Your current paid period remains active without double charging."
+            ),
+        }
+
+    paid_until_str = format_datetime(user.paid_until)
+    return {
+        "provider": "razorpay",
+        "mode": "guided_reauth",
+        "manage_url": None,
+        "paid_until": paid_until_str,
+        "instructions": (
+            "To switch payment methods on Razorpay without double charging, cancel automatic "
+            "renewal now (your access stays active through the end of your paid period) and "
+            "re-subscribe with your new card or UPI mandate once the current period ends."
+        ),
     }
 
 
@@ -1962,6 +2499,21 @@ def _verify_legacy_order(req: LegacyOrderVerifyRequest, current_user: dict, db: 
         locked_order.status = "paid"
         locked_order.payment_id = req.razorpay_payment_id
         locked_order.updated_at = utcnow()
+        _record_billing_invoice(
+            db,
+            user_id=user_id,
+            provider="razorpay",
+            provider_payment_id=req.razorpay_payment_id or expected_order_id,
+            subscription_id=expected_order_id,
+            tier=tier,
+            billing_cycle=cycle,
+            amount_minor=expected_amount,
+            currency=expected_currency,
+            status="paid",
+            period_start=locked_order.created_at,
+            period_end=None,
+            issued_at=locked_order.updated_at,
+        )
         db.commit()
     except HTTPException:
         _safe_rollback(db)
@@ -2111,7 +2663,23 @@ def _grant_paypal_payment(db, user, sale):
     user.paid_until = max(user.paid_until or end, end)
     user.paid_cycles = (user.paid_cycles or 0) + 1
     user.subscription_tier = user.billing_tier
+    _clear_scheduled_change(user)
     user.credits += price["credits"]
+    _record_billing_invoice(
+        db,
+        user_id=user.user_id,
+        provider="paypal",
+        provider_payment_id=sale_id,
+        subscription_id=user.paypal_subscription_id,
+        tier=user.billing_tier,
+        billing_cycle=user.billing_cycle or "monthly",
+        amount_minor=price["usd_cents"],
+        currency="USD",
+        status="paid",
+        period_start=paid_at,
+        period_end=end,
+        issued_at=paid_at,
+    )
 
 
 @app.post("/api/webhooks/paypal")

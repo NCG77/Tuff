@@ -220,6 +220,10 @@ class UserSubscription(Base):
     paid_cycles = Column(Integer)
     paid_until = Column(DateTime)
     cancel_requested = Column(Boolean)
+    scheduled_tier = Column(String, nullable=True)
+    scheduled_cycle = Column(String, nullable=True)
+    scheduled_currency = Column(String, nullable=True)
+    scheduled_effective_at = Column(DateTime, nullable=True)
 
     @property
     def effective_tier(self):
@@ -266,6 +270,47 @@ class PaymentOrder(Base):
     payment_id = Column(String, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class BillingProfile(Base):
+    """Per-tenant billing contact, address, and tax/VAT/GST ID metadata."""
+
+    __tablename__ = "billing_profiles"
+
+    user_id = Column(String, primary_key=True)
+    billing_name = Column(String, nullable=True)
+    billing_email = Column(String, nullable=True)
+    address_line1 = Column(String, nullable=True)
+    address_line2 = Column(String, nullable=True)
+    city = Column(String, nullable=True)
+    state = Column(String, nullable=True)
+    postal_code = Column(String, nullable=True)
+    country = Column(String, nullable=True)
+    tax_id = Column(String, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class BillingInvoice(Base):
+    """Per-tenant billing invoice / payment receipt record for PayPal and Razorpay."""
+
+    __tablename__ = "billing_invoices"
+
+    id = Column(String, primary_key=True)
+    user_id = Column(String, nullable=False, index=True)
+    invoice_number = Column(String, nullable=False, unique=True, index=True)
+    provider = Column(String, nullable=False)  # "paypal" | "razorpay"
+    provider_payment_id = Column(String, nullable=True, index=True)
+    subscription_id = Column(String, nullable=True)
+    tier = Column(String, nullable=False)
+    billing_cycle = Column(String, nullable=False)
+    amount_minor = Column(Integer, nullable=False)
+    currency = Column(String, nullable=False)
+    status = Column(String, nullable=False, default="paid")
+    period_start = Column(DateTime, nullable=True)
+    period_end = Column(DateTime, nullable=True)
+    issued_at = Column(DateTime, nullable=False, default=utcnow)
+    created_at = Column(DateTime, default=utcnow)
 
 
 class AlertConfig(Base):
@@ -627,6 +672,8 @@ def _upgrade_scan_schema(connection):
             "paid_until": "TIMESTAMP", "cancel_requested": "BOOLEAN",
             "razorpay_subscription_id": "VARCHAR", "razorpay_customer_id": "VARCHAR",
             "paypal_subscription_id": "VARCHAR", "paypal_approval_url": "VARCHAR",
+            "scheduled_tier": "VARCHAR", "scheduled_cycle": "VARCHAR",
+            "scheduled_currency": "VARCHAR", "scheduled_effective_at": "TIMESTAMP",
         }),
         ("scan_schedules", {
             "lease_owner": "VARCHAR",

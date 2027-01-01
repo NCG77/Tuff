@@ -23,6 +23,12 @@ export const api = {
     humanize: `${API_URL}/api/humanize`,
     subscriptions: `${API_URL}/api/subscriptions`,
     subscriptionsUpgrade: `${API_URL}/api/subscriptions/upgrade`,
+    subscriptionsScheduledChange: `${API_URL}/api/subscriptions/scheduled-change`,
+    billingProfile: `${API_URL}/api/billing/profile`,
+    billingInvoices: `${API_URL}/api/billing/invoices`,
+    billingInvoicePdf: (id: string) =>
+      `${API_URL}/api/billing/invoices/${encodeURIComponent(id)}/pdf`,
+    billingPaymentMethod: `${API_URL}/api/billing/payment-method`,
     verifyPayment: `${API_URL}/api/user/verify-payment`,
     awsOnboarding: `${API_URL}/api/aws/onboarding`,
     awsConnection: `${API_URL}/api/aws/connection`,
@@ -224,6 +230,86 @@ export function isTuffAccountLimitReached(status: number, detail: unknown): bool
         : '';
 
   return /TUFF_ACCOUNT_LIMIT_REACHED/i.test(text);
+}
+
+export interface FeatureUpgradeContext {
+  feature?: string;
+  featureLabel: string;
+  requiredTier: 'indie' | 'startup' | 'agency';
+  message: string;
+}
+
+const FEATURE_UPGRADE_METADATA: Record<
+  string,
+  { label: string; requiredTier: 'indie' | 'startup' | 'agency' }
+> = {
+  drift_history: { label: 'Scan-over-scan drift history', requiredTier: 'indie' },
+  alerts: { label: 'Automated waste alerts', requiredTier: 'indie' },
+  scheduled_scans: { label: 'Scheduled scans', requiredTier: 'indie' },
+  notifications: { label: 'Slack, Discord & Email digests', requiredTier: 'indie' },
+  destructive_remediation: { label: 'Confirmed destructive remediation', requiredTier: 'startup' },
+  github_pr: { label: 'GitHub Fix-as-a-PR proposals', requiredTier: 'startup' },
+  cloudtrail_iam: { label: 'CloudTrail least-privilege IAM', requiredTier: 'startup' },
+  audit_reports: { label: 'Audit report exports', requiredTier: 'startup' },
+  white_label_reports: { label: 'White-label branded reports', requiredTier: 'agency' },
+  portfolio_rollup: { label: 'Cross-account portfolio rollup', requiredTier: 'agency' },
+};
+
+/**
+ * True when a gated backend endpoint returns HTTP 402 with
+ * `TUFF_FEATURE_REQUIRES_UPGRADE`.
+ */
+export function isTuffFeatureRequiresUpgrade(status: number, detail: unknown): boolean {
+  if (status !== 402) return false;
+
+  if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
+    const code = (detail as { code?: unknown }).code;
+    if (code === 'TUFF_FEATURE_REQUIRES_UPGRADE') return true;
+    if (typeof code === 'string' && code.length > 0) return false;
+  }
+
+  const text =
+    typeof detail === 'string'
+      ? detail
+      : detail && typeof detail === 'object' && !Array.isArray(detail)
+        ? String((detail as { message?: unknown }).message ?? '')
+        : '';
+
+  return /TUFF_FEATURE_REQUIRES_UPGRADE/i.test(text);
+}
+
+/**
+ * Extract structured upgrade modal context from a `TUFF_FEATURE_REQUIRES_UPGRADE`
+ * HTTP 402 response payload.
+ */
+export function extractFeatureUpgradeContext(
+  status: number,
+  detail: unknown,
+): FeatureUpgradeContext | null {
+  if (!isTuffFeatureRequiresUpgrade(status, detail)) return null;
+
+  const featureKey =
+    detail && typeof detail === 'object' && !Array.isArray(detail)
+      ? typeof (detail as { feature?: unknown }).feature === 'string'
+        ? (detail as { feature: string }).feature.trim()
+        : undefined
+      : undefined;
+
+  const meta = featureKey ? FEATURE_UPGRADE_METADATA[featureKey] : undefined;
+  const featureLabel =
+    meta?.label ??
+    (featureKey
+      ? featureKey.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
+      : 'This feature');
+  const requiredTier = meta?.requiredTier ?? 'indie';
+  const tierName = requiredTier.charAt(0).toUpperCase() + requiredTier.slice(1);
+
+  return {
+    feature: featureKey,
+    featureLabel,
+    requiredTier,
+    message: `${featureLabel} requires the ${tierName} plan or higher.`,
+  };
 }
 
 /** Parse FastAPI `detail` (string | object | list) from a raw response body. */
