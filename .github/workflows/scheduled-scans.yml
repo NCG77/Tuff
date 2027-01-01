@@ -14,6 +14,7 @@ concurrency:
 
 jobs:
   trigger-scheduled-scans:
+    if: vars.ENABLE_SCHEDULED_SCANS == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -22,9 +23,17 @@ jobs:
           TUFF_API_URL: ${{ secrets.TUFF_API_URL }}
           TUFF_ADMIN_SECRET: ${{ secrets.TUFF_ADMIN_SECRET }}
         run: |
-          if [ -z "$TUFF_API_URL" ] || [ -z "$TUFF_ADMIN_SECRET" ]; then
-            echo "TUFF_API_URL or TUFF_ADMIN_SECRET is not configured; skipping scheduled scan trigger."
-            exit 0
+          missing=0
+          if [ -z "$TUFF_API_URL" ]; then
+            echo "::error::TUFF_API_URL secret is not configured."
+            missing=1
+          fi
+          if [ -z "$TUFF_ADMIN_SECRET" ]; then
+            echo "::error::TUFF_ADMIN_SECRET secret is not configured."
+            missing=1
+          fi
+          if [ "$missing" -ne 0 ]; then
+            exit 1
           fi
           curl --fail-with-body --silent --show-error --max-time 300 \
             -X POST "${TUFF_API_URL%/}/api/internal/scheduled-scans/run" \
