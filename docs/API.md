@@ -357,8 +357,8 @@ curl -H "Authorization: Bearer $FIREBASE_TOKEN" http://localhost:8000/api/scans/
 ### `GET /api/portfolio/summary`
 *Requires Agency (`portfolio_rollup`).* Aggregates latest scan findings, monthly cost, monthly savings, and critical count across every connected AWS account owned by the caller.
 
-### `GET /api/schedules`, `POST /api/schedules`, `DELETE /api/schedules/{schedule_id}`
-*Requires Indie+ (`scheduled_scans`).* Manages automated daily or weekly scan schedules (max 25 per user).
+### `GET /api/schedules`, `POST /api/schedules`, `PATCH /api/schedules/{schedule_id}`, `DELETE /api/schedules/{schedule_id}`
+*Requires Indie+ (`scheduled_scans`).* Manages automated daily or weekly scan schedules (max 25 per user). On `POST /api/schedules`, `connection_id` is optional and defaults to the caller's configured default AWS connection. `PATCH /api/schedules/{schedule_id}` accepts `{"enabled": true | false}` to pause or resume a schedule (advancing `next_run_at` if a paused schedule's `next_run_at` is in the past).
 
 **`POST /api/schedules` Request Body:**
 ```json

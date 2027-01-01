@@ -649,3 +649,228 @@ def test_scan_runner_non_ec2_cpu_is_none_and_quota_refund(db_factory):
         assert res["degraded_count"] == 1
         # Failed AI explanation refunded the reserved unit!
         assert db.get(UserSubscription, uid).ai_used == 14
+
+
+@pytest.fixture()
+def schedule_api():
+    from fastapi.testclient import TestClient
+
+    from app import app
+    from db import get_db
+    from security import get_current_user
+
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(bind=engine)
+    SessionCls = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    active_user = {"uid": f"sched-user-{uuid.uuid4().hex[:8]}"}
+
+    def _override_get_db():
+        db = SessionCls()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    def _override_current_user():
+        return {"uid": active_user["uid"], "email": f"{active_user['uid']}@example.com"}
+
+    app.dependency_overrides[get_db] = _override_get_db
+    app.dependency_overrides[get_current_user] = _override_current_user
+
+    try:
+        yield {
+            "client": TestClient(app),
+            "active_user": active_user,
+            "session_cls": SessionCls,
+        }
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
+
+
+def test_create_schedule_explicit_connection_id_and_default_fallback(schedule_api):
+    client = schedule_api["client"]
+    uid = schedule_api["active_user"]["uid"]
+    SessionCls = schedule_api["session_cls"]
+
+    with SessionCls() as db:
+        db.add(UserSubscription(user_id=uid, subscription_tier="indie"))
+        default_conn = AwsConnection(
+            user_id=uid,
+            role_arn="arn:aws:iam::111111111111:role/DefaultAudit",
+            external_id=f"ext-default-{uid}",
+            account_alias="Production",
+            is_default=True,
+        )
+        secondary_conn = AwsConnection(
+            user_id=uid,
+            role_arn="arn:aws:iam::222222222222:role/StagingAudit",
+            external_id=f"ext-secondary-{uid}",
+            account_alias="Staging",
+            is_default=False,
+        )
+        db.add_all([default_conn, secondary_conn])
+        db.commit()
+        default_id = default_conn.id
+        secondary_id = secondary_conn.id
+
+    # Explicit connection_id targets the chosen account
+    res_explicit = client.post(
+        "/api/schedules",
+        json={
+            "connection_id": secondary_id,
+            "cadence": "weekly",
+            "regions": ["us-west-2"],
+            "use_ai": False,
+            "send_digest": True,
+            "enabled": True,
+        },
+    )
+    assert res_explicit.status_code == 200, res_explicit.text
+    sched_explicit = res_explicit.json()["schedule"]
+    assert sched_explicit["connection_id"] == secondary_id
+    assert sched_explicit["cadence"] == "weekly"
+    assert sched_explicit["enabled"] is True
+
+    # Omitting connection_id falls back to the caller's default configured AwsConnection
+    res_default = client.post(
+        "/api/schedules",
+        json={
+            "cadence": "daily",
+            "regions": ["us-east-1"],
+            "use_ai": False,
+            "send_digest": False,
+            "enabled": True,
+        },
+    )
+    assert res_default.status_code == 200, res_default.text
+    sched_default = res_default.json()["schedule"]
+    assert sched_default["connection_id"] == default_id
+    assert sched_default["cadence"] == "daily"
+    assert sched_default["enabled"] is True
+
+
+def test_create_schedule_missing_default_returns_400_and_cross_tenant_connection_returns_404(schedule_api):
+    client = schedule_api["client"]
+    uid = schedule_api["active_user"]["uid"]
+    other_uid = f"other-{uuid.uuid4().hex[:8]}"
+    SessionCls = schedule_api["session_cls"]
+
+    with SessionCls() as db:
+        db.add_all([
+            UserSubscription(user_id=uid, subscription_tier="indie"),
+            UserSubscription(user_id=other_uid, subscription_tier="indie"),
+        ])
+        # Unconfigured placeholder for uid (no role_arn)
+        db.add(
+            AwsConnection(
+                user_id=uid,
+                role_arn=None,
+                external_id=f"ext-placeholder-{uid}",
+                is_default=True,
+            )
+        )
+        other_conn = AwsConnection(
+            user_id=other_uid,
+            role_arn="arn:aws:iam::333333333333:role/OtherTenant",
+            external_id=f"ext-other-{other_uid}",
+            is_default=True,
+        )
+        db.add(other_conn)
+        db.commit()
+        other_conn_id = other_conn.id
+
+    # Missing configured default connection -> HTTP 400
+    res_missing = client.post(
+        "/api/schedules",
+        json={"cadence": "daily", "regions": ["us-east-1"]},
+    )
+    assert res_missing.status_code == 400
+
+    # Explicit connection_id belonging to another tenant -> HTTP 404
+    res_cross = client.post(
+        "/api/schedules",
+        json={"connection_id": other_conn_id, "cadence": "daily", "regions": ["us-east-1"]},
+    )
+    assert res_cross.status_code == 404
+
+
+def test_patch_schedule_pause_resume_advances_past_next_run_and_enforces_tenant_isolation(schedule_api):
+    client = schedule_api["client"]
+    active_user = schedule_api["active_user"]
+    owner_uid = active_user["uid"]
+    other_uid = f"other-{uuid.uuid4().hex[:8]}"
+    SessionCls = schedule_api["session_cls"]
+
+    with SessionCls() as db:
+        db.add_all([
+            UserSubscription(user_id=owner_uid, subscription_tier="indie"),
+            UserSubscription(user_id=other_uid, subscription_tier="indie"),
+        ])
+        conn = AwsConnection(
+            user_id=owner_uid,
+            role_arn="arn:aws:iam::444444444444:role/OwnerAudit",
+            external_id=f"ext-owner-{owner_uid}",
+            is_default=True,
+        )
+        db.add(conn)
+        db.flush()
+        past_run = utcnow() - timedelta(days=3)
+        future_run = utcnow() + timedelta(days=2)
+        sched_past = ScanSchedule(
+            id="sched-patch-past",
+            user_id=owner_uid,
+            connection_id=conn.id,
+            cadence="daily",
+            regions=["us-east-1"],
+            enabled=True,
+            next_run_at=past_run,
+        )
+        sched_future = ScanSchedule(
+            id="sched-patch-future",
+            user_id=owner_uid,
+            connection_id=conn.id,
+            cadence="weekly",
+            regions=["eu-west-1"],
+            enabled=False,
+            next_run_at=future_run,
+        )
+        db.add_all([sched_past, sched_future])
+        db.commit()
+
+    # Pause an active schedule
+    res_pause = client.patch("/api/schedules/sched-patch-past", json={"enabled": False})
+    assert res_pause.status_code == 200, res_pause.text
+    assert res_pause.json()["schedule"]["enabled"] is False
+
+    # Resume a paused schedule whose next_run_at is in the past -> advances next_run_at
+    before_resume = utcnow()
+    res_resume = client.patch("/api/schedules/sched-patch-past", json={"enabled": True})
+    assert res_resume.status_code == 200, res_resume.text
+    assert res_resume.json()["schedule"]["enabled"] is True
+
+    with SessionCls() as db:
+        refreshed_past = db.get(ScanSchedule, "sched-patch-past")
+        assert refreshed_past.enabled is True
+        assert refreshed_past.next_run_at > before_resume + timedelta(hours=23)
+
+    # Resume a paused schedule whose next_run_at is still in the future -> preserves next_run_at
+    res_resume_future = client.patch("/api/schedules/sched-patch-future", json={"enabled": True})
+    assert res_resume_future.status_code == 200, res_resume_future.text
+    with SessionCls() as db:
+        refreshed_future = db.get(ScanSchedule, "sched-patch-future")
+        assert refreshed_future.enabled is True
+        assert abs((refreshed_future.next_run_at - future_run).total_seconds()) < 2
+
+    # Cross-tenant PATCH must return 404 and leave owner's schedule untouched
+    active_user["uid"] = other_uid
+    res_cross = client.patch("/api/schedules/sched-patch-past", json={"enabled": False})
+    assert res_cross.status_code == 404
+    with SessionCls() as db:
+        still_enabled = db.get(ScanSchedule, "sched-patch-past")
+        assert still_enabled.enabled is True
+
