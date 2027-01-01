@@ -18,6 +18,7 @@ export interface AwsConnectionMeta {
   roleArn: string;
   region: string;
   accountAlias?: string;
+  connectionId?: number;
 }
 
 export interface DevSessionKeys {
@@ -37,10 +38,15 @@ export function saveAwsConnection(
   userId: string,
   connection: AwsConnectionMeta,
 ): AwsConnectionMeta {
+  const numericConnectionId =
+    typeof connection.connectionId === "number" && Number.isFinite(connection.connectionId)
+      ? connection.connectionId
+      : undefined;
   const normalized: AwsConnectionMeta = {
     roleArn: connection.roleArn.trim(),
     region: connection.region || getPreferredRegion(),
     accountAlias: connection.accountAlias?.trim() || undefined,
+    ...(numericConnectionId !== undefined ? { connectionId: numericConnectionId } : {}),
   };
 
   if (typeof window !== "undefined") {
@@ -62,10 +68,15 @@ export function loadAwsConnection(userId: string): AwsConnectionMeta | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<AwsConnectionMeta> | null;
     if (!parsed?.roleArn || typeof parsed.roleArn !== "string") return null;
+    const numericConnectionId =
+      typeof parsed.connectionId === "number" && Number.isFinite(parsed.connectionId)
+        ? parsed.connectionId
+        : undefined;
     return {
       roleArn: parsed.roleArn,
       region: parsed.region || getPreferredRegion(),
       accountAlias: parsed.accountAlias || undefined,
+      ...(numericConnectionId !== undefined ? { connectionId: numericConnectionId } : {}),
     };
   } catch {
     return null;

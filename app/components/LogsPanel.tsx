@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import AccessibleTabs, { type AccessibleTabItem } from "@/app/components/AccessibleTabs";
 import styles from "@/app/src/(auth)/main_page/page.module.css";
 import DataTable from "@/app/components/DataTable";
@@ -6,10 +6,18 @@ import { useAuth } from "@/app/context/AuthContext";
 import { useLiveAnnouncer } from "@/app/context/LiveAnnouncerContext";
 import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
 import { formatRelativeTime, formatTimestamp } from "@/app/lib/format";
-import type { ActionRecord, ExecutionLogItem, InfrastructureLogItem } from "@/app/lib/types";
+import { getFindingSuppression, suppressionKey } from "@/app/lib/suppressions";
+import type {
+  ActionRecord,
+  ExecutionLogItem,
+  InfrastructureLogItem,
+  SuppressionRecord,
+} from "@/app/lib/types";
 
 interface LogsPanelProps {
   actionHistory: ActionRecord[];
+  suppressions?: Record<string, SuppressionRecord>;
+  onRestore?: (resourceId: string, resourceType: string) => void | Promise<void>;
   initialSubTab?: LogTab;
   initialScanLogs?: InfrastructureLogItem[];
   initialExecutionLogs?: ExecutionLogItem[];
@@ -60,6 +68,8 @@ function formatResultPreview(result: ExecutionLogItem["result"]): string {
 
 export default function LogsPanel({
   actionHistory,
+  suppressions,
+  onRestore,
   initialSubTab = "actions",
   initialScanLogs = [],
   initialExecutionLogs = [],
@@ -73,6 +83,36 @@ export default function LogsPanel({
   const [loadedScans, setLoadedScans] = useState(false);
   const [loadedExecutions, setLoadedExecutions] = useState(false);
   const [tabError, setTabError] = useState<string | null>(null);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
+
+  const restorableRowIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!suppressions) return ids;
+    const seenKeys = new Set<string>();
+    for (const record of actionHistory) {
+      const key = suppressionKey(record.resourceId, record.type);
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      const active = getFindingSuppression(suppressions, {
+        id: record.resourceId,
+        type: record.type,
+      });
+      if (active && (record.action === "Dismissed" || record.action === "Snoozed")) {
+        ids.add(record.id);
+      }
+    }
+    return ids;
+  }, [actionHistory, suppressions]);
+
+  const handleRestoreRow = async (record: ActionRecord) => {
+    if (!onRestore) return;
+    setRestoringId(record.id);
+    try {
+      await onRestore(record.resourceId, record.type);
+    } finally {
+      setRestoringId(null);
+    }
+  };
 
   useEffect(() => {
     if (!user) return;
@@ -256,10 +296,11 @@ export default function LogsPanel({
                       renderCell: (record) => (
                         <>
                           {record.resourceId}
-                          {record.reason && (
+                          {(record.reason || record.expires_at) && (
                             <div className={styles.statMuted} style={{ fontSize: "0.75rem" }}>
-                              {record.reason}
-                              {record.expires_at ? ` · until ${formatTimestamp(record.expires_at)}` : ""}
+                              {record.reason ?? ""}
+                              {record.reason && record.expires_at ? " · " : ""}
+                              {record.expires_at ? `until ${formatTimestamp(record.expires_at)}` : ""}
                             </div>
                           )}
                         </>
@@ -274,9 +315,22 @@ export default function LogsPanel({
                       id: "action",
                       header: "Action",
                       renderCell: (record) => (
-                        <span className={styles[`status${record.action}`] ?? ""}>
-                          {record.action}
-                        </span>
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                          <span className={styles[`status${record.action}`] ?? ""}>
+                            {record.action}
+                          </span>
+                          {onRestore && restorableRowIds.has(record.id) && (
+                            <button
+                              type="button"
+                              className={styles.restoreBtn}
+                              disabled={restoringId === record.id}
+                              onClick={() => void handleRestoreRow(record)}
+                              aria-label={`Restore ${record.type} on ${record.resourceId}`}
+                            >
+                              {restoringId === record.id ? "Restoring…" : "Restore"}
+                            </button>
+                          )}
+                        </div>
                       ),
                     },
                   ]}

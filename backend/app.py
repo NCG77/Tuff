@@ -23,7 +23,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import bindparam, desc, func, text
 from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 from sqlalchemy.orm import Session
@@ -770,9 +770,25 @@ class ActionLogRequest(BaseModel):
     @classmethod
     def check_action(cls, value: str) -> str:
         value = (value or "").strip()
-        if value not in {"Approved", "Dismissed"}:
-            raise ValueError("must be either 'Approved' or 'Dismissed'")
+        if value not in {"Approved", "Dismissed", "Snoozed", "Restored"}:
+            raise ValueError(
+                "must be one of 'Approved', 'Dismissed', 'Snoozed', or 'Restored'"
+            )
         return value
+
+    @model_validator(mode="after")
+    def validate_snooze_expiry(self) -> "ActionLogRequest":
+        if self.action == "Snoozed":
+            if self.expires_at is None:
+                raise ValueError("expires_at is required when action is 'Snoozed'")
+            normalized = (
+                self.expires_at.astimezone(timezone.utc).replace(tzinfo=None)
+                if self.expires_at.tzinfo is not None
+                else self.expires_at
+            )
+            if normalized <= utcnow():
+                raise ValueError("expires_at must be a future UTC timestamp when action is 'Snoozed'")
+        return self
 
 
 class ScanScheduleRequest(BaseModel):
@@ -1321,7 +1337,7 @@ def sync_user_tier(current_user: dict = Depends(get_current_user), db: Session =
 def bootstrap_me(
     include: str = Query(
         "profile",
-        description="Comma-separated slices: profile, alerts, logs, latest_scan, drift (or all)",
+        description="Comma-separated slices: profile, alerts, logs, latest_scan, drift, suppressions (or all)",
     ),
     logs_limit: int = Query(100, ge=1, le=500),
     alerts_limit: int = Query(100, ge=1, le=500),
@@ -1340,7 +1356,7 @@ def bootstrap_me(
     if not requested:
         requested = {"profile"}
 
-    unknown = requested - {"profile", "alerts", "logs", "latest_scan", "drift"}
+    unknown = requested - {"profile", "alerts", "logs", "latest_scan", "drift", "suppressions"}
     if unknown:
         raise HTTPException(
             status_code=400,
@@ -1357,6 +1373,17 @@ def bootstrap_me(
             user_record = _ensure_user(db, uid)
             entitlements = _entitlements_for(user_record.effective_tier)
 
+        active_conn = None
+        if (
+            "profile" in requested
+            or "drift" in requested
+            or "suppressions" in requested
+            or "latest_scan" in requested
+            or "logs" in requested
+        ):
+            active_conn = _active_connection(db, uid)
+        active_conn_id = active_conn.id if active_conn else None
+
         if "profile" in requested:
             payload["profile"] = {
                 "tier": user_record.effective_tier,
@@ -1366,6 +1393,7 @@ def bootstrap_me(
                 "credits_per_finding": CREDITS_PER_FINDING,
                 "entitlements": entitlements,
                 "aws_accounts_count": _count_connected_aws_accounts(db, uid),
+                "active_connection_id": active_conn_id,
             }
 
         if "alerts" in requested:
@@ -1460,10 +1488,19 @@ def bootstrap_me(
 
         if "drift" in requested:
             if entitlements and entitlements.get("drift_history"):
-                drift_logs = _workspace_scans(db, uid, _active_connection(db, uid)).limit(2).all()
+                drift_logs = _workspace_scans(db, uid, active_conn).limit(2).all()
                 payload["drift"] = _compute_scan_drift(drift_logs)
             else:
                 payload["drift"] = None
+
+        if (
+            "suppressions" in requested
+            or "latest_scan" in requested
+            or "logs" in requested
+        ):
+            payload["suppressions"] = _compute_active_suppressions(
+                db, uid, active_conn_id
+            )
 
         payload["timing_ms"] = round((time.perf_counter() - t0) * 1000, 1)
         return JSONResponse(content=payload)
@@ -2941,6 +2978,11 @@ def analyze_infrastructure(
             for k, v in result.items()
             if k not in {"stored_findings", "role_arn"}
         }
+        scan_connection_id = creds.get("connection_id")
+        response_payload["connection_id"] = scan_connection_id
+        response_payload["suppressions"] = _compute_active_suppressions(
+            db, user_id, scan_connection_id
+        )
         return JSONResponse(content=response_payload)
     except QuotaExhaustedError as exc:
         raise HTTPException(status_code=402, detail={
@@ -4526,6 +4568,56 @@ def humanize(
         })
 
 
+def _compute_active_suppressions(
+    db: Session,
+    user_id: str,
+    connection_id: Optional[int],
+    now: Optional[datetime] = None,
+) -> list[dict]:
+    """Return active Dismissed / unexpired Snoozed suppressions for a user+workspace.
+
+    Computes state from the latest ActionLog entry per
+    ``(user_id, connection_id, resource_id, resource_type)``.
+    """
+    current_time = now or utcnow()
+    query = db.query(ActionLog).filter(ActionLog.user_id == user_id)
+    if connection_id is not None:
+        query = query.filter(ActionLog.connection_id == connection_id)
+    else:
+        query = query.filter(ActionLog.connection_id.is_(None))
+
+    rows = query.order_by(ActionLog.timestamp.desc(), ActionLog.id.desc()).all()
+    latest_by_key: dict[tuple, ActionLog] = {}
+    for row in rows:
+        key = (row.user_id, row.connection_id, row.resource_id, row.resource_type)
+        if key not in latest_by_key:
+            latest_by_key[key] = row
+
+    active: list[dict] = []
+    for row in latest_by_key.values():
+        if row.action == "Dismissed":
+            is_active = True
+        elif row.action == "Snoozed":
+            is_active = row.expires_at is not None and row.expires_at > current_time
+        else:
+            is_active = False
+
+        if is_active:
+            active.append(
+                {
+                    "id": row.id,
+                    "resource_id": row.resource_id,
+                    "resource_type": row.resource_type,
+                    "action": row.action,
+                    "reason": row.reason,
+                    "expires_at": format_datetime(row.expires_at),
+                    "timestamp": format_datetime(row.timestamp),
+                    "connection_id": row.connection_id,
+                }
+            )
+    return active
+
+
 @app.post("/api/action-logs")
 def save_action_log(
     request: ActionLogRequest,
@@ -4541,10 +4633,16 @@ def save_action_log(
                 status_code=400,
                 detail=f"You have reached the limit of {MAX_ACTION_LOGS_PER_USER} action log entries.",
             )
+        now = utcnow()
         log_id = str(uuid.uuid4())
         expires_at = request.expires_at
         if expires_at is not None and expires_at.tzinfo is not None:
             expires_at = expires_at.astimezone(timezone.utc).replace(tzinfo=None)
+        if request.action == "Snoozed" and (expires_at is None or expires_at <= now):
+            raise HTTPException(
+                status_code=422,
+                detail="Snoozed actions require a future UTC expires_at timestamp.",
+            )
         db.add(
             ActionLog(
                 id=log_id,
@@ -4556,13 +4654,16 @@ def save_action_log(
                 resource_type=request.resource_type,
                 reason=request.reason.strip() if request.reason else None,
                 expires_at=expires_at,
+                timestamp=now,
             )
         )
         db.commit()
         return JSONResponse(content={
             "status": "success",
             "log_id": log_id,
-            "timestamp": format_datetime(utcnow()),
+            "action": request.action,
+            "connection_id": conn.id if conn else None,
+            "timestamp": format_datetime(now),
             "expires_at": format_datetime(expires_at),
         })
     except HTTPException:

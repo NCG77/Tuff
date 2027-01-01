@@ -905,6 +905,152 @@
   background: var(--danger-bg);
 }
 
+.snoozeBtn {
+  background: transparent;
+  border: 1px solid var(--border-control);
+  color: var(--text-secondary);
+  padding: 6px 10px;
+  font-family: "Jost", sans-serif;
+  font-size: 11px;
+  cursor: pointer;
+  border-radius: 6px;
+  transition: all 0.2s ease;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.snoozeBtn:hover {
+  border-color: var(--accent-strong);
+  color: var(--text-primary);
+  background: var(--bg-subtle-strong);
+}
+
+.restoreBtn {
+  background: transparent;
+  border: 1px solid var(--border-control);
+  color: var(--text-primary);
+  padding: 5px 10px;
+  font-family: "Jost", sans-serif;
+  font-size: 11px;
+  cursor: pointer;
+  border-radius: 6px;
+  transition: all 0.2s ease;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.restoreBtn:hover {
+  border-color: var(--accent-strong);
+  background: var(--bg-subtle-strong);
+}
+
+.restoreBtn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.undoToast {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  margin-top: 10px;
+  border-radius: 8px;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-default);
+  color: var(--text-primary);
+  font-family: "Jost", sans-serif;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.undoToastActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.undoToastBtn {
+  background: var(--bg-subtle-strong);
+  border: 1px solid var(--accent-strong);
+  color: var(--text-primary);
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-family: "Jost", sans-serif;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.undoToastBtn:hover {
+  background: var(--accent-strong);
+  color: var(--on-fill, #ffffff);
+}
+
+.suppressedSection {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.suppressedHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.suppressedTitle {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin: 0;
+}
+
+.suppressedList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.suppressedRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.suppressedMeta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.suppressedSubline {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.inlineSnoozeBox {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
 .moreActionsSelect {
   background: var(--bg-input);
   color: var(--text-primary);
@@ -1528,6 +1674,36 @@
   letter-spacing: 0.05em;
   background: var(--danger-bg);
   border: 1px solid var(--danger-border);
+  padding: 4px 8px;
+  border-radius: 4px;
+  display: inline-block;
+  text-align: center;
+  min-width: 68px;
+}
+
+.statusSnoozed {
+  color: var(--warning, #d97706);
+  font-weight: 600;
+  text-transform: uppercase;
+  font-size: 10px;
+  letter-spacing: 0.05em;
+  background: var(--warning-bg, rgba(217, 119, 6, 0.12));
+  border: 1px solid var(--warning-border, rgba(217, 119, 6, 0.35));
+  padding: 4px 8px;
+  border-radius: 4px;
+  display: inline-block;
+  text-align: center;
+  min-width: 68px;
+}
+
+.statusRestored {
+  color: var(--text-primary);
+  font-weight: 600;
+  text-transform: uppercase;
+  font-size: 10px;
+  letter-spacing: 0.05em;
+  background: var(--bg-subtle-strong);
+  border: 1px solid var(--border-control);
   padding: 4px 8px;
   border-radius: 4px;
   display: inline-block;

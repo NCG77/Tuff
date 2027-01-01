@@ -278,4 +278,58 @@ describe("FindingsPanel row accessibility and keyboard behavior", () => {
     expect(onSelectFinding).toHaveBeenNthCalledWith(3, infoFinding);
     expect(onSelectFinding).toHaveBeenNthCalledWith(4, manualFinding);
   });
+
+  it("renders inline Snooze button without nesting interactive elements and hides only matching (resource_id, resource_type)", () => {
+    const idleEc2 = makeFinding({ uid: "u1", id: "i-shared", type: "Idle EC2" });
+    const scalingEc2 = makeFinding({ uid: "u2", id: "i-shared", type: "Scaling Candidate (EC2)" });
+    const suppressions = {
+      "i-shared\0Idle EC2": {
+        id: "sup-1",
+        resource_id: "i-shared",
+        resource_type: "Idle EC2",
+        action: "Snoozed" as const,
+        reason: "Maintenance window",
+        expires_at: "2099-01-01T00:00:00Z",
+      },
+    };
+    const onSnooze = vi.fn();
+    const onRestore = vi.fn();
+    const onUndoToast = vi.fn();
+
+    const { tree, html } = captureFindingsPanelTree(
+      baseProps({
+        findings: [idleEc2, scalingEc2],
+        suppressions,
+        onSnooze,
+        onRestore,
+        defaultShowSuppressed: true,
+        undoToast: {
+          resourceId: "i-shared",
+          resourceType: "Idle EC2",
+          action: "Snoozed",
+          durationDays: 30,
+        },
+        onUndoToast,
+      }),
+    );
+
+    const nodes = collectNodesWithAncestors(tree);
+    for (const { element, ancestors } of nodes) {
+      if (isInteractiveElement(element)) {
+        const interactiveAncestor = ancestors.find(isInteractiveElement);
+        expect(interactiveAncestor).toBeUndefined();
+      }
+    }
+
+    // Active table shows Scaling Candidate (EC2) with a Snooze button, and hides Idle EC2
+    expect(html).toContain("Scaling Candidate (EC2)");
+    expect(html).toContain("Snooze finding for i-shared");
+    // Show Suppressed section displays Idle EC2 with reason and Restore button
+    expect(html).toContain("Suppressed Findings (1)");
+    expect(html).toContain("Maintenance window");
+    expect(html).toContain("Restore Idle EC2 on i-shared");
+    // Undo toast renders with Undo button
+    expect(html).toContain("Snoozed i-shared (Idle EC2) for 30d.");
+    expect(html).toContain(">Undo<");
+  });
 });

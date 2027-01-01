@@ -282,6 +282,28 @@ export interface ActionLog {
   role_arn?: string | null;
 }
 
+/** Active suppression computed from the latest ActionLog entry per (user, connection, resource_id, resource_type). */
+export interface SuppressionRecord {
+  id?: string;
+  resource_id: string;
+  resource_type: string;
+  action: "Dismissed" | "Snoozed";
+  reason?: string | null;
+  expires_at?: string | null;
+  timestamp?: string | null;
+  connection_id?: number | null;
+}
+
+/** Post-action toast payload allowing immediate one-click Undo of a dismiss or snooze. */
+export interface UndoToastState {
+  resourceId: string;
+  resourceType: string;
+  action: "Dismissed" | "Snoozed";
+  durationDays?: 7 | 30 | 90;
+  expiresAt?: string | null;
+  reason?: string | null;
+}
+
 /** Infrastructure scan log entry returned by `GET /api/logs/infrastructure`. */
 export interface InfrastructureLogItem {
   scan_id: string;

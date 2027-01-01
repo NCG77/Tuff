@@ -10,12 +10,16 @@ interface DriftDrawerProps {
   isOpen: boolean;
   onClose: () => void;
   driftSummary: ScanDriftSummary | null;
+  connectionId?: number | null;
   onItemSnoozed?: (payload: {
+    logId?: string;
     resourceId: string;
     resourceType: string;
-    action: string;
+    action: "Snoozed" | "Dismissed";
     reason?: string;
-    expiresAt: string;
+    expiresAt?: string | null;
+    timestamp?: string;
+    connectionId?: number | null;
   }) => void;
 }
 
@@ -54,6 +58,7 @@ export default function DriftDrawer({
   isOpen,
   onClose,
   driftSummary,
+  connectionId,
   onItemSnoozed,
 }: DriftDrawerProps) {
   const { user } = useAuth();
@@ -108,6 +113,7 @@ export default function DriftDrawer({
           resource_id: resourceId,
           resource_type: resourceType,
           action: mode,
+          connection_id: connectionId ?? undefined,
           reason: trimmedReason || undefined,
           expires_at: mode === "Snoozed" ? expiresAt : undefined,
         }),
@@ -117,6 +123,7 @@ export default function DriftDrawer({
         return;
       }
 
+      const data = await res.json().catch(() => ({}));
       setHandledKeys((prev) => new Set(prev).add(key));
       setActiveKey(null);
       setReason("");
@@ -126,11 +133,14 @@ export default function DriftDrawer({
           : `Dismissed ${resourceId}.`,
       );
       onItemSnoozed?.({
+        logId: typeof data?.log_id === "string" ? data.log_id : undefined,
         resourceId,
         resourceType,
         action: mode,
         reason: trimmedReason || undefined,
-        expiresAt,
+        expiresAt: mode === "Snoozed" ? (data?.expires_at ?? expiresAt) : null,
+        timestamp: typeof data?.timestamp === "string" ? data.timestamp : new Date().toISOString(),
+        connectionId: typeof data?.connection_id === "number" ? data.connection_id : (connectionId ?? null),
       });
     } catch {
       setError(networkErrorMessage());
