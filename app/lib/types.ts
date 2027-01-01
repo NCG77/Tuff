@@ -129,23 +129,28 @@ export interface RemediationJob {
 
 /** Per-account rollup item returned by `GET /api/portfolio/summary` (Agency tier). */
 export interface PortfolioAccountSummary {
-  connection_id?: number | string;
+  connection_id: number;
   account_alias?: string | null;
-  role_arn?: string;
-  region?: string;
-  findings_count?: number;
-  monthly_waste?: number;
-  security_drift_count?: number;
-  last_scan_at?: string | null;
-  last_scan_status?: string | null;
+  role_arn: string;
+  region: string;
+  is_default?: boolean;
+  latest_scan_id?: string | null;
+  latest_scan_at?: string | null;
+  latest_status?: string | null;
+  findings_count: number;
+  monthly_cost: number;
+  monthly_savings: number;
+  critical_count: number;
 }
 
 /** Cross-account portfolio summary returned by `GET /api/portfolio/summary` (Agency tier). */
 export interface PortfolioSummary {
-  accounts_count: number;
+  status?: string;
+  total_accounts: number;
   total_findings: number;
-  total_monthly_waste: number;
-  total_security_drift: number;
+  total_monthly_cost: number;
+  total_monthly_savings: number;
+  critical_findings: number;
   accounts: PortfolioAccountSummary[];
 }
 

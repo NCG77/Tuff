@@ -3312,3 +3312,273 @@
     text-align: center;
   }
 }
+
+/* Top-bar AWS Account Switcher */
+.accountSwitcher {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.connectAwsTopbarBtn,
+.accountSwitcherTrigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 13px;
+  min-height: 38px;
+  border-radius: 9999px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  font-family: "Jost", sans-serif;
+  box-shadow: var(--shadow-sm);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+  max-width: 280px;
+}
+
+.connectAwsTopbarBtn:hover,
+.accountSwitcherTrigger:hover {
+  border-color: var(--accent-strong);
+  background: var(--bg-surface-elevated);
+}
+
+.connectAwsTopbarBtn:focus-visible,
+.accountSwitcherTrigger:focus-visible {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: 2px;
+}
+
+.accountSwitcherTrigger:disabled {
+  opacity: 0.7;
+  cursor: wait;
+}
+
+.accountSwitcherIcon {
+  color: var(--accent-strong);
+  flex-shrink: 0;
+}
+
+.accountSwitcherLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 150px;
+}
+
+.accountSwitcherRegion {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+  padding: 2px 7px;
+  border-radius: 10px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.accountSwitcherChevron {
+  color: var(--text-muted);
+  flex-shrink: 0;
+  transition: transform 0.15s ease;
+}
+
+.accountSwitcherChevronOpen {
+  transform: rotate(180deg);
+}
+
+.accountSwitcherMenu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 290px;
+  max-width: 360px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: 10px;
+  box-shadow: var(--shadow-lg, 0 12px 28px rgba(0, 0, 0, 0.22));
+  padding: 6px;
+  z-index: 60;
+}
+
+.accountSwitcherHeader {
+  padding: 6px 10px 4px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.accountSwitcherList {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.accountSwitcherItem {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.accountSwitcherItem:hover {
+  background: var(--bg-subtle);
+}
+
+.accountSwitcherItem:focus-visible {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: -2px;
+}
+
+.accountSwitcherItemActive {
+  background: var(--success-bg);
+  border-color: var(--success-border);
+}
+
+.accountSwitcherItemMeta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.accountSwitcherItemName {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.accountSwitcherItemSub {
+  font-size: 11px;
+  font-family: var(--font-geist-mono), monospace;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.accountSwitcherActiveMark {
+  color: var(--success);
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.accountSwitcherDivider {
+  height: 1px;
+  background: var(--border-subtle);
+  margin: 6px 4px;
+}
+
+.accountSwitcherAddBtn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--accent-strong);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+
+.accountSwitcherAddBtn:hover {
+  background: var(--bg-subtle);
+}
+
+.accountSwitcherAddBtn:focus-visible {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: -2px;
+}
+
+/* Agency Portfolio Per-Account Table */
+.portfolioTableWrap {
+  width: 100%;
+  overflow-x: auto;
+  margin-top: 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+}
+
+.portfolioTable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.portfolioTable th {
+  text-align: left;
+  padding: 8px 10px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--text-muted);
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  white-space: nowrap;
+}
+
+.portfolioTable td {
+  padding: 9px 10px;
+  color: var(--text-primary);
+  border-bottom: 1px solid var(--border-subtle);
+  vertical-align: middle;
+}
+
+.portfolioTable tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.portfolioTableRowActive {
+  background: var(--success-bg);
+}
+
+.portfolioAccountCell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 140px;
+}
+
+.portfolioAccountName {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.portfolioAccountArn {
+  font-size: 11px;
+  font-family: var(--font-geist-mono), monospace;
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+.portfolioCriticalCount {
+  font-weight: 700;
+  color: var(--danger, #dc2626);
+}
+
