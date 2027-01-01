@@ -60,6 +60,7 @@ import {
   setPreferredRegion,
 } from "@/app/lib/credentials";
 import { formatCurrency, sumSavings } from "@/app/lib/format";
+import { getDemoAccountSnapshot } from "@/app/lib/demoData";
 import {
   clearDashboardCache,
   readDashboardCache,
@@ -287,6 +288,22 @@ export default function MainPage() {
   const [driftSummary, setDriftSummary] = useState<ScanDriftSummary | null>(null);
   const [isPricingModalOpen, setIsPricingModalOpen] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+  const [isDemoMode, setIsDemoMode] = useState(false);
+  const [demoBannerDismissed, setDemoBannerDismissed] = useState(false);
+  const isDemoModeRef = useRef(false);
+  const realStateRef = useRef<{
+    findings: Finding[];
+    driftSummary: ScanDriftSummary | null;
+    alertConfigs: AlertConfig[];
+    triggeredAlerts: TriggeredAlert[];
+    approved: Set<string>;
+    dismissed: Set<string>;
+    selectedFinding: Finding | null;
+  } | null>(null);
+
+  useEffect(() => {
+    isDemoModeRef.current = isDemoMode;
+  }, [isDemoMode]);
 
   const [alertConfigs, setAlertConfigs] = useState<AlertConfig[]>([]);
   const [triggeredAlerts, setTriggeredAlerts] = useState<TriggeredAlert[]>([]);
@@ -694,7 +711,13 @@ export default function MainPage() {
         if (cancelled) return;
         const restored = normalizePersistedFindings(detailData?.scan?.findings);
         if (restored.length > 0) {
-          setFindings((prev) => (prev.length > 0 ? prev : restored));
+          if (isDemoModeRef.current && realStateRef.current) {
+            if (realStateRef.current.findings.length === 0) {
+              realStateRef.current = { ...realStateRef.current, findings: restored };
+            }
+          } else {
+            setFindings((prev) => (prev.length > 0 ? prev : restored));
+          }
         }
         setLatestScanLoadedFor(uid);
       } catch (err) {
@@ -729,7 +752,7 @@ export default function MainPage() {
   }, []);
 
   useEffect(() => {
-    if (alertConfigs.length === 0 || findings.length === 0) {
+    if (isDemoMode || alertConfigs.length === 0 || findings.length === 0) {
       return;
     }
 
@@ -772,12 +795,12 @@ export default function MainPage() {
       findings,
       dismissedList: Array.from(dismissedRef.current),
     });
-  }, [findings, alertConfigs]);
+  }, [isDemoMode, findings, alertConfigs]);
 
   // Server-side alert evaluation runs only after a fresh live scan (scanSeq > 0)
   // or when the user adds a new alert rule while viewing findings (alertRuleSeq > 0).
   useEffect(() => {
-    if (!user || alertConfigs.length === 0 || findings.length === 0) return;
+    if (isDemoMode || !user || alertConfigs.length === 0 || findings.length === 0) return;
     if (entitlements?.alerts === false) return;
     if (scanSeq === 0 && alertRuleSeq === 0) return;
 
@@ -805,7 +828,7 @@ export default function MainPage() {
       }
     };
     void evaluateOnServer();
-  }, [user, scanSeq, alertRuleSeq, findings, alertConfigs, entitlements?.alerts, authHeaders]);
+  }, [isDemoMode, user, scanSeq, alertRuleSeq, findings, alertConfigs, entitlements?.alerts, authHeaders]);
 
   useEffect(() => {
     if (!notice) return;
@@ -848,8 +871,61 @@ export default function MainPage() {
     };
   }, [user, driftVersion, entitlements?.drift_history]);
 
+  const handleEnterDemoMode = useCallback(() => {
+    if (!isDemoModeRef.current) {
+      realStateRef.current = {
+        findings,
+        driftSummary,
+        alertConfigs,
+        triggeredAlerts,
+        approved: new Set(approved),
+        dismissed: new Set(dismissed),
+        selectedFinding,
+      };
+    }
+    const demo = getDemoAccountSnapshot();
+    isDemoModeRef.current = true;
+    setIsDemoMode(true);
+    setDemoBannerDismissed(false);
+    setFindings(demo.findings);
+    setDriftSummary(demo.driftSummary);
+    setAlertConfigs(demo.alertConfigs);
+    setTriggeredAlerts(demo.triggeredAlerts);
+    setPendingAlerts([]);
+    setApproved(new Set());
+    setDismissed(new Set());
+    setSelectedFinding(null);
+    setShowAwsForm(false);
+    setError(null);
+    setNotice("Demo Mode active — exploring sample AWS findings (read-only, 0 AI credits used).");
+  }, [findings, driftSummary, alertConfigs, triggeredAlerts, approved, dismissed, selectedFinding]);
+
+  const handleExitDemoMode = useCallback(() => {
+    const saved = realStateRef.current;
+    realStateRef.current = null;
+    isDemoModeRef.current = false;
+    setIsDemoMode(false);
+    setDemoBannerDismissed(false);
+    setFindings(saved?.findings ?? []);
+    setDriftSummary(saved?.driftSummary ?? null);
+    setAlertConfigs(saved?.alertConfigs ?? []);
+    setTriggeredAlerts(saved?.triggeredAlerts ?? []);
+    setPendingAlerts([]);
+    setApproved(saved?.approved ? new Set(saved.approved) : new Set());
+    setDismissed(saved?.dismissed ? new Set(saved.dismissed) : new Set());
+    setSelectedFinding(saved?.selectedFinding ?? null);
+    setError(null);
+    setNotice("Exited Demo Mode and restored your account view.");
+  }, []);
+
   const handleConnectionChange = useCallback(
     (nextCount?: number) => {
+      if (isDemoModeRef.current) {
+        realStateRef.current = null;
+        isDemoModeRef.current = false;
+        setIsDemoMode(false);
+        setDemoBannerDismissed(false);
+      }
       setDriftSummary(null);
       setDriftVersion((version) => version + 1);
       setFindings([]);
@@ -873,6 +949,15 @@ export default function MainPage() {
 
   const handleScanSuccess = useCallback(
     (liveData: Finding[], meta?: { region: string; roleArn?: string; useAi?: boolean }) => {
+      if (isDemoModeRef.current) {
+        const saved = realStateRef.current;
+        realStateRef.current = null;
+        isDemoModeRef.current = false;
+        setIsDemoMode(false);
+        setDemoBannerDismissed(false);
+        setAlertConfigs(saved?.alertConfigs ?? []);
+        setTriggeredAlerts(saved?.triggeredAlerts ?? []);
+      }
       setFindings(liveData);
       setScanSeq((prev) => prev + 1);
       if (meta?.region) setPreferredRegion(meta.region);
@@ -978,6 +1063,10 @@ export default function MainPage() {
     confirmationToken?: string,
     confirmResourceId?: string,
   ) => {
+    if (isDemoMode) {
+      setError("Demo Mode is read-only. Connect a real AWS account to run remediations.");
+      return;
+    }
     const targetFinding = findings.find((f) => f.uid === uid);
     if (!targetFinding) return;
 
@@ -1251,6 +1340,10 @@ export default function MainPage() {
   };
 
   const handleAddAlert = async (alertData: Omit<AlertConfig, "id">) => {
+    if (isDemoMode) {
+      setError("Demo Mode is read-only. Connect a real AWS account to create alert rules.");
+      return;
+    }
     const headers = await authHeaders();
     if (!headers) {
       setError("Your session expired. Please sign in again.");
@@ -1292,6 +1385,10 @@ export default function MainPage() {
   };
 
   const handleRemoveAlert = async (alertId: string) => {
+    if (isDemoMode) {
+      setError("Demo Mode is read-only. Connect a real AWS account to manage alert rules.");
+      return;
+    }
     const previous = alertConfigs;
     setAlertConfigs((prev) => prev.filter((a) => a.id !== alertId));
 
@@ -1316,6 +1413,10 @@ export default function MainPage() {
   };
 
   const handleDismissWithHistory = async (uid: string, finding: Finding) => {
+    if (isDemoMode) {
+      setError("Demo Mode is read-only. Dismissals are not persisted in Demo Mode.");
+      return;
+    }
     setDismissed((prev) => new Set(prev).add(uid));
     setSelectedFinding((prev) => (prev?.uid === uid ? null : prev));
 
@@ -1393,6 +1494,8 @@ export default function MainPage() {
   ];
 
   const showStats = activeTab === "all" || activeTab === "security";
+  const hasAwsConnection =
+    awsAccountsCount > 0 || Boolean(loadAwsConnection(user.uid)?.roleArn || getDevSessionKeys());
 
   return (
     <div className={styles.dashboardLayout}>
@@ -1530,6 +1633,16 @@ export default function MainPage() {
             <h1>{TAB_TITLES[activeTab]}</h1>
           </div>
           <div className={styles.topbarRight}>
+            {isDemoMode && demoBannerDismissed && (
+              <button
+                type="button"
+                onClick={handleExitDemoMode}
+                className={styles.demoBannerPill}
+                title="Exit Demo Mode and restore your account view"
+              >
+                Demo Mode · Exit ✕
+              </button>
+            )}
             <div className={styles.topbarPlanWrap}>
               <div className={styles.planBadge} title="AI explanations remaining this UTC month">
                 <div
@@ -1553,6 +1666,42 @@ export default function MainPage() {
         </header>
 
         <main id="main-content" tabIndex={-1} className={styles.mainContent}>
+
+        {isDemoMode && !demoBannerDismissed && (
+          <div className={styles.demoBanner} role="region" aria-label="Demo Mode active">
+            <div className={styles.demoBannerCopy}>
+              <span className={styles.demoBadge}>DEMO MODE</span>
+              <span className={styles.demoBannerText}>
+                Exploring curated sample AWS findings (read-only · 0 AI credits used · no AWS
+                credentials connected).
+              </span>
+            </div>
+            <div className={styles.demoBannerActions}>
+              <button
+                type="button"
+                onClick={() => setShowAwsForm(true)}
+                className={styles.demoConnectBtn}
+              >
+                Connect Real AWS Account
+              </button>
+              <button
+                type="button"
+                onClick={handleExitDemoMode}
+                className={styles.demoExitBtn}
+              >
+                Exit Demo
+              </button>
+              <button
+                type="button"
+                onClick={() => setDemoBannerDismissed(true)}
+                aria-label="Dismiss Demo Mode banner"
+                className={styles.demoDismissBtn}
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        )}
 
         {isColdStarting && (
           <div className={styles.noticeBanner} role="status" aria-live="polite">
@@ -1609,7 +1758,7 @@ export default function MainPage() {
           />
         )}
 
-        {tier === "free" && totalSavings > 0 && (
+        {!isDemoMode && tier === "free" && totalSavings > 0 && (
           <div className={styles.upgradeNudgeBanner} role="region" aria-label="Plan upgrade suggestion">
             <p className={styles.upgradeNudgeText}>
               Tuff detected {formatCurrency(totalSavings)}/mo in cloud waste — upgrade your plan for
@@ -1679,6 +1828,7 @@ export default function MainPage() {
               onRemoveAlert={handleRemoveAlert}
               entitlements={entitlements}
               onUpgradeClick={() => setIsPricingModalOpen(true)}
+              isDemoMode={isDemoMode}
             />
           ) : (
             (activeTab !== "cost" || costTabScanned) && (
@@ -1694,12 +1844,22 @@ export default function MainPage() {
                 setActiveTab={setActiveTab}
                 onScanAgain={() => setCostTabScanned(false)}
                 onUpgradeClick={() => setIsPricingModalOpen(true)}
-                driftSummary={entitlements?.drift_history === true ? driftSummary : null}
+                driftSummary={
+                  isDemoMode
+                    ? driftSummary
+                    : entitlements?.drift_history === true
+                      ? driftSummary
+                      : null
+                }
                 entitlements={entitlements}
                 defaultAccountAlias={loadAwsConnection(user.uid)?.accountAlias}
                 dryRunArtifacts={dryRunArtifacts}
                 activeJobs={activeJobs}
                 defaultActionForFinding={defaultActionFor}
+                isDemoMode={isDemoMode}
+                hasAwsConnection={hasAwsConnection}
+                onConnectAws={() => setShowAwsForm(true)}
+                onExploreDemo={handleEnterDemoMode}
                 onDriftItemSnoozed={({ resourceId, resourceType, action, reason, expiresAt }) => {
                   setActionHistory((prev) => [
                     {

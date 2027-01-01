@@ -501,6 +501,65 @@ class TestAwsOnboardingAndConnections:
         assert "AssumeRole" not in detail
         assert "AccessDenied" not in detail
 
+    def test_aws_connection_verify_checks_sts_and_ec2_describe_regions(self, isolated_api):
+        tc = isolated_api["client"]
+        role_arn = "arn:aws:iam::123456789012:role/TuffReadOnlyAuditRole"
+
+        sts_client = MagicMock()
+        sts_client.get_caller_identity.return_value = {"Account": "123456789012"}
+        ec2_client = MagicMock()
+        ec2_client.describe_regions.return_value = {"Regions": [{"RegionName": "us-west-1"}]}
+
+        mock_engine = MagicMock()
+        mock_engine.client.side_effect = lambda svc: sts_client if svc == "sts" else ec2_client
+
+        with patch("app.AWSEngine", return_value=mock_engine) as mock_engine_cls:
+            res = tc.post(
+                "/api/aws/connection",
+                json={"role_arn": role_arn, "region": "us-west-1", "verify": True},
+            )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["status"] == "success"
+        assert body["connection"]["role_arn"] == role_arn
+        assert body["connection"]["region"] == "us-west-1"
+        assert body["verification"]["verified"] is True
+        assert body["verification"]["account_id"] == "123456789012"
+        check_names = [c["name"] for c in body["verification"]["checks"]]
+        assert check_names == ["sts:GetCallerIdentity", "ec2:DescribeRegions"]
+        assert mock_engine_cls.call_args.kwargs["region"] == "us-west-1"
+        sts_client.get_caller_identity.assert_called_once()
+        ec2_client.describe_regions.assert_called_once_with(AllRegions=False)
+
+    def test_aws_connection_verify_fails_with_actionable_error_when_ec2_probe_denied(self, isolated_api):
+        from botocore.exceptions import ClientError
+
+        tc = isolated_api["client"]
+        role_arn = "arn:aws:iam::123456789012:role/TuffReadOnlyAuditRole"
+
+        sts_client = MagicMock()
+        sts_client.get_caller_identity.return_value = {"Account": "123456789012"}
+        ec2_client = MagicMock()
+        ec2_client.describe_regions.side_effect = ClientError(
+            {"Error": {"Code": "UnauthorizedOperation", "Message": "You are not authorized to perform ec2:DescribeRegions"}},
+            "DescribeRegions",
+        )
+
+        mock_engine = MagicMock()
+        mock_engine.client.side_effect = lambda svc: sts_client if svc == "sts" else ec2_client
+
+        with patch("app.AWSEngine", return_value=mock_engine):
+            res = tc.post(
+                "/api/aws/connection",
+                json={"role_arn": role_arn, "region": "eu-west-2", "verify": True},
+            )
+        assert res.status_code == 400
+        detail = res.json()["detail"]
+        assert "ec2:DescribeRegions" in detail
+        assert "TuffReadOnlyAuditPolicy" in detail
+        # Rolled back: connection must not be persisted when read-only probe fails
+        assert tc.get("/api/aws/onboarding").json()["connections"] == []
+
     def test_aws_onboarding_hides_placeholder_account_and_broken_quick_create_url(self, isolated_api):
         tc = isolated_api["client"]
 

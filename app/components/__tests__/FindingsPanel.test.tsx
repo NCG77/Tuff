@@ -278,4 +278,36 @@ describe("FindingsPanel row accessibility and keyboard behavior", () => {
     expect(onSelectFinding).toHaveBeenNthCalledWith(3, infoFinding);
     expect(onSelectFinding).toHaveBeenNthCalledWith(4, manualFinding);
   });
+
+  it("renders the guided onboarding card with Connect AWS Account and Explore Demo Account when empty and unconnected", () => {
+    const onConnectAws = vi.fn();
+    const onExploreDemo = vi.fn();
+    const { html } = captureFindingsPanelTree(
+      baseProps({
+        findings: [],
+        hasAwsConnection: false,
+        onConnectAws,
+        onExploreDemo,
+      }),
+    );
+
+    expect(html).toContain("Connect AWS Account");
+    expect(html).toContain("Explore Demo Account");
+    expect(html).not.toContain("No scan results yet. Connect an AWS account and run a scan");
+  });
+
+  it("disables remediation and dismissal controls and renders read-only notice in Demo Mode", () => {
+    const finding = makeFinding();
+    const { html } = captureFindingsPanelTree(
+      baseProps({
+        findings: [finding],
+        selectedFinding: finding,
+        isDemoMode: true,
+      }),
+    );
+
+    expect(html).toContain("Read-Only Demo Mode");
+    expect(html).toContain("Demo Mode is read-only.");
+    expect(html).toContain("Read-only in Demo");
+  });
 });
