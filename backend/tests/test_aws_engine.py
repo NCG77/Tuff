@@ -3,6 +3,8 @@
 import json
 import os
 import sys
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
@@ -16,6 +18,7 @@ if _BACKEND_DIR not in sys.path:
 
 from aws_engine import (
     AWSEngine,
+    MAX_PARALLEL_S3_BUCKETS,
     SCANNER_GROUPS,
     SENSITIVE_PUBLIC_PORTS,
     build_terraform_onboarding_module,
@@ -379,6 +382,16 @@ class TestScanFunctions:
         assert findings[0]["resource_id"] == "public-bucket-test"
         assert findings[0]["issue"] == "Public Access Block Disabled"
         assert findings[0]["severity"] == "critical"
+
+    def test_scan_public_s3_empty_bucket_list(self, mock_engine):
+        mock_s3 = MagicMock()
+        mock_s3.list_buckets.return_value = {"Buckets": []}
+        mock_engine.client = MagicMock(return_value=mock_s3)
+
+        assert mock_engine.scan_public_s3() == []
+        assert mock_engine.scan_s3_hardening() == []
+        mock_engine.client.assert_called_once_with("s3")
+        mock_s3.list_buckets.assert_called_once()
 
     def test_scan_rds_idle(self, mock_engine):
         mock_rds = MagicMock()
@@ -2040,6 +2053,191 @@ class TestHardenedScannersAndEscaping:
         }
         # _deduplicate preserves all distinct hardening findings on the same bucket
         assert len(AWSEngine._deduplicate(findings)) == 4
+
+    def test_s3_scans_share_client_inventory_and_regions_with_deterministic_order(self, mock_engine):
+        mock_s3 = MagicMock()
+        bucket_names = ["exposed-a", "private-b", "denied-c", "exposed-d"]
+        mock_s3.list_buckets.return_value = {
+            "Buckets": [{"Name": name} for name in bucket_names]
+        }
+        regions = {
+            "exposed-a": "us-west-2",
+            "private-b": "ap-south-1",
+            "denied-c": "eu-west-1",
+            "exposed-d": None,  # us-east-1 returns null LocationConstraint
+        }
+        location_calls = []
+        location_lock = threading.Lock()
+
+        def get_location(Bucket):
+            with location_lock:
+                location_calls.append(Bucket)
+            return {"LocationConstraint": regions[Bucket]}
+
+        def get_pab(Bucket):
+            # Reverse sleep delays to verify output still matches list_buckets order.
+            if Bucket == "exposed-a":
+                time.sleep(0.03)
+                raise ClientError(
+                    {"Error": {"Code": "NoSuchPublicAccessBlockConfiguration", "Message": "None"}},
+                    "GetPublicAccessBlock",
+                )
+            if Bucket == "private-b":
+                return {
+                    "PublicAccessBlockConfiguration": {
+                        "BlockPublicAcls": True,
+                        "IgnorePublicAcls": True,
+                        "BlockPublicPolicy": True,
+                        "RestrictPublicBuckets": True,
+                    }
+                }
+            if Bucket == "denied-c":
+                raise ClientError(
+                    {"Error": {"Code": "AccessDenied", "Message": "Denied"}},
+                    "GetPublicAccessBlock",
+                )
+            return {
+                "PublicAccessBlockConfiguration": {
+                    "BlockPublicAcls": False,
+                    "IgnorePublicAcls": True,
+                    "BlockPublicPolicy": True,
+                    "RestrictPublicBuckets": True,
+                }
+            }
+
+        def get_policy(Bucket):
+            if Bucket == "denied-c":
+                raise ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "GetBucketPolicy")
+            raise ClientError({"Error": {"Code": "NoSuchBucketPolicy", "Message": "None"}}, "GetBucketPolicy")
+
+        def get_encryption(Bucket):
+            if Bucket == "denied-c":
+                raise ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "GetBucketEncryption")
+            return {"ServerSideEncryptionConfiguration": {"Rules": []}}
+
+        def get_versioning(Bucket):
+            if Bucket == "denied-c":
+                raise ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "GetBucketVersioning")
+            if Bucket == "exposed-a":
+                time.sleep(0.03)
+            return {}
+
+        def get_lifecycle(Bucket):
+            if Bucket == "denied-c":
+                raise ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "GetBucketLifecycleConfiguration")
+            return {
+                "Rules": [{
+                    "ID": "abort-mpu",
+                    "Status": "Enabled",
+                    "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 7},
+                }]
+            }
+
+        mock_s3.get_bucket_location.side_effect = get_location
+        mock_s3.get_public_access_block.side_effect = get_pab
+        mock_s3.get_bucket_policy.side_effect = get_policy
+        mock_s3.get_bucket_encryption.side_effect = get_encryption
+        mock_s3.get_bucket_versioning.side_effect = get_versioning
+        mock_s3.get_bucket_lifecycle_configuration.side_effect = get_lifecycle
+        mock_engine.client = MagicMock(return_value=mock_s3)
+
+        public_findings = mock_engine.scan_public_s3()
+        hardening_findings = mock_engine.scan_s3_hardening()
+
+        # Shared client & bucket inventory
+        mock_engine.client.assert_called_once_with("s3")
+        mock_s3.list_buckets.assert_called_once()
+
+        # Exposed buckets resolve location once during scan_public_s3 and reuse it in scan_s3_hardening.
+        assert sorted(location_calls) == sorted(bucket_names)
+        assert len(location_calls) == len(bucket_names)
+
+        # Deterministic ordering matching list_buckets
+        assert [f["resource_id"] for f in public_findings] == ["exposed-a", "exposed-d"]
+        assert [f["region"] for f in public_findings] == ["us-west-2", "us-east-1"]
+        assert [f["resource_id"] for f in hardening_findings] == ["exposed-a", "private-b", "exposed-d"]
+        assert [f["region"] for f in hardening_findings] == ["us-west-2", "ap-south-1", "us-east-1"]
+
+    def test_s3_caches_do_not_cache_failures(self, mock_engine):
+        mock_s3 = MagicMock()
+        mock_s3.list_buckets.side_effect = [
+            ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "ListBuckets"),
+            {"Buckets": [{"Name": "retry-bucket"}]},
+        ]
+        mock_s3.get_public_access_block.side_effect = ClientError(
+            {"Error": {"Code": "NoSuchPublicAccessBlockConfiguration", "Message": "None"}},
+            "GetPublicAccessBlock",
+        )
+        mock_s3.get_bucket_location.side_effect = [
+            ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "GetBucketLocation"),
+            {"LocationConstraint": "eu-west-1"},
+        ]
+        mock_s3.get_bucket_policy.side_effect = ClientError(
+            {"Error": {"Code": "NoSuchBucketPolicy", "Message": "None"}}, "GetBucketPolicy"
+        )
+        mock_s3.get_bucket_encryption.return_value = {"ServerSideEncryptionConfiguration": {"Rules": []}}
+        mock_s3.get_bucket_versioning.return_value = {}
+        mock_s3.get_bucket_lifecycle_configuration.return_value = {
+            "Rules": [{"Status": "Enabled", "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 7}}]
+        }
+        mock_engine.client = MagicMock(return_value=mock_s3)
+
+        with pytest.raises(ClientError):
+            mock_engine.scan_public_s3()
+
+        # Failed list_buckets was not cached; retry succeeds.
+        public_findings = mock_engine.scan_public_s3()
+        assert len(public_findings) == 1
+        assert public_findings[0]["region"] == "global"
+
+        # Failed get_bucket_location was not cached; scan_s3_hardening resolves the real region.
+        hardening_findings = mock_engine.scan_s3_hardening()
+        assert len(hardening_findings) == 1
+        assert hardening_findings[0]["region"] == "eu-west-1"
+        assert mock_s3.list_buckets.call_count == 2
+        assert mock_s3.get_bucket_location.call_count == 2
+
+    def test_s3_scans_execute_per_bucket_checks_in_bounded_parallel(self, mock_engine):
+        bucket_count = 12
+        delay_sec = 0.03
+        bucket_names = [f"bucket-{i:02d}" for i in range(bucket_count)]
+
+        mock_s3 = MagicMock()
+        mock_s3.list_buckets.return_value = {
+            "Buckets": [{"Name": name} for name in bucket_names]
+        }
+        mock_s3.get_bucket_location.return_value = {"LocationConstraint": "us-east-1"}
+
+        state_lock = threading.Lock()
+        active = 0
+        peak_active = 0
+
+        def slow_pab(Bucket):
+            nonlocal active, peak_active
+            with state_lock:
+                active += 1
+                peak_active = max(peak_active, active)
+            try:
+                time.sleep(delay_sec)
+            finally:
+                with state_lock:
+                    active -= 1
+            raise ClientError(
+                {"Error": {"Code": "NoSuchPublicAccessBlockConfiguration", "Message": "None"}},
+                "GetPublicAccessBlock",
+            )
+
+        mock_s3.get_public_access_block.side_effect = slow_pab
+        mock_engine.client = MagicMock(return_value=mock_s3)
+
+        started = time.monotonic()
+        findings = mock_engine.scan_public_s3()
+        elapsed = time.monotonic() - started
+
+        assert [f["resource_id"] for f in findings] == bucket_names
+        assert 2 <= peak_active <= MAX_PARALLEL_S3_BUCKETS
+        # Sequential execution would take at least 12 * 0.03s = 0.36s.
+        assert elapsed < (bucket_count * delay_sec) * 0.7
 
     def test_execute_full_scan_services_filter(self, mock_engine):
         assert "ec2" in SCANNER_GROUPS and "s3" in SCANNER_GROUPS
