@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useState } from "react";
 import styles from "@/app/src/main_page/page.module.css";
 import CheckboxGroup from "@/app/components/CheckboxGroup";
 import FormField from "@/app/components/FormField";
+import DataTable from "@/app/components/DataTable";
 import { useAuth } from "@/app/context/AuthContext";
 import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
 import { formatTimestamp } from "@/app/lib/format";
@@ -841,31 +842,50 @@ export default function AlertsPanel({
         )}
 
         <div className={styles.alertConfigList}>
-          {alertConfigs.length === 0 ? (
-            <div className={styles.emptyState}>
-              No alerts configured yet. Create one to get started.
-            </div>
-          ) : (
-            <>
-              <div className={styles.alertConfigHeader}>
-                <span className={styles.configCol}>Resource Type</span>
-                <span className={styles.configCol}>Metric</span>
-                <span className={styles.configCol}>Condition</span>
-                <span className={styles.configCol}>Threshold</span>
-                <span className={styles.configCol}>Action</span>
+          <DataTable
+            caption="Configured alerts"
+            rows={alertConfigs}
+            getRowKey={(config) => config.id}
+            emptyState={
+              <div className={styles.emptyState}>
+                No alerts configured yet. Create one to get started.
               </div>
-              {alertConfigs.map((config) => (
-                <div key={config.id} className={styles.alertConfigRow}>
-                  <span className={styles.configCell} data-label="Resource">
-                    {config.resourceType}
-                  </span>
-                  <span className={styles.configCell} data-label="Metric">
-                    {METRIC_LABELS[config.metric] ?? config.metric}
-                  </span>
-                  <span className={styles.configCell} data-label="Condition">
-                    {config.thresholdType}
-                  </span>
-                  <span className={styles.configCell} data-label="Threshold">{config.threshold}</span>
+            }
+            classNames={{
+              region: styles.tableRegion,
+              table: `${styles.dataTable} ${styles.alertConfigTable}`,
+              thead: styles.tableHead,
+              th: styles.configCol,
+              row: styles.alertConfigRow,
+              cell: styles.configCell,
+            }}
+            columns={[
+              {
+                id: "resource-type",
+                header: "Resource Type",
+                isRowHeader: true,
+                renderCell: (config) => config.resourceType,
+              },
+              {
+                id: "metric",
+                header: "Metric",
+                renderCell: (config) => METRIC_LABELS[config.metric] ?? config.metric,
+              },
+              {
+                id: "condition",
+                header: "Condition",
+                renderCell: (config) => config.thresholdType,
+              },
+              {
+                id: "threshold",
+                header: "Threshold",
+                renderCell: (config) => config.threshold,
+              },
+              {
+                id: "action",
+                header: "Action",
+                align: "right",
+                renderCell: (config) => (
                   <button
                     type="button"
                     className={styles.removeAlertBtn}
@@ -874,10 +894,10 @@ export default function AlertsPanel({
                   >
                     Remove
                   </button>
-                </div>
-              ))}
-            </>
-          )}
+                ),
+              },
+            ]}
+          />
         </div>
       </div>
 
@@ -889,51 +909,68 @@ export default function AlertsPanel({
           )}
         </div>
 
-        {triggeredAlerts.length === 0 ? (
-          <div className={styles.emptyState}>
-            No alerts triggered. All resources within configured thresholds.
-          </div>
-        ) : (
-          <>
-            <div className={styles.alertHistoryHeader}>
-              <span className={styles.historyCol}>Timestamp</span>
-              <span className={styles.historyCol}>Resource ID</span>
-              <span className={styles.historyCol}>Type</span>
-              <span className={styles.historyCol}>Metric</span>
-              <span className={styles.historyCol}>Value</span>
-              <span className={styles.historyCol}>Threshold</span>
-              <span className={styles.historyCol}>Condition</span>
+        <DataTable
+          caption="Triggered alerts"
+          rows={orderedAlerts}
+          getRowKey={(alert) => `${alert.configId}-${alert.resourceId}-${alert.timestamp}`}
+          stickyHeader
+          emptyState={
+            <div className={styles.emptyState}>
+              No alerts triggered. All resources within configured thresholds.
             </div>
-            <div
-              className={styles.alertHistoryContainer}
-              style={{ overflowY: "auto", maxHeight: "400px" }}
-            >
-              {orderedAlerts.map((alert) => (
-                <div
-                  key={`${alert.configId}-${alert.resourceId}-${alert.timestamp}`}
-                  className={styles.alertHistoryRow}
-                >
-                  <span className={styles.historyCell} data-label="Timestamp">{formatTimestamp(alert.timestamp)}</span>
-                  <span className={styles.historyCell} data-label="Resource ID">{alert.resourceId}</span>
-                  <span className={styles.historyCell} data-label="Type">{alert.resourceType}</span>
-                  <span className={styles.historyCell} data-label="Metric">
-                    {METRIC_LABELS[alert.metric] ?? alert.metric}
-                  </span>
-                  <span className={styles.historyCell} data-label="Value">
-                    {Number.isFinite(alert.value) ? Number(alert.value).toFixed(2) : "—"}
-                  </span>
-                  <span className={styles.historyCell} data-label="Threshold">{alert.threshold}</span>
-                  <span
-                    className={`${styles.historyCell} ${styles[`alertCondition${alert.condition}`]}`}
-                    data-label="Condition"
-                  >
-                    {alert.condition}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </>
-        )}
+          }
+          classNames={{
+            region: `${styles.tableRegion} ${styles.alertHistoryContainer}`,
+            table: `${styles.dataTable} ${styles.alertHistoryTable}`,
+            thead: styles.tableHead,
+            th: styles.historyCol,
+            row: styles.alertHistoryRow,
+            cell: styles.historyCell,
+          }}
+          columns={[
+            {
+              id: "timestamp",
+              header: "Timestamp",
+              renderCell: (alert) => formatTimestamp(alert.timestamp),
+            },
+            {
+              id: "resource-id",
+              header: "Resource ID",
+              isRowHeader: true,
+              renderCell: (alert) => alert.resourceId,
+            },
+            {
+              id: "type",
+              header: "Type",
+              renderCell: (alert) => alert.resourceType,
+            },
+            {
+              id: "metric",
+              header: "Metric",
+              renderCell: (alert) => METRIC_LABELS[alert.metric] ?? alert.metric,
+            },
+            {
+              id: "value",
+              header: "Value",
+              renderCell: (alert) =>
+                Number.isFinite(alert.value) ? Number(alert.value).toFixed(2) : "—",
+            },
+            {
+              id: "threshold",
+              header: "Threshold",
+              renderCell: (alert) => alert.threshold,
+            },
+            {
+              id: "condition",
+              header: "Condition",
+              renderCell: (alert) => (
+                <span className={styles[`alertCondition${alert.condition}`]}>
+                  {alert.condition}
+                </span>
+              ),
+            },
+          ]}
+        />
       </div>
     </>
   );

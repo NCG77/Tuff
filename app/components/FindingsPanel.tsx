@@ -7,6 +7,7 @@ import { getAccessibleTabId } from "@/app/components/AccessibleTabs";
 import TabFilters from "@/app/components/TabFilters";
 import AccessibleDialog from "@/app/components/AccessibleDialog";
 import { useFocusTrap } from "@/app/components/useFocusTrap";
+import DataTable from "@/app/components/DataTable";
 
 const CodeDrawer = dynamic(() => import("@/app/components/CodeDrawer"), {
   ssr: false,
@@ -793,48 +794,91 @@ export default function FindingsPanel({
         role="tabpanel"
         id={findingsPanelId}
         aria-labelledby={getAccessibleTabId(filterTabsId, effectiveTableFilter)}
+        ref={findingsListRef}
+        tabIndex={-1}
       >
-      <div className={styles.queueCols}>
-        <span className={styles.colLabel}>Resource ID</span>
-        <span className={styles.colLabel}>Type</span>
-        <span className={styles.colLabel}>Region</span>
-        <span className={styles.colLabel}>Cost</span>
-        <span className={styles.colLabel}>Savings</span>
-        <span className={styles.colLabel}>CPU</span>
-        <span className={styles.colLabel}>Action</span>
-      </div>
-
-      <div id="findings" ref={findingsListRef} tabIndex={-1} className={styles.findingsContainer}>
-        {findings.length === 0 ? (
-          <div className={styles.emptyState}>
-            No scan results yet. Connect an AWS account and run a scan to see findings here.
-          </div>
-        ) : filteredFindings.length === 0 ? (
-          <div className={styles.emptyStateFiltered}>
-            Nothing matches the current filter.
-          </div>
-        ) : (
-          filteredFindings.map((f) => (
-            <div key={f.uid} className={styles.findingRow}>
-              <div className={styles.findingIdWrapper}>
+      <DataTable
+        id="findings"
+        caption="Cloud findings queue"
+        rows={filteredFindings}
+        getRowKey={(f) => f.uid}
+        stickyHeader
+        onRowClick={(f) => handleSelectFinding(f)}
+        emptyState={
+          findings.length === 0 ? (
+            <div className={styles.emptyState}>
+              No scan results yet. Connect an AWS account and run a scan to see findings here.
+            </div>
+          ) : (
+            <div className={styles.emptyStateFiltered}>
+              Nothing matches the current filter.
+            </div>
+          )
+        }
+        classNames={{
+          region: `${styles.tableRegion} ${styles.findingsContainer}`,
+          table: `${styles.dataTable} ${styles.findingsTable}`,
+          thead: styles.tableHead,
+          th: styles.colLabel,
+          row: styles.findingRow,
+          cell: styles.tableCell,
+          rowHeader: styles.findingIdWrapper,
+        }}
+        columns={[
+          {
+            id: "resource-id",
+            header: "Resource ID",
+            isRowHeader: true,
+            renderCell: (f) => (
+              <div className={styles.findingIdCell}>
                 <button
                   type="button"
-                  className={`${styles.findingId} ${styles.findingRowTrigger}`}
+                  className={styles.findingIdBtn}
                   onClick={() => handleSelectFinding(f)}
-                  aria-label={`${f.id}, ${f.type}`}
+                  aria-label={`Inspect ${f.type} on ${f.id}`}
                   aria-expanded={selectedFinding?.uid === f.uid}
                 >
                   {f.id}
                 </button>
                 <div className={styles.findingInst}>{f.inst}</div>
               </div>
-              <div>
-                <span className={styles.badge}>{f.type}</span>
-              </div>
-              <div className={styles.findingRegion} data-label="Region">{f.region}</div>
-              <div className={styles.findingCost} data-label="Cost">{f.cur}</div>
-              <div className={styles.findingSave} data-label="Savings">{f.save}</div>
-              <div className={styles.findingCpu} data-label="CPU">{f.cpu}</div>
+            ),
+          },
+          {
+            id: "type",
+            header: "Type",
+            renderCell: (f) => <span className={styles.badge}>{f.type}</span>,
+          },
+          {
+            id: "region",
+            header: "Region",
+            className: styles.findingRegion,
+            renderCell: (f) => f.region,
+          },
+          {
+            id: "cost",
+            header: "Cost",
+            className: styles.findingCost,
+            renderCell: (f) => f.cur,
+          },
+          {
+            id: "savings",
+            header: "Savings",
+            className: styles.findingSave,
+            renderCell: (f) => f.save,
+          },
+          {
+            id: "cpu",
+            header: "CPU",
+            className: styles.findingCpu,
+            renderCell: (f) => f.cpu,
+          },
+          {
+            id: "action",
+            header: "Action",
+            align: "right",
+            onCellClick: (e) => e.stopPropagation(),
+            renderCell: (f) => (
               <div className={styles.actionButtons}>
                 {activeJobs?.[f.uid] ? (
                   <span className={styles.executingStatus}>
@@ -913,10 +957,10 @@ export default function FindingsPanel({
                   </>
                 )}
               </div>
-            </div>
-          ))
-        )}
-      </div>
+            ),
+          },
+        ]}
+      />
       </div>
 
       {selectedFinding && (

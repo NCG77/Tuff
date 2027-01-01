@@ -22,6 +22,7 @@ import {
 } from './motion';
 import AccessibleDialog from '@/app/components/AccessibleDialog';
 import { useLiveAnnouncer } from '@/app/context/LiveAnnouncerContext';
+import DataTable, { type DataTableColumn } from '@/app/components/DataTable';
 import './index.css';
 
 type Currency = 'USD' | 'INR';
@@ -156,6 +157,28 @@ function detectDefaultCurrency(): Currency {
   }
   return 'USD';
 }
+
+const MCP_VS_CLOUD_COLUMNS: DataTableColumn<(typeof MCP_VS_CLOUD)[number]>[] = [
+  {
+    id: 'capability',
+    header: 'Capability',
+    isRowHeader: true,
+    className: 'px-5 py-3.5 text-left font-semibold align-top text-[color:var(--text-primary)]',
+    renderCell: (row) => row.capability,
+  },
+  {
+    id: 'local',
+    header: 'Local MCP',
+    className: 'px-5 py-3.5 text-left align-top text-[color:var(--text-secondary)]',
+    renderCell: (row) => row.local,
+  },
+  {
+    id: 'cloud',
+    header: 'Paid Cloud',
+    className: 'px-5 py-3.5 text-left align-top text-[color:var(--accent-strong)]',
+    renderCell: (row) => row.cloud,
+  },
+];
 
 interface DemoFinding {
   id: string;
@@ -742,45 +765,71 @@ export default function LandingPage() {
             </span>
           </div>
 
-          <div className="queue-cols">
-            <span className="col-label">Resource</span>
-            <span className="col-label">Type</span>
-            <span className="col-label">Region</span>
-            <span className="col-label">Current</span>
-            <span className="col-label">Savings</span>
-            <span className="col-label">CPU avg</span>
-            <span className="col-label">Action</span>
-          </div>
-
-          <div id="findings">
-            {visibleFindings.length === 0 ? (
-              <div className="queue-empty">
-                All findings processed
-              </div>
-            ) : (
-              visibleFindings.map((f) => (
-                <div key={f.id} className="finding" id={`row-${f.id}`}>
-                  <div className="finding-primary">
+          <DataTable
+            id="findings"
+            caption="Example agent findings awaiting approval"
+            rows={visibleFindings}
+            getRowKey={(f) => f.id}
+            getRowId={(f) => `row-${f.id}`}
+            emptyState={<div className="queue-empty">All findings processed</div>}
+            classNames={{
+              region: 'queue-table-region',
+              table: 'queue-table',
+              thead: 'queue-thead',
+              th: 'col-label',
+              row: 'finding',
+              cell: 'finding-cell',
+              rowHeader: 'finding-primary',
+            }}
+            columns={[
+              {
+                id: 'resource',
+                header: 'Resource',
+                isRowHeader: true,
+                renderCell: (f) => (
+                  <>
                     <div className="finding-id">{f.id}</div>
                     <div className="finding-inst">{f.inst}</div>
-                  </div>
-                  <div className="finding-cell">
-                    <span className="badge">{f.type}</span>
-                  </div>
-                  <div className="finding-cell finding-region" data-label="Region">{f.region}</div>
-                  <div className="finding-cell finding-cost" data-label="Current">{f.cur}</div>
-                  <div className="finding-cell finding-save" data-label="Savings">↓ {f.save}</div>
-                  <div
-                    className={`finding-cell finding-cpu ${f.cpuWarn ? 'finding-cpu--warn' : ''}`}
-                    data-label="CPU avg"
-                  >
-                    {f.cpu}
-                  </div>
+                  </>
+                ),
+              },
+              {
+                id: 'type',
+                header: 'Type',
+                renderCell: (f) => <span className="badge">{f.type}</span>,
+              },
+              {
+                id: 'region',
+                header: 'Region',
+                className: 'finding-region',
+                renderCell: (f) => f.region,
+              },
+              {
+                id: 'current',
+                header: 'Current',
+                className: 'finding-cost',
+                renderCell: (f) => f.cur,
+              },
+              {
+                id: 'savings',
+                header: 'Savings',
+                className: 'finding-save',
+                renderCell: (f) => `↓ ${f.save}`,
+              },
+              {
+                id: 'cpu',
+                header: 'CPU avg',
+                cellClassName: (f) => `finding-cpu ${f.cpuWarn ? 'finding-cpu--warn' : ''}`,
+                renderCell: (f) => f.cpu,
+              },
+              {
+                id: 'action',
+                header: 'Action',
+                headerClassName: 'col-label--action',
+                renderCell: (f) => (
                   <div className="finding-actions">
                     {approved.has(f.id) ? (
-                      <span className="queued-badge">
-                        ✓ Queued
-                      </span>
+                      <span className="queued-badge">✓ Queued</span>
                     ) : (
                       <>
                         <button type="button" className="approve-btn" onClick={() => handleApprove(f.id)}>
@@ -797,10 +846,10 @@ export default function LandingPage() {
                       </>
                     )}
                   </div>
-                </div>
-              ))
-            )}
-          </div>
+                ),
+              },
+            ]}
+          />
         </section>
 
         <section
@@ -1055,31 +1104,20 @@ export default function LandingPage() {
                 Review IAM, RLS &amp; ZDR guarantees →
               </Link>
             </div>
-            <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
-              {MCP_VS_CLOUD.map((row) => (
-                <div
-                  key={row.capability}
-                  className="px-5 py-3.5 grid grid-cols-1 md:grid-cols-3 gap-1.5 md:gap-4 text-xs leading-relaxed"
-                  style={{ borderColor: 'var(--border-subtle)' }}
-                >
-                  <div className="font-semibold" style={{ color: 'var(--text-primary)' }}>
-                    {row.capability}
-                  </div>
-                  <div style={{ color: 'var(--text-secondary)' }}>
-                    <span className="font-semibold md:hidden" style={{ color: 'var(--text-muted)' }}>
-                      Local MCP:{' '}
-                    </span>
-                    {row.local}
-                  </div>
-                  <div style={{ color: 'var(--accent-strong)' }}>
-                    <span className="font-semibold md:hidden" style={{ color: 'var(--text-muted)' }}>
-                      Paid Cloud:{' '}
-                    </span>
-                    {row.cloud}
-                  </div>
-                </div>
-              ))}
-            </div>
+            <DataTable
+              caption="Free Local MCP vs Paid Cloud comparison"
+              rows={MCP_VS_CLOUD}
+              getRowKey={(row) => row.capability}
+              columns={MCP_VS_CLOUD_COLUMNS}
+              classNames={{
+                region: 'focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]',
+                table: 'w-full min-w-[580px] border-collapse text-xs leading-relaxed',
+                thead: 'border-b border-[color:var(--border-default)] bg-[color:var(--bg-subtle)]',
+                th: 'px-5 py-3 text-left text-[10px] font-bold uppercase tracking-[0.14em] text-[color:var(--text-secondary)]',
+                tbody: 'divide-y divide-[color:var(--border-subtle)]',
+                row: 'transition-colors hover:bg-[color:var(--bg-surface-hover)]',
+              }}
+            />
           </div>
         </section>
 

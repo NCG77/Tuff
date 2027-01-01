@@ -13,6 +13,7 @@ import {
   Terminal,
 } from 'lucide-react';
 import ThemeToggle from '@/app/components/ThemeToggle';
+import DataTable, { type DataTableColumn } from '@/app/components/DataTable';
 
 export const metadata: Metadata = {
   title: 'Security & Trust Pack',
@@ -178,6 +179,28 @@ const SUB_PROCESSORS: SubProcessor[] = [
     name: 'AWS (STS control plane)',
     role: 'Short-lived cross-account session issuance',
     isolation: 'sts:AssumeRole with mandatory per-tenant ExternalId and customer-managed IAM trust policy',
+  },
+];
+
+const SUB_PROCESSOR_COLUMNS: DataTableColumn<(typeof SUB_PROCESSORS)[number]>[] = [
+  {
+    id: 'sub-processor',
+    header: 'Sub-Processor',
+    isRowHeader: true,
+    className: 'p-4 sm:px-6 text-left text-sm font-semibold align-top text-[color:var(--text-primary)]',
+    renderCell: (sp) => sp.name,
+  },
+  {
+    id: 'role',
+    header: 'Role',
+    className: 'p-4 sm:px-6 text-left text-xs sm:text-sm align-top text-[color:var(--text-secondary)]',
+    renderCell: (sp) => sp.role,
+  },
+  {
+    id: 'isolation',
+    header: 'Data Isolation',
+    className: 'p-4 sm:px-6 text-left text-xs sm:text-[13px] align-top text-[color:var(--text-muted)]',
+    renderCell: (sp) => sp.isolation,
   },
 ];
 
@@ -479,25 +502,20 @@ export default function SecurityPage() {
             </span>
             </div>
 
-            <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
-              {SUB_PROCESSORS.map((sp) => (
-                <div
-                  key={sp.name}
-                  className="p-4 sm:px-6 grid grid-cols-1 md:grid-cols-3 gap-2 md:gap-4 items-start"
-                  style={{ borderColor: 'var(--border-subtle)' }}
-                >
-                  <div className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-                    {sp.name}
-                  </div>
-                  <div className="text-xs sm:text-sm" style={{ color: 'var(--text-secondary)' }}>
-                    {sp.role}
-                  </div>
-                  <div className="text-xs sm:text-[13px]" style={{ color: 'var(--text-muted)' }}>
-                    {sp.isolation}
-                  </div>
-                </div>
-              ))}
-            </div>
+            <DataTable
+              caption="Verified infrastructure, messaging, and billing sub-processors"
+              rows={SUB_PROCESSORS}
+              getRowKey={(sp) => sp.name}
+              columns={SUB_PROCESSOR_COLUMNS}
+              classNames={{
+                region: 'focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]',
+                table: 'w-full min-w-[600px] border-collapse',
+                thead: 'border-b border-[color:var(--border-default)] bg-[color:var(--bg-subtle)]',
+                th: 'px-4 sm:px-6 py-3 text-left text-[10px] font-bold uppercase tracking-[0.14em] text-[color:var(--text-secondary)]',
+                tbody: 'divide-y divide-[color:var(--border-subtle)]',
+                row: 'transition-colors hover:bg-[color:var(--bg-surface-hover)]',
+              }}
+            />
           </div>
         </section>
 
