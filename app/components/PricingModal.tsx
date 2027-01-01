@@ -1,10 +1,12 @@
 'use client';
 
-import React, { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Check, Globe, IndianRupee, ShieldCheck, Sparkles, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api, devError, extractErrorMessage, extractSafeErrorMessageFromBody, networkErrorMessage, parseErrorDetail } from '../lib/config';
+import type { LoaderResult } from '../lib/bootstrapLoaders';
 import AccessibleDialog from './AccessibleDialog';
+import InlineErrorState from './InlineErrorState';
 
 interface PricingModalProps {
   isOpen: boolean;
@@ -219,11 +221,46 @@ function loadScript(src: string): Promise<boolean> {
   });
 }
 
+export async function fetchBillingStatus(
+  token: string,
+  signal?: AbortSignal,
+): Promise<LoaderResult<BillingInfo | null>> {
+  try {
+    const res = await fetch(api.endpoints.subscriptions, {
+      signal,
+      cache: 'no-store',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (signal?.aborted) return { ok: false, aborted: true };
+    if (!res.ok) {
+      const error = await extractErrorMessage(res, 'Could not load your billing status.');
+      if (signal?.aborted) return { ok: false, aborted: true };
+      return { ok: false, aborted: false, error };
+    }
+    const info = (await res.json()) as BillingInfo | null;
+    if (signal?.aborted) return { ok: false, aborted: true };
+    return { ok: true, data: info };
+  } catch (err) {
+    if (signal?.aborted) return { ok: false, aborted: true };
+    return {
+      ok: false,
+      aborted: false,
+      error:
+        err instanceof SyntaxError
+          ? 'Could not load your billing status.'
+          : networkErrorMessage(),
+    };
+  }
+}
+
 export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModalProps) {
   const { user } = useAuth();
   const [loadingTier, setLoadingTier] = useState<PaidTierId | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [billingError, setBillingError] = useState<string | null>(null);
+  const [retryingBilling, setRetryingBilling] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const billingAbortRef = useRef<AbortController | null>(null);
   const [billingCycle, setBillingCycle] = useState<BillingCycle>('monthly');
   const defaultCurrency = useSyncExternalStore(
     NOOP_SUBSCRIBE,
@@ -244,29 +281,64 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
   const subscribed = (!ended && billing?.status !== 'created') || billing?.has_access;
   const currentTier: TierId = subscribed && billing?.tier ? billing.tier : 'free';
 
-  const fetchBilling = useCallback(async (signal?: AbortSignal): Promise<BillingInfo | null> => {
-    if (!user) return null;
-    const token = await user.getIdToken();
-    const res = await fetch(api.endpoints.subscriptions, {
-      signal, cache: 'no-store', headers: { Authorization: `Bearer ${token}` },
-    });
-    if (!res.ok) throw new Error('Subscription status unavailable');
-    return res.json();
+  const refreshBilling = useCallback(async (externalSignal?: AbortSignal) => {
+    if (!user) return;
+    billingAbortRef.current?.abort();
+    const controller = new AbortController();
+    billingAbortRef.current = controller;
+
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+        return;
+      }
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    try {
+      const token = await user.getIdToken();
+      if (controller.signal.aborted) return;
+      const result = await fetchBillingStatus(token, controller.signal);
+      if (controller.signal.aborted || (!result.ok && result.aborted)) return;
+      if (result.ok) {
+        setBilling(result.data);
+        setBillingError(null);
+      } else {
+        setBillingError(result.error);
+      }
+    } catch {
+      if (!controller.signal.aborted) {
+        setBillingError(networkErrorMessage());
+      }
+    } finally {
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+      if (billingAbortRef.current === controller) {
+        billingAbortRef.current = null;
+      }
+      if (!controller.signal.aborted) {
+        setRetryingBilling(false);
+      }
+    }
   }, [user]);
 
-  const refreshBilling = useCallback((signal?: AbortSignal) => {
-    return fetchBilling(signal).then(info => {
-      if (!signal?.aborted) setBilling(info);
-    }).catch(() => {
-      if (!signal?.aborted) setError('Could not refresh billing status. Reopen plans to retry.');
-    });
-  }, [fetchBilling]);
+  const handleRetryBilling = useCallback(() => {
+    setRetryingBilling(true);
+    void refreshBilling();
+  }, [refreshBilling]);
 
   useEffect(() => {
     if (!isOpen) return;
     const controller = new AbortController();
-    void refreshBilling(controller.signal);
-    return () => controller.abort();
+    void Promise.resolve().then(() => {
+      if (!controller.signal.aborted) {
+        void refreshBilling(controller.signal);
+      }
+    });
+    return () => {
+      controller.abort();
+      billingAbortRef.current?.abort();
+    };
   }, [isOpen, refreshBilling]);
 
   const cancel = async () => {
@@ -290,9 +362,12 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
 
   const handleClose = useCallback(() => {
     if (isLoading) return;
+    billingAbortRef.current?.abort();
     setIsRazorpayOpen(false);
     setUnsupportedCurrency(null);
     setError(null);
+    setBillingError(null);
+    setRetryingBilling(false);
     setNotice(null);
     onClose();
   }, [isLoading, onClose]);
@@ -624,6 +699,15 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
             {notice}
           </div>
         )}
+        {billingError && (
+          <InlineErrorState
+            message={billingError}
+            onRetry={handleRetryBilling}
+            retrying={retryingBilling}
+            className="tuff-pricing-error tuff-pricing-billing-error"
+            buttonClassName="tuff-pill-btn tuff-pricing-retry-btn"
+          />
+        )}
         {error && (
           <div className="tuff-pricing-error" role="alert">
             {error}
@@ -877,6 +961,24 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
           font-size: 13px;
           line-height: 1.5;
           text-align: center;
+        }
+        .tuff-pricing-billing-error {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+          flex-wrap: wrap;
+          text-align: left;
+        }
+        .tuff-pricing-retry-btn {
+          background: var(--bg-surface-elevated);
+          color: var(--text-primary);
+          border: 1px solid var(--border-control);
+          flex-shrink: 0;
+        }
+        .tuff-pricing-retry-btn:disabled {
+          opacity: 0.6;
+          cursor: not-allowed;
         }
         .tuff-pricing-grid {
           display: grid;

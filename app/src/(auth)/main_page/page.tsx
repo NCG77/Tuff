@@ -47,6 +47,7 @@ import {
   X,
 } from "lucide-react";
 import { api, devLog, devError, extractErrorMessage, extractSafeErrorMessageFromBody, networkErrorMessage, isTuffCreditsExhausted, parseErrorDetail } from "@/app/lib/config";
+import { fetchBootstrapAlerts, fetchBootstrapLogs } from "@/app/lib/bootstrapLoaders";
 import {
   COLD_START_HINT_MS,
   fetchWithTimeout,
@@ -273,6 +274,11 @@ export default function MainPage() {
   const [selectedFinding, setSelectedFinding] = useState<Finding | null>(null);
   const [showAwsForm, setShowAwsForm] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorRetryAction, setErrorRetryAction] = useState<{
+    message: string;
+    retry: () => Promise<void> | void;
+  } | null>(null);
+  const [retryingError, setRetryingError] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [scanningResource, setScanningResource] = useState<string | null>(null);
   const [actionHistory, setActionHistory] = useState<ActionRecord[]>([]);
@@ -307,6 +313,37 @@ export default function MainPage() {
   const alertWorkerRef = useRef<Worker | null>(null);
   const jobTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const lastServerEvalKeyRef = useRef<string>("");
+  const isMountedRef = useRef(true);
+  const alertsAbortRef = useRef<AbortController | null>(null);
+  const logsAbortRef = useRef<AbortController | null>(null);
+  const loadAlertsRef = useRef<((skipCache?: boolean) => Promise<void>) | null>(null);
+  const loadLogsRef = useRef<((skipCache?: boolean) => Promise<void>) | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      alertsAbortRef.current?.abort();
+      logsAbortRef.current?.abort();
+    };
+  }, []);
+
+  const activeErrorRetry =
+    error && errorRetryAction && errorRetryAction.message === error
+      ? errorRetryAction.retry
+      : null;
+
+  const handleRetryError = useCallback(async () => {
+    if (!activeErrorRetry || retryingError) return;
+    setRetryingError(true);
+    try {
+      await activeErrorRetry();
+    } finally {
+      if (isMountedRef.current) {
+        setRetryingError(false);
+      }
+    }
+  }, [activeErrorRetry, retryingError]);
 
   useEffect(() => {
     if (!loading && !user) router.replace("/src/login_page");
@@ -506,6 +543,75 @@ export default function MainPage() {
     };
   }, [user, profileVersion]);
 
+  const loadAlerts = useCallback(
+    async (skipCache = false) => {
+      if (!user) return;
+      const uid = user.uid;
+
+      if (!skipCache) {
+        const cached = readDashboardCache<AlertsSlice>(uid, "alerts");
+        if (cached) {
+          setAlertConfigs(cached.configs);
+          setTriggeredAlerts(cached.triggered);
+          setAlertsLoadedFor(uid);
+          return;
+        }
+      }
+
+      alertsAbortRef.current?.abort();
+      const controller = new AbortController();
+      alertsAbortRef.current = controller;
+
+      try {
+        const token = await user.getIdToken();
+        if (controller.signal.aborted) return;
+
+        const result = await fetchBootstrapAlerts(token, controller.signal);
+        if (controller.signal.aborted || (!result.ok && result.aborted)) return;
+
+        if (result.ok) {
+          const data = result.data;
+          const configs = mapAlertConfigs(data.alerts?.configs);
+          const triggered = mapTriggeredAlerts(data.alerts?.triggered);
+          setAlertConfigs(configs);
+          setTriggeredAlerts(triggered);
+          setAlertsLoadedFor(uid);
+          setError(null);
+          setErrorRetryAction(null);
+          writeDashboardCache<AlertsSlice>(uid, "alerts", { configs, triggered });
+          if (typeof data.timing_ms === "number") {
+            devLog(`bootstrap alerts ${data.timing_ms}ms`);
+          }
+        } else {
+          setError(result.error);
+          setErrorRetryAction({
+            message: result.error,
+            retry: () => loadAlertsRef.current?.(true),
+          });
+        }
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          devError("Failed to load alerts:", err);
+          const msg = networkErrorMessage();
+          setError(msg);
+          setErrorRetryAction({
+            message: msg,
+            retry: () => loadAlertsRef.current?.(true),
+          });
+        }
+      } finally {
+        if (alertsAbortRef.current === controller) {
+          alertsAbortRef.current = null;
+        }
+      }
+    },
+    [user],
+  );
+
+  useEffect(() => {
+    loadAlertsRef.current = loadAlerts;
+  }, [loadAlerts]);
+
   // Alerts tab (and after a scan): load configs + history in one bootstrap call.
   useEffect(() => {
     if (!user) return;
@@ -514,54 +620,80 @@ export default function MainPage() {
     if (alertsLoadedFor === user.uid) return;
 
     let cancelled = false;
-    const uid = user.uid;
-
-    const loadAlerts = async () => {
-      const cached = readDashboardCache<AlertsSlice>(uid, "alerts");
-      if (cached) {
-        setAlertConfigs(cached.configs);
-        setTriggeredAlerts(cached.triggered);
-        setAlertsLoadedFor(uid);
-        return;
-      }
-
-      const token = await user.getIdToken();
-      if (cancelled) return;
-
-      try {
-        const res = await fetch(`${api.endpoints.meBootstrap}?include=alerts`, {
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-        }).catch(() => null);
-        if (cancelled || !res) return;
-
-        if (res.ok) {
-          const data = await res.json();
-          if (cancelled) return;
-          const configs = mapAlertConfigs(data.alerts?.configs);
-          const triggered = mapTriggeredAlerts(data.alerts?.triggered);
-          setAlertConfigs(configs);
-          setTriggeredAlerts(triggered);
-          setAlertsLoadedFor(uid);
-          writeDashboardCache<AlertsSlice>(uid, "alerts", { configs, triggered });
-          if (typeof data.timing_ms === "number") {
-            devLog(`bootstrap alerts ${data.timing_ms}ms`);
-          }
-        } else {
-          setError(await extractErrorMessage(res, "Could not load your alerts."));
-        }
-      } catch (err) {
-        if (!cancelled) devError("Failed to load alerts:", err);
-      }
-    };
-
-    loadAlerts();
+    void Promise.resolve().then(() => {
+      if (!cancelled) void loadAlerts(false);
+    });
     return () => {
       cancelled = true;
+      alertsAbortRef.current?.abort();
     };
-  }, [user, activeTab, findings.length, alertsLoadedFor]);
+  }, [user, activeTab, findings.length, alertsLoadedFor, loadAlerts]);
+
+  const loadLogs = useCallback(
+    async (skipCache = false) => {
+      if (!user) return;
+      const uid = user.uid;
+
+      if (!skipCache) {
+        const cached = readDashboardCache<LogsSlice>(uid, "logs");
+        if (cached) {
+          setActionHistory(cached);
+          setLogsLoadedFor(uid);
+          return;
+        }
+      }
+
+      logsAbortRef.current?.abort();
+      const controller = new AbortController();
+      logsAbortRef.current = controller;
+
+      try {
+        const token = await user.getIdToken();
+        if (controller.signal.aborted) return;
+
+        const result = await fetchBootstrapLogs(token, controller.signal);
+        if (controller.signal.aborted || (!result.ok && result.aborted)) return;
+
+        if (result.ok) {
+          const data = result.data;
+          const logs = mapActionLogs(data.logs);
+          setActionHistory(logs);
+          setLogsLoadedFor(uid);
+          setError(null);
+          setErrorRetryAction(null);
+          writeDashboardCache<LogsSlice>(uid, "logs", logs);
+          if (typeof data.timing_ms === "number") {
+            devLog(`bootstrap logs ${data.timing_ms}ms`);
+          }
+        } else {
+          setError(result.error);
+          setErrorRetryAction({
+            message: result.error,
+            retry: () => loadLogsRef.current?.(true),
+          });
+        }
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          devError("Failed to load logs:", err);
+          const msg = networkErrorMessage();
+          setError(msg);
+          setErrorRetryAction({
+            message: msg,
+            retry: () => loadLogsRef.current?.(true),
+          });
+        }
+      } finally {
+        if (logsAbortRef.current === controller) {
+          logsAbortRef.current = null;
+        }
+      }
+    },
+    [user],
+  );
+
+  useEffect(() => {
+    loadLogsRef.current = loadLogs;
+  }, [loadLogs]);
 
   // Logs tab only.
   useEffect(() => {
@@ -569,51 +701,14 @@ export default function MainPage() {
     if (logsLoadedFor === user.uid) return;
 
     let cancelled = false;
-    const uid = user.uid;
-
-    const loadLogs = async () => {
-      const cached = readDashboardCache<LogsSlice>(uid, "logs");
-      if (cached) {
-        setActionHistory(cached);
-        setLogsLoadedFor(uid);
-        return;
-      }
-
-      const token = await user.getIdToken();
-      if (cancelled) return;
-
-      try {
-        const res = await fetch(`${api.endpoints.meBootstrap}?include=logs`, {
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-        }).catch(() => null);
-        if (cancelled || !res) return;
-
-        if (res.ok) {
-          const data = await res.json();
-          if (cancelled) return;
-          const logs = mapActionLogs(data.logs);
-          setActionHistory(logs);
-          setLogsLoadedFor(uid);
-          writeDashboardCache<LogsSlice>(uid, "logs", logs);
-          if (typeof data.timing_ms === "number") {
-            devLog(`bootstrap logs ${data.timing_ms}ms`);
-          }
-        } else {
-          setError(await extractErrorMessage(res, "Could not load your action history."));
-        }
-      } catch (err) {
-        if (!cancelled) devError("Failed to load logs:", err);
-      }
-    };
-
-    loadLogs();
+    void Promise.resolve().then(() => {
+      if (!cancelled) void loadLogs(false);
+    });
     return () => {
       cancelled = true;
+      logsAbortRef.current?.abort();
     };
-  }, [user, activeTab, logsLoadedFor]);
+  }, [user, activeTab, logsLoadedFor, loadLogs]);
 
   const activeFindings = useMemo(
     () => findings.filter((f) => !dismissed.has(f.uid)),
@@ -1571,12 +1666,33 @@ export default function MainPage() {
         {error && (
           <div className={styles.errorBanner} role="alert">
             <div className={styles.errorContent}>
-              <span className={styles.errorIcon}>⚠</span>
+              <span className={styles.errorIcon} aria-hidden="true">⚠</span>
               <span className={styles.errorMessage}>{error}</span>
             </div>
-            <button className={styles.errorClose} onClick={() => setError(null)} aria-label="Dismiss error">
-              ✕
-            </button>
+            <div className={styles.errorActions}>
+              {activeErrorRetry && (
+                <button
+                  type="button"
+                  className={styles.secondaryActionBtn}
+                  onClick={() => void handleRetryError()}
+                  disabled={retryingError}
+                  aria-busy={retryingError || undefined}
+                >
+                  {retryingError ? "Retrying…" : "Retry"}
+                </button>
+              )}
+              <button
+                type="button"
+                className={styles.errorClose}
+                onClick={() => {
+                  setError(null);
+                  setErrorRetryAction(null);
+                }}
+                aria-label="Dismiss error"
+              >
+                ✕
+              </button>
+            </div>
           </div>
         )}
 

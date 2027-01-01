@@ -1343,6 +1343,13 @@
   line-height: 1.45;
 }
 
+.errorActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
 .errorClose {
   background: transparent;
   border: none;
