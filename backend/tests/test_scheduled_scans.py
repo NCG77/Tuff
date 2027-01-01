@@ -3,11 +3,14 @@
 from datetime import timedelta
 import os
 import sys
+import threading
+import time
 import uuid
 from unittest.mock import MagicMock, patch
 
 import pytest
 from sqlalchemy import create_engine
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -165,24 +168,452 @@ def test_run_all_eligible_isolates_errors_and_advances_next_run_at(db_factory):
         assert s_ok.last_status == "completed"
         assert s_ok.last_run_at is not None
         assert s_ok.next_run_at > now + timedelta(hours=23)
+        assert s_ok.lease_owner is None
+        assert s_ok.lease_expires_at is None
 
         s_fail = db.get(ScanSchedule, "sched-fail")
         assert s_fail.last_status == "failed"
         assert "Simulated AWS outage" in (s_fail.last_error or "")
         assert s_fail.next_run_at > now + timedelta(days=6)
+        assert s_fail.lease_owner is None
+        assert s_fail.lease_expires_at is None
 
         s_free = db.get(ScanSchedule, "sched-free")
         assert s_free.last_status == "skipped"
+        assert s_free.lease_owner is None
+        assert s_free.lease_expires_at is None
 
         s_future = db.get(ScanSchedule, "sched-future")
         assert s_future.last_run_at is None
 
 
-def test_run_all_eligible_skips_when_advisory_lock_held(db_factory):
-    with patch("scheduled_scan._try_advisory_lock", return_value=False):
+def _make_file_db_factory(tmp_path, name: str = "schedules.db"):
+    db_path = tmp_path / name
+    engine = create_engine(
+        f"sqlite:///{db_path}",
+        connect_args={"check_same_thread": False, "timeout": 30},
+    )
+    Base.metadata.create_all(bind=engine)
+    SessionCls = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    return engine, SessionCls
+
+
+def _seed_paid_schedule(
+    db,
+    *,
+    sched_id: str,
+    uid: str,
+    next_run_at,
+    send_digest: bool = False,
+    lease_owner=None,
+    lease_expires_at=None,
+):
+    db.add(UserSubscription(user_id=uid, subscription_tier="indie"))
+    conn = AwsConnection(
+        user_id=uid,
+        role_arn=f"arn:aws:iam::123456789012:role/{uid}",
+        external_id=f"ext-{uid}-{sched_id}",
+        is_default=True,
+    )
+    db.add(conn)
+    db.flush()
+    db.add(
+        ScanSchedule(
+            id=sched_id,
+            user_id=uid,
+            connection_id=conn.id,
+            cadence="daily",
+            regions=["us-east-1"],
+            enabled=True,
+            send_digest=send_digest,
+            next_run_at=next_run_at,
+            lease_owner=lease_owner,
+            lease_expires_at=lease_expires_at,
+        )
+    )
+
+
+def test_run_all_eligible_skips_active_lease_and_blocks_overlapping_trigger(tmp_path):
+    engine, factory = _make_file_db_factory(tmp_path, "lease_contention.db")
+    try:
+        now = utcnow()
+        with factory() as db:
+            _seed_paid_schedule(
+                db,
+                sched_id="sched-held",
+                uid="user-held",
+                next_run_at=now - timedelta(minutes=10),
+                lease_owner="other-worker",
+                lease_expires_at=now + timedelta(minutes=10),
+            )
+            _seed_paid_schedule(
+                db,
+                sched_id="sched-due",
+                uid="user-due",
+                next_run_at=now - timedelta(minutes=5),
+            )
+            db.commit()
+
+        started = threading.Event()
+        release = threading.Event()
+        executed: list[str] = []
+        exec_lock = threading.Lock()
+
+        def fake_execute_scan(db, uid, connection, region, **kwargs):
+            with exec_lock:
+                executed.append(uid)
+            if uid == "user-due":
+                started.set()
+                assert release.wait(timeout=5)
+            log = InfrastructureLog(
+                scan_id=f"scan-{uid}",
+                user_id=uid,
+                role_arn=connection.role_arn,
+                region=region,
+                findings=[],
+                findings_count=0,
+                status="completed",
+            )
+            db.add(log)
+            db.commit()
+            return {"scan_id": log.scan_id}
+
+        first_summary: dict = {}
+
+        def run_first():
+            first_summary.update(scheduled_scan.run_all_eligible_scans(session_factory=factory))
+
+        with patch("scheduled_scan.execute_scan", side_effect=fake_execute_scan):
+            t1 = threading.Thread(target=run_first)
+            t1.start()
+            assert started.wait(timeout=5)
+
+            # While batch 1 is actively executing user-due (holding a future lease),
+            # a second overlapping trigger must skip both sched-held and sched-due.
+            second_summary = scheduled_scan.run_all_eligible_scans(session_factory=factory)
+            release.set()
+            t1.join(timeout=5)
+
+        assert second_summary["status"] == "ok"
+        assert second_summary["succeeded"] == 0
+        assert second_summary["results"] == []
+
+        assert first_summary["status"] == "ok"
+        assert first_summary["succeeded"] == 1
+        assert executed == ["user-due"]
+
+        with factory() as db:
+            held = db.get(ScanSchedule, "sched-held")
+            assert held.lease_owner == "other-worker"
+            assert held.last_run_at is None
+
+            due = db.get(ScanSchedule, "sched-due")
+            assert due.last_status == "completed"
+            assert due.lease_owner is None
+            assert due.lease_expires_at is None
+    finally:
+        engine.dispose()
+
+
+def test_run_all_eligible_reclaims_expired_lease(db_factory):
+    now = utcnow()
+    with db_factory() as db:
+        _seed_paid_schedule(
+            db,
+            sched_id="sched-expired",
+            uid="user-expired",
+            next_run_at=now - timedelta(minutes=20),
+            lease_owner="crashed-worker",
+            lease_expires_at=now - timedelta(minutes=1),
+        )
+        db.commit()
+
+    def fake_execute_scan(db, uid, connection, region, **kwargs):
+        log = InfrastructureLog(
+            scan_id=f"scan-{uid}",
+            user_id=uid,
+            role_arn=connection.role_arn,
+            region=region,
+            findings=[],
+            findings_count=0,
+            status="completed",
+        )
+        db.add(log)
+        db.commit()
+        return {"scan_id": log.scan_id}
+
+    with patch("scheduled_scan.execute_scan", side_effect=fake_execute_scan):
         summary = scheduled_scan.run_all_eligible_scans(session_factory=db_factory)
-    assert summary["status"] == "skipped"
-    assert summary["reason"] == "already_running"
+
+    assert summary["status"] == "ok"
+    assert summary["succeeded"] == 1
+    assert summary["results"][0]["schedule_id"] == "sched-expired"
+
+    with db_factory() as db:
+        sched = db.get(ScanSchedule, "sched-expired")
+        assert sched.last_status == "completed"
+        assert sched.last_run_at is not None
+        assert sched.lease_owner is None
+        assert sched.lease_expires_at is None
+
+
+def test_no_open_transaction_during_execute_scan_or_digest_dispatch(tmp_path):
+    engine, raw_factory = _make_file_db_factory(tmp_path, "tx_lifecycle.db")
+    tracked_sessions = []
+    track_lock = threading.Lock()
+
+    class TrackingFactory:
+        kw = raw_factory.kw
+
+        def __call__(self):
+            sess = raw_factory()
+            with track_lock:
+                tracked_sessions.append(sess)
+            return sess
+
+    tracking_factory = TrackingFactory()
+
+    try:
+        now = utcnow()
+        with raw_factory() as db:
+            _seed_paid_schedule(
+                db,
+                sched_id="sched-tx",
+                uid="user-tx",
+                next_run_at=now - timedelta(minutes=5),
+                send_digest=True,
+            )
+            db.commit()
+
+        observed = {"scan_tx": None, "digest_tx": None}
+
+        def fake_execute_scan(db, uid, connection, region, **kwargs):
+            with track_lock:
+                observed["scan_tx"] = [s.in_transaction() for s in tracked_sessions]
+            log = InfrastructureLog(
+                scan_id="scan-tx-1",
+                user_id=uid,
+                role_arn=connection.role_arn,
+                region=region,
+                findings=[],
+                findings_count=0,
+                status="completed",
+            )
+            db.add(log)
+            db.commit()
+            return {"scan_id": log.scan_id}
+
+        def fake_dispatch_digest(db, uid, expected_scan_id):
+            with track_lock:
+                observed["digest_tx"] = [s.in_transaction() for s in tracked_sessions]
+            return {"status": "success", "sent": 1, "failed": 0, "scan_id": expected_scan_id}
+
+        with (
+            patch("scheduled_scan.execute_scan", side_effect=fake_execute_scan),
+            patch("scheduled_scan._dispatch_user_digest", side_effect=fake_dispatch_digest),
+        ):
+            summary = scheduled_scan.run_all_eligible_scans(session_factory=tracking_factory)
+
+        assert summary["succeeded"] == 1
+        assert observed["scan_tx"] is not None
+        assert not any(observed["scan_tx"]), f"Open transaction during execute_scan: {observed['scan_tx']}"
+        assert observed["digest_tx"] is not None
+        assert not any(observed["digest_tx"]), f"Open transaction during _dispatch_user_digest: {observed['digest_tx']}"
+    finally:
+        engine.dispose()
+
+
+def test_concurrent_worker_pool_bounded_and_binds_rls_per_worker(tmp_path, monkeypatch):
+    engine, factory = _make_file_db_factory(tmp_path, "concurrent_pool.db")
+    monkeypatch.setenv("SCHEDULED_SCAN_MAX_WORKERS", "3")
+    try:
+        now = utcnow()
+        tenant_ids = [f"tenant-{i}" for i in range(6)]
+        with factory() as db:
+            for idx, uid in enumerate(tenant_ids):
+                _seed_paid_schedule(
+                    db,
+                    sched_id=f"sched-{idx}",
+                    uid=uid,
+                    next_run_at=now - timedelta(minutes=10 - idx),
+                )
+            db.commit()
+
+        state_lock = threading.Lock()
+        active = {"current": 0, "peak": 0}
+        rls_calls: list[tuple[int, str]] = []
+        original_bind_rls = scheduled_scan.bind_rls_user
+
+        def spy_bind_rls(db, uid):
+            with state_lock:
+                rls_calls.append((id(db), uid))
+            return original_bind_rls(db, uid)
+
+        def fake_execute_scan(db, uid, connection, region, **kwargs):
+            with state_lock:
+                active["current"] += 1
+                active["peak"] = max(active["peak"], active["current"])
+            try:
+                time.sleep(0.06)
+            finally:
+                with state_lock:
+                    active["current"] -= 1
+            log = InfrastructureLog(
+                scan_id=f"scan-{uid}",
+                user_id=uid,
+                role_arn=connection.role_arn,
+                region=region,
+                findings=[],
+                findings_count=0,
+                status="completed",
+            )
+            db.add(log)
+            db.commit()
+            return {"scan_id": log.scan_id}
+
+        with (
+            patch("scheduled_scan.bind_rls_user", side_effect=spy_bind_rls),
+            patch("scheduled_scan.execute_scan", side_effect=fake_execute_scan),
+        ):
+            summary = scheduled_scan.run_all_eligible_scans(session_factory=factory)
+
+        assert summary["status"] == "ok"
+        assert summary["succeeded"] == 6
+        assert summary["failed"] == 0
+        assert summary["skipped"] == 0
+        assert 2 <= active["peak"] <= 3
+
+        bound_uids = {uid for _, uid in rls_calls}
+        assert bound_uids == set(tenant_ids)
+
+        with factory() as db:
+            for idx in range(6):
+                sched = db.get(ScanSchedule, f"sched-{idx}")
+                assert sched.last_status == "completed"
+                assert sched.lease_owner is None
+                assert sched.lease_expires_at is None
+    finally:
+        engine.dispose()
+
+
+def test_postgres_claim_query_uses_for_update_skip_locked():
+    mock_row = MagicMock(
+        id="sched-pg-1",
+        user_id="user-pg-1",
+        connection_id=7,
+        cadence="daily",
+        regions=["us-east-1"],
+        use_ai=False,
+        send_digest=True,
+    )
+    mock_query = MagicMock()
+    mock_query.filter.return_value = mock_query
+    mock_query.order_by.return_value = mock_query
+    mock_query.with_for_update.return_value = mock_query
+    mock_query.all.return_value = [mock_row]
+
+    mock_db = MagicMock()
+    mock_db.get_bind.return_value = MagicMock(dialect=postgresql.dialect())
+    mock_db.query.return_value = mock_query
+
+    now = utcnow()
+    expires = now + timedelta(minutes=15)
+    claimed = scheduled_scan._claim_due_schedules(
+        mock_db,
+        now=now,
+        lease_owner="batch-pg-test",
+        lease_expires_at=expires,
+    )
+
+    mock_query.with_for_update.assert_called_once_with(skip_locked=True)
+    assert mock_row.lease_owner == "batch-pg-test"
+    assert mock_row.lease_expires_at == expires
+    mock_db.commit.assert_called_once()
+    assert claimed == [
+        {
+            "id": "sched-pg-1",
+            "user_id": "user-pg-1",
+            "connection_id": 7,
+            "cadence": "daily",
+            "regions": ["us-east-1"],
+            "use_ai": False,
+            "send_digest": True,
+        }
+    ]
+
+
+def test_benchmark_sequential_vs_bounded_concurrent_scans(tmp_path):
+    """Benchmark sequential (1 worker) vs bounded concurrent (4 workers) without open transactions."""
+    tenant_count = 8
+    simulated_io_seconds = 0.05
+
+    def _run_batch(db_name: str, workers: int) -> tuple[float, bool]:
+        engine, raw_factory = _make_file_db_factory(tmp_path, db_name)
+        tracked = []
+        lock = threading.Lock()
+        any_open_tx = {"found": False}
+
+        class TrackingFactory:
+            kw = raw_factory.kw
+
+            def __call__(self):
+                sess = raw_factory()
+                with lock:
+                    tracked.append(sess)
+                return sess
+
+        try:
+            now = utcnow()
+            with raw_factory() as db:
+                for i in range(tenant_count):
+                    _seed_paid_schedule(
+                        db,
+                        sched_id=f"bench-{i}",
+                        uid=f"bench-user-{i}",
+                        next_run_at=now - timedelta(minutes=5),
+                    )
+                db.commit()
+
+            def fake_execute_scan(db, uid, connection, region, **kwargs):
+                with lock:
+                    claim_sess = tracked[0]
+                    if claim_sess.in_transaction() or db.in_transaction():
+                        any_open_tx["found"] = True
+                time.sleep(simulated_io_seconds)
+                log = InfrastructureLog(
+                    scan_id=f"scan-{uid}",
+                    user_id=uid,
+                    role_arn=connection.role_arn,
+                    region=region,
+                    findings=[],
+                    findings_count=0,
+                    status="completed",
+                )
+                db.add(log)
+                db.commit()
+                return {"scan_id": log.scan_id}
+
+            start = time.perf_counter()
+            with patch("scheduled_scan.execute_scan", side_effect=fake_execute_scan):
+                summary = scheduled_scan.run_all_eligible_scans(
+                    session_factory=TrackingFactory(),
+                    max_workers=workers,
+                )
+            elapsed = time.perf_counter() - start
+            assert summary["succeeded"] == tenant_count
+            return elapsed, any_open_tx["found"]
+        finally:
+            engine.dispose()
+
+    seq_elapsed, seq_open_tx = _run_batch("bench_seq.db", workers=1)
+    conc_elapsed, conc_open_tx = _run_batch("bench_conc.db", workers=4)
+
+    assert not seq_open_tx
+    assert not conc_open_tx
+    assert conc_elapsed < seq_elapsed * 0.6, (
+        f"Expected bounded concurrent batch ({conc_elapsed:.3f}s) to be significantly "
+        f"faster than sequential ({seq_elapsed:.3f}s)"
+    )
 
 
 def test_scan_runner_non_ec2_cpu_is_none_and_quota_refund(db_factory):

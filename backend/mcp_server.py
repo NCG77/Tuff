@@ -7,6 +7,7 @@ MCP-compliant AI clients over stdio or authenticated streamable-http.
 """
 
 import argparse
+import asyncio
 from contextvars import ContextVar
 from datetime import datetime, timezone
 import json
@@ -335,11 +336,25 @@ async def _tenant_context_middleware(ctx: Any, call_next: Callable[[Any], Any]) 
     if request is None:
         return await call_next(ctx)
 
-    uid = getattr(getattr(request, "state", None), "tuff_uid", None)
+    state = getattr(request, "state", None)
+    uid = getattr(state, "tuff_uid", None)
+    if isinstance(uid, str):
+        uid = uid.strip()
+
+    if not uid and _transport_mode.get() == "streamable-http":
+        current_uid = _current_tenant_id.get()
+        if current_uid and current_uid != "local_stdio_user":
+            uid = current_uid
+
     if not uid:
         auth_header = request.headers.get("authorization", "")
-        claims = verify_mcp_bearer_token(auth_header)
+        claims = await asyncio.to_thread(verify_mcp_bearer_token, auth_header)
         uid = str(claims.get("uid") or "").strip()
+        if uid and state is not None:
+            try:
+                setattr(state, "tuff_uid", uid)
+            except (AttributeError, TypeError):
+                pass
 
     if not uid:
         raise ValueError("Authenticated request is missing a tenant uid")
@@ -386,7 +401,9 @@ class BearerAuthMiddleware:
             for k, v in scope.get("headers", [])
         }
         try:
-            claims = verify_mcp_bearer_token(headers.get("authorization", ""))
+            claims = await asyncio.to_thread(
+                verify_mcp_bearer_token, headers.get("authorization", "")
+            )
         except ValueError as exc:
             logger.debug("MCP HTTP bearer auth rejected: %s", _redact_exc(exc))
             await self._send_unauthorized(send, "Invalid or missing bearer token")
@@ -738,6 +755,7 @@ def _consume_http_confirmation(
     region: str,
     action: str,
     target_type: Optional[str],
+    connection_id: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
     """Consume a single-use confirmation token atomically in streamable-http mode."""
     if not token or not token.strip():
@@ -760,6 +778,7 @@ def _consume_http_confirmation(
             region=region,
             action_type=action,
             target_type=target_type,
+            connection_id=connection_id,
         )
         return None
     except confirmations.ConfirmationError as exc:
@@ -1170,6 +1189,7 @@ def tuff_get_least_privilege_iam_policy(
                 "s3:ListAllMyBuckets",
                 "s3:GetBucketPublicAccessBlock",
                 "s3:GetBucketLocation",
+                "cloudwatch:GetMetricData",
                 "cloudwatch:GetMetricStatistics",
                 "cloudwatch:ListMetrics",
                 "autoscaling:DescribeAutoScalingGroups",
@@ -1235,7 +1255,14 @@ def tuff_get_scan_history(limit: int = 5) -> List[Dict[str, Any]]:
         try:
             bind_rls_user(db, tenant_id)
             logs = (
-                db.query(InfrastructureLog)
+                db.query(
+                    InfrastructureLog.scan_id,
+                    InfrastructureLog.region,
+                    InfrastructureLog.timestamp,
+                    InfrastructureLog.findings_count,
+                    InfrastructureLog.status,
+                    InfrastructureLog.error_message,
+                )
                 .filter(InfrastructureLog.user_id == tenant_id)
                 .order_by(InfrastructureLog.timestamp.desc())
                 .limit(bounded_limit)
@@ -1409,7 +1436,20 @@ def tuff_remediate_resource(
             if gate_error is not None:
                 return gate_error
 
-        engine = _resolve_aws_engine(validated_region, connection_id=connection_id)
+        resolved_conn_id = connection_id
+        if _is_http_mode():
+            validated_region, conn_role, conn_ext, resolved_conn_id = _resolve_tenant_aws_connection(
+                tenant_id=tenant_id,
+                region=validated_region,
+                connection_id=connection_id,
+            )
+            engine = AWSEngine(
+                region_name=validated_region,
+                role_arn=conn_role,
+                external_id=conn_ext,
+            )
+        else:
+            engine = _resolve_aws_engine(validated_region, connection_id=connection_id)
 
         if dry_run:
             _run_preflight_checks(engine, action, validated_id, validated_retention)
@@ -1431,6 +1471,7 @@ def tuff_remediate_resource(
                 region=validated_region,
                 action=action,
                 target_type=bound_target,
+                connection_id=resolved_conn_id,
             )
             if confirm_error is not None:
                 return confirm_error
@@ -1445,7 +1486,7 @@ def tuff_remediate_resource(
                 bind_rls_user(db, tenant_id)
                 ex_log = ExecutionLog(
                     user_id=tenant_id,
-                    connection_id=connection_id,
+                    connection_id=resolved_conn_id,
                     resource_id=validated_id,
                     action_type=action,
                     result={

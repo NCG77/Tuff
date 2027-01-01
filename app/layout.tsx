@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
-import { AuthProvider } from "./context/AuthContext";
+import { LiveAnnouncerProvider } from "./context/LiveAnnouncerContext";
 import { ThemeProvider } from "./context/ThemeContext";
 import SkipLink from "./components/SkipLink";
 import "./globals.css";
@@ -70,7 +70,7 @@ export default function RootLayout({
       <body className="min-h-full flex flex-col">
         <SkipLink />
         <ThemeProvider>
-          <AuthProvider>{children}</AuthProvider>
+          <LiveAnnouncerProvider>{children}</LiveAnnouncerProvider>
         </ThemeProvider>
       </body>
     </html>

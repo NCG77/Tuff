@@ -133,6 +133,13 @@
   margin-bottom: 28px;
 }
 
+.hintText {
+  margin: 4px 0 0;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
 .error {
   background: var(--danger-bg);
   border: 1px solid var(--danger-border);
@@ -165,19 +172,33 @@
 
 .input {
   padding: 13px 16px;
-  border: 1.5px solid var(--border-default);
+  border: 1.5px solid var(--border-control);
   border-radius: 10px;
   font-size: 1rem;
   background: var(--bg-input);
   color: var(--text-primary);
   transition: border-color 0.25s ease, box-shadow 0.25s ease, background-color 0.25s ease;
-  outline: none;
   width: 100%;
 }
 
 .input:focus {
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--bg-subtle-strong);
+}
+
+.input:focus-visible {
+  border-color: var(--accent-strong);
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--focus-ring-offset);
+}
+
+@media (forced-colors: active) {
+  .input:focus,
+  .input:focus-visible {
+    outline: 2px solid transparent;
+    outline-offset: 2px;
+    box-shadow: none;
+  }
 }
 
 .input::placeholder {
@@ -240,7 +261,7 @@
   min-height: 46px;
   padding: 13px 24px;
   background: var(--bg-input);
-  border: 1.5px solid var(--border-default);
+  border: 1.5px solid var(--border-control);
   border-radius: 10px;
   font-size: 0.98rem;
   font-weight: 500;
@@ -293,7 +314,7 @@
   padding: 8px 14px;
   border-radius: 9999px;
   background: var(--bg-surface-translucent);
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-control);
   color: var(--text-primary);
   text-decoration: none;
   font-weight: 600;
@@ -304,7 +325,7 @@
 
 .logoLink:hover {
   background: var(--bg-surface-hover);
-  border-color: var(--border-strong);
+  border-color: var(--accent);
   transform: translateX(-2px);
 }
 

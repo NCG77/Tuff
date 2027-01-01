@@ -3,6 +3,8 @@
 import json
 import os
 import sys
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
@@ -16,6 +18,7 @@ if _BACKEND_DIR not in sys.path:
 
 from aws_engine import (
     AWSEngine,
+    MAX_PARALLEL_S3_BUCKETS,
     SCANNER_GROUPS,
     SENSITIVE_PUBLIC_PORTS,
     build_terraform_onboarding_module,
@@ -380,6 +383,16 @@ class TestScanFunctions:
         assert findings[0]["issue"] == "Public Access Block Disabled"
         assert findings[0]["severity"] == "critical"
 
+    def test_scan_public_s3_empty_bucket_list(self, mock_engine):
+        mock_s3 = MagicMock()
+        mock_s3.list_buckets.return_value = {"Buckets": []}
+        mock_engine.client = MagicMock(return_value=mock_s3)
+
+        assert mock_engine.scan_public_s3() == []
+        assert mock_engine.scan_s3_hardening() == []
+        mock_engine.client.assert_called_once_with("s3")
+        mock_s3.list_buckets.assert_called_once()
+
     def test_scan_rds_idle(self, mock_engine):
         mock_rds = MagicMock()
         mock_cw = MagicMock()
@@ -443,6 +456,185 @@ class TestScanFunctions:
         assert findings[0]["resource_id"] == "vpc-test123"
         assert findings[0]["issue"] == "Unused VPC"
         assert findings[0]["severity"] == "medium"
+
+    def test_scan_vpc_short_circuits_on_active_eni(self, mock_engine):
+        mock_ec2 = MagicMock()
+        vpc = {"VpcId": "vpc-active-eni", "IsDefault": False}
+        paginator = MagicMock()
+        paginator.paginate.return_value = [{"Vpcs": [vpc]}]
+        mock_ec2.get_paginator.return_value = paginator
+
+        mock_ec2.describe_network_interfaces.return_value = {
+            "NetworkInterfaces": [{"NetworkInterfaceId": "eni-123"}]
+        }
+        mock_engine.client = MagicMock(return_value=mock_ec2)
+
+        findings = mock_engine.scan_vpc()
+        assert findings == []
+        mock_ec2.describe_network_interfaces.assert_called_once_with(
+            Filters=[{"Name": "vpc-id", "Values": ["vpc-active-eni"]}]
+        )
+        for unused_describe in (
+            mock_ec2.describe_nat_gateways,
+            mock_ec2.describe_subnets,
+            mock_ec2.describe_internet_gateways,
+            mock_ec2.describe_egress_only_internet_gateways,
+            mock_ec2.describe_route_tables,
+            mock_ec2.describe_security_groups,
+            mock_ec2.describe_network_acls,
+            mock_ec2.describe_vpc_endpoints,
+            mock_ec2.describe_vpc_peering_connections,
+            mock_ec2.describe_vpn_gateways,
+        ):
+            unused_describe.assert_not_called()
+
+        # Verify early-return dictionary keeps the same shape as full inventory
+        inventory = mock_engine._vpc_dependency_inventory(
+            mock_ec2, "vpc-active-eni", stop_if_active=True
+        )
+        assert inventory["eni_count"] == 1
+        assert inventory["nat_gateway_count"] == 0
+        assert inventory["subnet_count"] == 0
+        assert inventory["hard_blockers"] == ["1 network interface(s)"]
+        assert inventory["cleanup_items"] == []
+        assert inventory["route_tables"] == []
+
+    def test_scan_vpc_short_circuits_on_active_nat_gateway(self, mock_engine):
+        mock_ec2 = MagicMock()
+        vpc = {"VpcId": "vpc-active-nat", "IsDefault": False}
+        paginator = MagicMock()
+        paginator.paginate.return_value = [{"Vpcs": [vpc]}]
+        mock_ec2.get_paginator.return_value = paginator
+
+        mock_ec2.describe_network_interfaces.return_value = {"NetworkInterfaces": []}
+        mock_ec2.describe_nat_gateways.return_value = {
+            "NatGateways": [{"NatGatewayId": "nat-123", "State": "available"}]
+        }
+        mock_engine.client = MagicMock(return_value=mock_ec2)
+
+        findings = mock_engine.scan_vpc()
+        assert findings == []
+        mock_ec2.describe_network_interfaces.assert_called_once_with(
+            Filters=[{"Name": "vpc-id", "Values": ["vpc-active-nat"]}]
+        )
+        mock_ec2.describe_nat_gateways.assert_called_once_with(
+            Filters=[{"Name": "vpc-id", "Values": ["vpc-active-nat"]}]
+        )
+        for unused_describe in (
+            mock_ec2.describe_subnets,
+            mock_ec2.describe_internet_gateways,
+            mock_ec2.describe_egress_only_internet_gateways,
+            mock_ec2.describe_route_tables,
+            mock_ec2.describe_security_groups,
+            mock_ec2.describe_network_acls,
+            mock_ec2.describe_vpc_endpoints,
+            mock_ec2.describe_vpc_peering_connections,
+            mock_ec2.describe_vpn_gateways,
+        ):
+            unused_describe.assert_not_called()
+
+    def test_scan_vpc_does_not_short_circuit_on_deleted_nat_gateway(self, mock_engine):
+        mock_ec2 = MagicMock()
+        vpc = {"VpcId": "vpc-deleted-nat", "IsDefault": False}
+        paginator = MagicMock()
+        paginator.paginate.return_value = [{"Vpcs": [vpc]}]
+        mock_ec2.get_paginator.return_value = paginator
+
+        mock_ec2.describe_network_interfaces.return_value = {"NetworkInterfaces": []}
+        mock_ec2.describe_nat_gateways.return_value = {
+            "NatGateways": [
+                {"NatGatewayId": "nat-del1", "State": "deleted"},
+                {"NatGatewayId": "nat-del2", "State": "deleting"},
+            ]
+        }
+        for describe in (
+            mock_ec2.describe_subnets,
+            mock_ec2.describe_internet_gateways,
+            mock_ec2.describe_egress_only_internet_gateways,
+            mock_ec2.describe_route_tables,
+            mock_ec2.describe_security_groups,
+            mock_ec2.describe_network_acls,
+            mock_ec2.describe_vpc_endpoints,
+            mock_ec2.describe_vpc_peering_connections,
+            mock_ec2.describe_vpn_gateways,
+        ):
+            describe.return_value = {}
+        mock_engine.client = MagicMock(return_value=mock_ec2)
+
+        findings = mock_engine.scan_vpc()
+        assert len(findings) == 1
+        assert findings[0]["resource_id"] == "vpc-deleted-nat"
+        mock_ec2.describe_subnets.assert_called_once()
+        mock_ec2.describe_vpn_gateways.assert_called_once()
+
+    def test_scan_vpc_client_error_falls_through_safely(self, mock_engine):
+        mock_ec2 = MagicMock()
+        vpc = {"VpcId": "vpc-err", "IsDefault": False}
+        paginator = MagicMock()
+        paginator.paginate.return_value = [{"Vpcs": [vpc]}]
+        mock_ec2.get_paginator.return_value = paginator
+
+        client_err = ClientError(
+            {"Error": {"Code": "UnauthorizedOperation", "Message": "Access denied"}},
+            "DescribeNetworkInterfaces",
+        )
+        mock_ec2.describe_network_interfaces.side_effect = client_err
+        mock_ec2.describe_nat_gateways.side_effect = client_err
+        for describe in (
+            mock_ec2.describe_subnets,
+            mock_ec2.describe_internet_gateways,
+            mock_ec2.describe_egress_only_internet_gateways,
+            mock_ec2.describe_route_tables,
+            mock_ec2.describe_security_groups,
+            mock_ec2.describe_network_acls,
+            mock_ec2.describe_vpc_endpoints,
+            mock_ec2.describe_vpc_peering_connections,
+            mock_ec2.describe_vpn_gateways,
+        ):
+            describe.return_value = {}
+        mock_engine.client = MagicMock(return_value=mock_ec2)
+
+        findings = mock_engine.scan_vpc()
+        assert len(findings) == 1
+        assert findings[0]["resource_id"] == "vpc-err"
+        mock_ec2.describe_subnets.assert_called_once()
+
+    def test_delete_vpc_safely_collects_full_inventory_when_active(self, mock_engine):
+        mock_ec2 = MagicMock()
+        mock_ec2.describe_vpcs.return_value = {
+            "Vpcs": [{"VpcId": "vpc-full", "IsDefault": False}]
+        }
+        mock_ec2.describe_network_interfaces.return_value = {
+            "NetworkInterfaces": [{"NetworkInterfaceId": "eni-1"}]
+        }
+        mock_ec2.describe_nat_gateways.return_value = {
+            "NatGateways": [{"NatGatewayId": "nat-1", "State": "available"}]
+        }
+        mock_ec2.describe_vpc_endpoints.return_value = {
+            "VpcEndpoints": [{"VpcEndpointId": "vpce-1"}]
+        }
+        for describe in (
+            mock_ec2.describe_subnets,
+            mock_ec2.describe_internet_gateways,
+            mock_ec2.describe_egress_only_internet_gateways,
+            mock_ec2.describe_route_tables,
+            mock_ec2.describe_security_groups,
+            mock_ec2.describe_network_acls,
+            mock_ec2.describe_vpc_peering_connections,
+            mock_ec2.describe_vpn_gateways,
+        ):
+            describe.return_value = {}
+        mock_engine.client = MagicMock(return_value=mock_ec2)
+
+        with pytest.raises(RuntimeError) as exc_info:
+            mock_engine.delete_vpc_safely("vpc-full")
+
+        msg = str(exc_info.value)
+        assert "1 network interface(s)" in msg
+        assert "1 NAT gateway(s)" in msg
+        assert "1 VPC endpoint(s)" in msg
+        mock_ec2.describe_vpc_endpoints.assert_called_once()
+        mock_ec2.describe_vpn_gateways.assert_called_once()
 
     def test_scan_scaling_candidates(self, mock_engine):
         mock_ec2 = MagicMock()
@@ -1862,6 +2054,191 @@ class TestHardenedScannersAndEscaping:
         # _deduplicate preserves all distinct hardening findings on the same bucket
         assert len(AWSEngine._deduplicate(findings)) == 4
 
+    def test_s3_scans_share_client_inventory_and_regions_with_deterministic_order(self, mock_engine):
+        mock_s3 = MagicMock()
+        bucket_names = ["exposed-a", "private-b", "denied-c", "exposed-d"]
+        mock_s3.list_buckets.return_value = {
+            "Buckets": [{"Name": name} for name in bucket_names]
+        }
+        regions = {
+            "exposed-a": "us-west-2",
+            "private-b": "ap-south-1",
+            "denied-c": "eu-west-1",
+            "exposed-d": None,  # us-east-1 returns null LocationConstraint
+        }
+        location_calls = []
+        location_lock = threading.Lock()
+
+        def get_location(Bucket):
+            with location_lock:
+                location_calls.append(Bucket)
+            return {"LocationConstraint": regions[Bucket]}
+
+        def get_pab(Bucket):
+            # Reverse sleep delays to verify output still matches list_buckets order.
+            if Bucket == "exposed-a":
+                time.sleep(0.03)
+                raise ClientError(
+                    {"Error": {"Code": "NoSuchPublicAccessBlockConfiguration", "Message": "None"}},
+                    "GetPublicAccessBlock",
+                )
+            if Bucket == "private-b":
+                return {
+                    "PublicAccessBlockConfiguration": {
+                        "BlockPublicAcls": True,
+                        "IgnorePublicAcls": True,
+                        "BlockPublicPolicy": True,
+                        "RestrictPublicBuckets": True,
+                    }
+                }
+            if Bucket == "denied-c":
+                raise ClientError(
+                    {"Error": {"Code": "AccessDenied", "Message": "Denied"}},
+                    "GetPublicAccessBlock",
+                )
+            return {
+                "PublicAccessBlockConfiguration": {
+                    "BlockPublicAcls": False,
+                    "IgnorePublicAcls": True,
+                    "BlockPublicPolicy": True,
+                    "RestrictPublicBuckets": True,
+                }
+            }
+
+        def get_policy(Bucket):
+            if Bucket == "denied-c":
+                raise ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "GetBucketPolicy")
+            raise ClientError({"Error": {"Code": "NoSuchBucketPolicy", "Message": "None"}}, "GetBucketPolicy")
+
+        def get_encryption(Bucket):
+            if Bucket == "denied-c":
+                raise ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "GetBucketEncryption")
+            return {"ServerSideEncryptionConfiguration": {"Rules": []}}
+
+        def get_versioning(Bucket):
+            if Bucket == "denied-c":
+                raise ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "GetBucketVersioning")
+            if Bucket == "exposed-a":
+                time.sleep(0.03)
+            return {}
+
+        def get_lifecycle(Bucket):
+            if Bucket == "denied-c":
+                raise ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "GetBucketLifecycleConfiguration")
+            return {
+                "Rules": [{
+                    "ID": "abort-mpu",
+                    "Status": "Enabled",
+                    "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 7},
+                }]
+            }
+
+        mock_s3.get_bucket_location.side_effect = get_location
+        mock_s3.get_public_access_block.side_effect = get_pab
+        mock_s3.get_bucket_policy.side_effect = get_policy
+        mock_s3.get_bucket_encryption.side_effect = get_encryption
+        mock_s3.get_bucket_versioning.side_effect = get_versioning
+        mock_s3.get_bucket_lifecycle_configuration.side_effect = get_lifecycle
+        mock_engine.client = MagicMock(return_value=mock_s3)
+
+        public_findings = mock_engine.scan_public_s3()
+        hardening_findings = mock_engine.scan_s3_hardening()
+
+        # Shared client & bucket inventory
+        mock_engine.client.assert_called_once_with("s3")
+        mock_s3.list_buckets.assert_called_once()
+
+        # Exposed buckets resolve location once during scan_public_s3 and reuse it in scan_s3_hardening.
+        assert sorted(location_calls) == sorted(bucket_names)
+        assert len(location_calls) == len(bucket_names)
+
+        # Deterministic ordering matching list_buckets
+        assert [f["resource_id"] for f in public_findings] == ["exposed-a", "exposed-d"]
+        assert [f["region"] for f in public_findings] == ["us-west-2", "us-east-1"]
+        assert [f["resource_id"] for f in hardening_findings] == ["exposed-a", "private-b", "exposed-d"]
+        assert [f["region"] for f in hardening_findings] == ["us-west-2", "ap-south-1", "us-east-1"]
+
+    def test_s3_caches_do_not_cache_failures(self, mock_engine):
+        mock_s3 = MagicMock()
+        mock_s3.list_buckets.side_effect = [
+            ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "ListBuckets"),
+            {"Buckets": [{"Name": "retry-bucket"}]},
+        ]
+        mock_s3.get_public_access_block.side_effect = ClientError(
+            {"Error": {"Code": "NoSuchPublicAccessBlockConfiguration", "Message": "None"}},
+            "GetPublicAccessBlock",
+        )
+        mock_s3.get_bucket_location.side_effect = [
+            ClientError({"Error": {"Code": "AccessDenied", "Message": "Denied"}}, "GetBucketLocation"),
+            {"LocationConstraint": "eu-west-1"},
+        ]
+        mock_s3.get_bucket_policy.side_effect = ClientError(
+            {"Error": {"Code": "NoSuchBucketPolicy", "Message": "None"}}, "GetBucketPolicy"
+        )
+        mock_s3.get_bucket_encryption.return_value = {"ServerSideEncryptionConfiguration": {"Rules": []}}
+        mock_s3.get_bucket_versioning.return_value = {}
+        mock_s3.get_bucket_lifecycle_configuration.return_value = {
+            "Rules": [{"Status": "Enabled", "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 7}}]
+        }
+        mock_engine.client = MagicMock(return_value=mock_s3)
+
+        with pytest.raises(ClientError):
+            mock_engine.scan_public_s3()
+
+        # Failed list_buckets was not cached; retry succeeds.
+        public_findings = mock_engine.scan_public_s3()
+        assert len(public_findings) == 1
+        assert public_findings[0]["region"] == "global"
+
+        # Failed get_bucket_location was not cached; scan_s3_hardening resolves the real region.
+        hardening_findings = mock_engine.scan_s3_hardening()
+        assert len(hardening_findings) == 1
+        assert hardening_findings[0]["region"] == "eu-west-1"
+        assert mock_s3.list_buckets.call_count == 2
+        assert mock_s3.get_bucket_location.call_count == 2
+
+    def test_s3_scans_execute_per_bucket_checks_in_bounded_parallel(self, mock_engine):
+        bucket_count = 12
+        delay_sec = 0.03
+        bucket_names = [f"bucket-{i:02d}" for i in range(bucket_count)]
+
+        mock_s3 = MagicMock()
+        mock_s3.list_buckets.return_value = {
+            "Buckets": [{"Name": name} for name in bucket_names]
+        }
+        mock_s3.get_bucket_location.return_value = {"LocationConstraint": "us-east-1"}
+
+        state_lock = threading.Lock()
+        active = 0
+        peak_active = 0
+
+        def slow_pab(Bucket):
+            nonlocal active, peak_active
+            with state_lock:
+                active += 1
+                peak_active = max(peak_active, active)
+            try:
+                time.sleep(delay_sec)
+            finally:
+                with state_lock:
+                    active -= 1
+            raise ClientError(
+                {"Error": {"Code": "NoSuchPublicAccessBlockConfiguration", "Message": "None"}},
+                "GetPublicAccessBlock",
+            )
+
+        mock_s3.get_public_access_block.side_effect = slow_pab
+        mock_engine.client = MagicMock(return_value=mock_s3)
+
+        started = time.monotonic()
+        findings = mock_engine.scan_public_s3()
+        elapsed = time.monotonic() - started
+
+        assert [f["resource_id"] for f in findings] == bucket_names
+        assert 2 <= peak_active <= MAX_PARALLEL_S3_BUCKETS
+        # Sequential execution would take at least 12 * 0.03s = 0.36s.
+        assert elapsed < (bucket_count * delay_sec) * 0.7
+
     def test_execute_full_scan_services_filter(self, mock_engine):
         assert "ec2" in SCANNER_GROUPS and "s3" in SCANNER_GROUPS
         assert normalize_service_filter(["security_groups", "bedrock"]) == {"sg", "ai"}
@@ -1938,6 +2315,345 @@ class TestHardenedScannersAndEscaping:
             build_terraform_onboarding_module("", "123456789012")
         with pytest.raises(ValueError, match="12-digit"):
             build_terraform_onboarding_module("ext-ok", "not-an-account")
+
+
+class TestCloudWatchBatchingAndScanCache:
+    """Tests for batched CloudWatch GetMetricData, AccessDenied fallback, and shared per-scan cache."""
+
+    @pytest.fixture
+    def mock_engine(self):
+        aws_pricing.clear_memory_cache()
+        with patch("aws_engine.boto3.Session"):
+            return AWSEngine(region="us-east-1")
+
+    def test_batch_metric_values_pagination_and_valid_query_ids(self, mock_engine):
+        """_batch_metric_values follows NextToken pages and uses AWS-valid lowercase query IDs."""
+        import re
+
+        mock_cw = MagicMock()
+        seen_ids = []
+
+        def fake_get_metric_data(**kwargs):
+            queries = kwargs["MetricDataQueries"]
+            for q in queries:
+                qid = q["Id"]
+                assert re.fullmatch(r"[a-z][a-z0-9_]*", qid), f"Invalid query ID: {qid}"
+                assert "-" not in qid
+                seen_ids.append(qid)
+            if kwargs.get("NextToken") is None:
+                return {
+                    "MetricDataResults": [
+                        {"Id": "m_0", "Values": [1.5, 2.0]},
+                        {"Id": "m_1", "Values": [10.0]},
+                    ],
+                    "NextToken": "page-2",
+                }
+            return {
+                "MetricDataResults": [
+                    {"Id": "m_0", "Values": [2.5]},
+                    {"Id": "m_1", "Values": [20.0, 30.0]},
+                ]
+            }
+
+        mock_cw.get_metric_data.side_effect = fake_get_metric_data
+
+        queries = [
+            {
+                "key": ("i-0abc-123", "CPUUtilization"),
+                "namespace": "AWS/EC2",
+                "metric_name": "CPUUtilization",
+                "dimensions": [{"Name": "InstanceId", "Value": "i-0abc-123"}],
+                "statistic": "Average",
+            },
+            {
+                "key": ("i-0abc-123", "NetworkIn"),
+                "namespace": "AWS/EC2",
+                "metric_name": "NetworkIn",
+                "dimensions": [{"Name": "InstanceId", "Value": "i-0abc-123"}],
+                "statistic": "Average",
+            },
+        ]
+
+        res = mock_engine._batch_metric_values(mock_cw, queries)
+        assert mock_cw.get_metric_data.call_count == 2
+        assert res[("i-0abc-123", "CPUUtilization")] == [1.5, 2.0, 2.5]
+        assert res[("i-0abc-123", "NetworkIn")] == [10.0, 20.0, 30.0]
+
+    def test_batch_metric_values_chunks_over_500_queries(self, mock_engine):
+        """More than 500 metrics are split into chunks of at most 500 MetricDataQueries."""
+        mock_cw = MagicMock()
+        chunk_sizes = []
+
+        def fake_get_metric_data(**kwargs):
+            queries = kwargs["MetricDataQueries"]
+            chunk_sizes.append(len(queries))
+            return {
+                "MetricDataResults": [
+                    {"Id": q["Id"], "Values": [float(idx)]}
+                    for idx, q in enumerate(queries)
+                ]
+            }
+
+        mock_cw.get_metric_data.side_effect = fake_get_metric_data
+
+        queries = [
+            {
+                "key": f"db-{i}",
+                "namespace": "AWS/RDS",
+                "metric_name": "DatabaseConnections",
+                "dimensions": [{"Name": "DBInstanceIdentifier", "Value": f"db-{i}"}],
+                "statistic": "Maximum",
+            }
+            for i in range(505)
+        ]
+
+        res = mock_engine._batch_metric_values(mock_cw, queries)
+        assert chunk_sizes == [500, 5]
+        assert mock_cw.get_metric_data.call_count == 2
+        assert len(res) == 505
+        assert res["db-0"] == [0.0]
+        assert res["db-499"] == [499.0]
+        assert res["db-500"] == [0.0]
+        assert res["db-504"] == [4.0]
+
+    def test_access_denied_falls_back_to_get_metric_statistics_and_caches_flag(self, mock_engine, caplog):
+        """AccessDenied on GetMetricData logs info and falls back to get_metric_statistics for the scan."""
+        now = datetime.now(timezone.utc)
+        mock_ec2 = MagicMock()
+        mock_rds = MagicMock()
+        mock_cw = MagicMock()
+        mock_asg = MagicMock()
+
+        ec2_pag = MagicMock()
+        ec2_pag.paginate.return_value = [{
+            "Reservations": [{"Instances": [{
+                "InstanceId": "i-fallback-1",
+                "InstanceType": "t3.medium",
+                "LaunchTime": now - timedelta(days=5),
+            }]}]
+        }]
+        mock_ec2.get_paginator.return_value = ec2_pag
+
+        asg_pag = MagicMock()
+        asg_pag.paginate.return_value = [{"AutoScalingInstances": []}]
+        mock_asg.get_paginator.return_value = asg_pag
+
+        rds_pag = MagicMock()
+        rds_pag.paginate.return_value = [{
+            "DBInstances": [{
+                "DBInstanceIdentifier": "db-fallback-1",
+                "DBInstanceClass": "db.t3.small",
+                "DBInstanceStatus": "available",
+                "Engine": "postgres",
+            }]
+        }]
+        mock_rds.get_paginator.return_value = rds_pag
+
+        mock_cw.get_metric_data.side_effect = ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": "Not authorized for GetMetricData"}},
+            "GetMetricData",
+        )
+
+        def fake_get_metric_statistics(**kwargs):
+            ns = kwargs["Namespace"]
+            mname = kwargs["MetricName"]
+            if ns == "AWS/EC2" and mname == "CPUUtilization":
+                return {"Datapoints": [{"Average": 2.0}]}
+            if ns == "AWS/EC2" and mname == "NetworkIn":
+                return {"Datapoints": [{"Average": 50.0}]}
+            if ns == "AWS/RDS" and mname == "DatabaseConnections":
+                return {"Datapoints": [{"Maximum": 0.0}]}
+            return {"Datapoints": []}
+
+        mock_cw.get_metric_statistics.side_effect = fake_get_metric_statistics
+
+        clients = {
+            "ec2": mock_ec2,
+            "rds": mock_rds,
+            "cloudwatch": mock_cw,
+            "autoscaling": mock_asg,
+        }
+        mock_engine.session.client.side_effect = lambda svc, **kw: clients.get(svc, MagicMock())
+
+        with caplog.at_level("INFO", logger="aws_engine"):
+            findings = mock_engine.execute_full_scan(include_global=False, services=["ec2", "rds"])
+
+        # GetMetricData attempted only once for the entire scan before falling back
+        assert mock_cw.get_metric_data.call_count == 1
+        assert mock_cw.get_metric_statistics.call_count == 3  # CPU, NetworkIn, RDS Connections
+        assert any("GetMetricData denied" in rec.message for rec in caplog.records)
+
+        by_id = {f["resource_id"]: f for f in findings}
+        assert by_id["i-fallback-1"]["issue"] == "Idle Instance"
+        assert by_id["db-fallback-1"]["issue"] == "Idle Database Instance"
+        # Scan cache cleared after execute_full_scan
+        assert mock_engine._scan_cache is None
+
+    def test_execute_full_scan_deduplicates_ec2_asg_cpu_and_cloudwatch_client(self, mock_engine):
+        """scan_zombie_ec2 + scan_scaling_candidates inside execute_full_scan query EC2, ASG, and CPU once."""
+        now = datetime.now(timezone.utc)
+        mock_ec2 = MagicMock()
+        mock_asg = MagicMock()
+        mock_cw = MagicMock()
+
+        instances = [
+            {
+                "InstanceId": "i-idle-001",
+                "InstanceType": "t3.large",
+                "LaunchTime": now - timedelta(days=10),
+            },
+            {
+                "InstanceId": "i-rightsize-002",
+                "InstanceType": "m5.xlarge",
+                "LaunchTime": now - timedelta(days=10),
+            },
+        ]
+
+        running_pag = MagicMock()
+        running_pag.paginate.return_value = [{"Reservations": [{"Instances": instances}]}]
+        stopped_pag = MagicMock()
+        stopped_pag.paginate.return_value = [{"Reservations": []}]
+
+        describe_calls = []
+
+        def ec2_get_paginator(name):
+            if name == "describe_instances":
+                p = MagicMock()
+
+                def paginate(**kwargs):
+                    states = kwargs.get("Filters", [{}])[0].get("Values", [])
+                    describe_calls.append(tuple(states))
+                    if states == ["running"]:
+                        return [{"Reservations": [{"Instances": instances}]}]
+                    return [{"Reservations": []}]
+
+                p.paginate.side_effect = paginate
+                return p
+            return MagicMock()
+
+        mock_ec2.get_paginator.side_effect = ec2_get_paginator
+
+        asg_pag = MagicMock()
+        asg_pag.paginate.return_value = [{
+            "AutoScalingInstances": [
+                {"InstanceId": "i-rightsize-002", "AutoScalingGroupName": "app-asg"}
+            ]
+        }]
+        mock_asg.get_paginator.return_value = asg_pag
+
+        cpu_queries_seen = []
+
+        def fake_get_metric_data(**kwargs):
+            results = []
+            for q in kwargs["MetricDataQueries"]:
+                metric = q["MetricStat"]["Metric"]
+                mname = metric["MetricName"]
+                iid = metric["Dimensions"][0]["Value"]
+                if mname == "CPUUtilization":
+                    cpu_queries_seen.append(iid)
+                    vals = [1.5] if iid == "i-idle-001" else [7.0]
+                elif mname == "NetworkIn":
+                    vals = [50.0] if iid == "i-idle-001" else [5000.0]
+                else:
+                    vals = []
+                results.append({"Id": q["Id"], "Values": vals})
+            return {"MetricDataResults": results}
+
+        mock_cw.get_metric_data.side_effect = fake_get_metric_data
+
+        client_creations = []
+
+        def session_client(svc, **kwargs):
+            client_creations.append(svc)
+            if svc == "ec2":
+                return mock_ec2
+            if svc == "autoscaling":
+                return mock_asg
+            if svc == "cloudwatch":
+                return mock_cw
+            return MagicMock()
+
+        mock_engine.session.client.side_effect = session_client
+
+        findings = mock_engine.execute_full_scan(include_global=False, services=["ec2"])
+
+        # describe_instances for running called once (not twice across zombie + scaling)
+        assert describe_calls.count(("running",)) == 1
+        # describe_auto_scaling_instances called once
+        assert asg_pag.paginate.call_count == 1
+        # CloudWatch GetMetricData called once total, and CPUUtilization queried once per instance
+        assert mock_cw.get_metric_data.call_count == 1
+        assert sorted(cpu_queries_seen) == ["i-idle-001", "i-rightsize-002"]
+        # CloudWatch, EC2, and AutoScaling clients each created at most once
+        assert client_creations.count("cloudwatch") == 1
+        assert client_creations.count("ec2") == 1
+        assert client_creations.count("autoscaling") == 1
+        # Cache cleared after scan
+        assert mock_engine._scan_cache is None
+
+        by_id = {f["resource_id"]: f for f in findings}
+        assert by_id["i-idle-001"]["issue"] == "Idle Instance"
+        assert by_id["i-rightsize-002"]["issue"] == "Scaling Candidate"
+        assert by_id["i-rightsize-002"]["metrics"]["auto_scaling_group"] == "app-asg"
+
+    def test_standalone_scan_scaling_candidates_without_prior_zombie_scan(self, mock_engine):
+        """Standalone scan_scaling_candidates fetches EC2, ASGs, and CPUUtilization via GetMetricData."""
+        now = datetime.now(timezone.utc)
+        mock_ec2 = MagicMock()
+        mock_asg = MagicMock()
+        mock_cw = MagicMock()
+
+        ec2_pag = MagicMock()
+        ec2_pag.paginate.return_value = [{
+            "Reservations": [{"Instances": [{
+                "InstanceId": "i-standalone-scale",
+                "InstanceType": "m5.large",
+                "LaunchTime": now - timedelta(days=7),
+            }]}]
+        }]
+        mock_ec2.get_paginator.return_value = ec2_pag
+
+        asg_pag = MagicMock()
+        asg_pag.paginate.return_value = [{"AutoScalingInstances": []}]
+        mock_asg.get_paginator.return_value = asg_pag
+
+        mock_cw.get_metric_data.return_value = {
+            "MetricDataResults": [{"Id": "m_0", "Values": [6.5, 7.5]}]
+        }
+
+        mock_engine.session.client.side_effect = lambda svc, **kw: {
+            "ec2": mock_ec2,
+            "autoscaling": mock_asg,
+            "cloudwatch": mock_cw,
+        }[svc]
+
+        findings = mock_engine.scan_scaling_candidates()
+        assert len(findings) == 1
+        assert findings[0]["resource_id"] == "i-standalone-scale"
+        assert findings[0]["issue"] == "Scaling Candidate"
+        assert findings[0]["metrics"]["average_cpu"] == 7.0
+        assert findings[0]["metrics"]["suggested_type"] == "m5.medium"
+        assert mock_cw.get_metric_data.call_count == 1
+        assert mock_engine._scan_cache is None
+
+    def test_iam_policy_templates_include_get_metric_data_and_statistics(self):
+        """All read-only IAM templates grant both cloudwatch:GetMetricData and GetMetricStatistics."""
+        tf = build_terraform_onboarding_module("ext-123", "123456789012")
+        assert '"cloudwatch:GetMetricData"' in tf
+        assert '"cloudwatch:GetMetricStatistics"' in tf
+
+        with open(os.path.join(_BACKEND_DIR, "app.py"), encoding="utf-8") as fh:
+            app_src = fh.read()
+        assert "- cloudwatch:GetMetricData" in app_src
+        assert "- cloudwatch:GetMetricStatistics" in app_src
+        assert '"cloudwatch:GetMetricData"' in app_src
+        assert '"cloudwatch:GetMetricStatistics"' in app_src
+
+        with open(os.path.join(_BACKEND_DIR, "mcp_server.py"), encoding="utf-8") as fh:
+            mcp_src = fh.read()
+        assert '"cloudwatch:GetMetricData"' in mcp_src
+        assert '"cloudwatch:GetMetricStatistics"' in mcp_src
+
 
 
 
