@@ -776,7 +776,7 @@ class ActionLogRequest(BaseModel):
 
 
 class ScanScheduleRequest(BaseModel):
-    connection_id: int
+    connection_id: Optional[int] = None
     cadence: Literal["daily", "weekly"] = "daily"
     regions: list[str] = Field(default_factory=lambda: ["us-east-1"], min_length=1, max_length=25)
     use_ai: bool = False
@@ -790,6 +790,10 @@ class ScanScheduleRequest(BaseModel):
         if "all" in cleaned and len(cleaned) > 1:
             return ["all"]
         return list(dict.fromkeys(cleaned))
+
+
+class ScanScheduleUpdateRequest(BaseModel):
+    enabled: bool
 
 
 class SubscriptionUpgradeRequest(BaseModel):
@@ -3959,7 +3963,20 @@ def create_scan_schedule(
 ):
     uid = current_user["uid"]
     _require_feature(db, uid, "scheduled_scans")
-    conn = _resolve_owned_connection(db, uid, request.connection_id)
+    if request.connection_id is not None:
+        conn = _resolve_owned_connection(db, uid, request.connection_id)
+    else:
+        conn = (
+            db.query(AwsConnection)
+            .filter(
+                AwsConnection.user_id == uid,
+                AwsConnection.is_default == True,  # noqa: E712
+                AwsConnection.role_arn.isnot(None),
+                AwsConnection.role_arn != "",
+            )
+            .order_by(AwsConnection.updated_at.desc())
+            .first()
+        )
     if not conn or not (conn.role_arn or "").strip():
         raise HTTPException(status_code=400, detail="A connected AWS IAM role is required for scheduled scans.")
 
@@ -3981,6 +3998,33 @@ def create_scan_schedule(
         next_run_at=next_run,
     )
     db.add(schedule)
+    db.commit()
+    db.refresh(schedule)
+    return {"status": "success", "schedule": _serialize_schedule(schedule)}
+
+
+@app.patch("/api/schedules/{schedule_id}")
+def update_scan_schedule(
+    schedule_id: str,
+    request: ScanScheduleUpdateRequest,
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_tenant_db),
+):
+    uid = current_user["uid"]
+    _require_feature(db, uid, "scheduled_scans")
+    schedule = (
+        db.query(ScanSchedule)
+        .filter(ScanSchedule.id == schedule_id, ScanSchedule.user_id == uid)
+        .first()
+    )
+    if schedule is None:
+        raise HTTPException(status_code=404, detail="Schedule not found.")
+    was_enabled = bool(schedule.enabled)
+    schedule.enabled = request.enabled
+    if request.enabled and not was_enabled:
+        now = utcnow()
+        if schedule.next_run_at is None or schedule.next_run_at <= now:
+            schedule.next_run_at = now + timedelta(days=1 if schedule.cadence == "daily" else 7)
     db.commit()
     db.refresh(schedule)
     return {"status": "success", "schedule": _serialize_schedule(schedule)}

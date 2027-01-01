@@ -2728,6 +2728,64 @@
   white-space: nowrap;
 }
 
+.scheduleStatusActive {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: var(--success-bg);
+  border: 1px solid var(--success-border);
+  color: var(--success);
+  flex-shrink: 0;
+}
+
+.scheduleStatusPaused {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-default);
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.scheduleRowActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.toggleScheduleBtn {
+  background: transparent;
+  border: 1px solid var(--border-default);
+  color: var(--text-primary);
+  padding: 6px 10px;
+  font-family: "Jost", sans-serif;
+  font-size: 10px;
+  text-transform: uppercase;
+  cursor: pointer;
+  border-radius: 6px;
+  transition: all 0.2s ease;
+  font-weight: 600;
+}
+
+.toggleScheduleBtn:hover:not(:disabled) {
+  background: var(--bg-subtle);
+  border-color: var(--accent-strong);
+  color: var(--accent-strong);
+}
+
+.toggleScheduleBtn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 /* Saved AWS Accounts / Client Workspaces Switcher */
 .connectionsCard {
   background: var(--bg-surface);

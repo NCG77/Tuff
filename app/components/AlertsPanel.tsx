@@ -9,6 +9,7 @@ import { formatTimestamp } from "@/app/lib/format";
 import {
   ALERT_RESOURCE_TYPES,
   type AlertConfig,
+  type AwsConnectionItem,
   type NotificationChannel,
   type ScanSchedule,
   type TierEntitlements,
@@ -40,6 +41,29 @@ interface AlertsPanelProps {
   onRemoveAlert: (alertId: string) => void;
   entitlements?: TierEntitlements | null;
   onUpgradeClick?: () => void;
+  initialConnections?: AwsConnectionItem[];
+  initialSchedules?: ScanSchedule[];
+}
+
+function formatConnectionOptionLabel(conn: AwsConnectionItem): string {
+  const base = conn.account_alias
+    ? `${conn.account_alias} (${conn.role_arn})`
+    : conn.role_arn;
+  return conn.is_default ? `${base} · Default` : base;
+}
+
+function formatScheduleAccountLabel(
+  connectionId: number | null | undefined,
+  connections: AwsConnectionItem[],
+): string {
+  if (connectionId != null) {
+    const match = connections.find((c) => Number(c.id) === Number(connectionId));
+    if (match) {
+      return match.account_alias || match.role_arn;
+    }
+    return `Account #${connectionId}`;
+  }
+  return "Default AWS account";
 }
 
 function maskWebhookUrl(url: string): string {
@@ -59,6 +83,8 @@ export default function AlertsPanel({
   onRemoveAlert,
   entitlements,
   onUpgradeClick,
+  initialConnections,
+  initialSchedules,
 }: AlertsPanelProps) {
   const { user } = useAuth();
   const digestErrorId = useId();
@@ -82,9 +108,19 @@ export default function AlertsPanel({
   const [digestNotice, setDigestNotice] = useState<string | null>(null);
 
   // Self-serve scheduled scans state
-  const [schedules, setSchedules] = useState<ScanSchedule[]>([]);
+  const [awsConnections, setAwsConnections] = useState<AwsConnectionItem[]>(
+    () => (initialConnections ?? []).filter((c) => Boolean(c.role_arn) && c.id != null),
+  );
+  const [connectionsLoadedFor, setConnectionsLoadedFor] = useState<string | null>(null);
+  const [selectedConnectionId, setSelectedConnectionId] = useState<string>(() => {
+    const configured = (initialConnections ?? []).filter((c) => Boolean(c.role_arn) && c.id != null);
+    const preferred = configured.find((c) => c.is_default) ?? configured[0];
+    return preferred?.id != null ? String(preferred.id) : "";
+  });
+  const [schedules, setSchedules] = useState<ScanSchedule[]>(() => initialSchedules ?? []);
   const [schedulesLoadedFor, setSchedulesLoadedFor] = useState<string | null>(null);
   const [savingSchedule, setSavingSchedule] = useState(false);
+  const [togglingScheduleIds, setTogglingScheduleIds] = useState<Record<string, boolean>>({});
   const [scheduleCadence, setScheduleCadence] = useState<"daily" | "weekly">("daily");
   const [scheduleRegions, setScheduleRegions] = useState<string[]>(["us-east-1"]);
   const [scheduleUseAi, setScheduleUseAi] = useState(false);
@@ -94,6 +130,8 @@ export default function AlertsPanel({
 
   const loadingChannels = Boolean(user && !notificationsLocked && channelsLoadedFor !== user.uid);
   const loadingSchedules = Boolean(user && !schedulesLocked && schedulesLoadedFor !== user.uid);
+  const loadingConnections = Boolean(user && !schedulesLocked && connectionsLoadedFor !== user.uid);
+  const hasConfiguredConnections = awsConnections.length > 0;
 
   const orderedAlerts = useMemo(
     () =>
@@ -177,6 +215,44 @@ export default function AlertsPanel({
     };
 
     void loadSchedules();
+    return () => {
+      cancelled = true;
+    };
+  }, [user, schedulesLocked]);
+
+  useEffect(() => {
+    if (!user || schedulesLocked) return;
+    let cancelled = false;
+    const uid = user.uid;
+
+    const loadConnections = async () => {
+      try {
+        const token = await user.getIdToken();
+        if (cancelled) return;
+        const res = await fetch(api.endpoints.awsOnboarding, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        if (cancelled) return;
+        const rawList = Array.isArray(data?.connections) ? (data.connections as AwsConnectionItem[]) : [];
+        const configured = rawList.filter((c) => Boolean(c.role_arn) && c.id != null);
+        setAwsConnections(configured);
+        setSelectedConnectionId((prev) => {
+          if (prev && configured.some((c) => String(c.id) === prev)) {
+            return prev;
+          }
+          const preferred = configured.find((c) => c.is_default) ?? configured[0];
+          return preferred?.id != null ? String(preferred.id) : "";
+        });
+      } catch {
+        // Non-fatal on initial load.
+      } finally {
+        if (!cancelled) setConnectionsLoadedFor(uid);
+      }
+    };
+
+    void loadConnections();
     return () => {
       cancelled = true;
     };
@@ -304,6 +380,15 @@ export default function AlertsPanel({
   const handleCreateSchedule = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || schedulesLocked) return;
+    if (!selectedConnectionId || !hasConfiguredConnections) {
+      setScheduleError("Connect an AWS IAM role before creating a scan schedule.");
+      return;
+    }
+    const parsedConnectionId = Number(selectedConnectionId);
+    if (!Number.isInteger(parsedConnectionId) || parsedConnectionId <= 0) {
+      setScheduleError("Select a valid AWS account for this scan schedule.");
+      return;
+    }
     if (scheduleRegions.length === 0) {
       setScheduleError("Select at least one AWS region.");
       return;
@@ -322,6 +407,7 @@ export default function AlertsPanel({
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
+          connection_id: parsedConnectionId,
           cadence: scheduleCadence,
           regions: scheduleRegions,
           use_ai: scheduleUseAi,
@@ -341,6 +427,64 @@ export default function AlertsPanel({
       setScheduleError(networkErrorMessage());
     } finally {
       setSavingSchedule(false);
+    }
+  };
+
+  const handleToggleSchedule = async (schedule: ScanSchedule) => {
+    if (!user) return;
+    const key = String(schedule.id);
+    if (togglingScheduleIds[key]) return;
+
+    const prevEnabled = schedule.enabled !== false;
+    const nextEnabled = !prevEnabled;
+
+    setTogglingScheduleIds((prev) => ({ ...prev, [key]: true }));
+    setSchedules((curr) =>
+      curr.map((item) =>
+        item.id === schedule.id ? { ...item, enabled: nextEnabled } : item,
+      ),
+    );
+    setScheduleError(null);
+    setScheduleNotice(null);
+
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch(api.endpoints.scheduleById(schedule.id), {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ enabled: nextEnabled }),
+      });
+      if (!res.ok) {
+        setSchedules((curr) =>
+          curr.map((item) =>
+            item.id === schedule.id ? { ...item, enabled: prevEnabled } : item,
+          ),
+        );
+        setScheduleError(await extractErrorMessage(res, "Could not update scan schedule."));
+        return;
+      }
+      const data = await res.json();
+      const updated: ScanSchedule = data.schedule || data;
+      setSchedules((curr) =>
+        curr.map((item) => (item.id === schedule.id ? { ...item, ...updated } : item)),
+      );
+      setScheduleNotice(nextEnabled ? "Scheduled scan resumed." : "Scheduled scan paused.");
+    } catch {
+      setSchedules((curr) =>
+        curr.map((item) =>
+          item.id === schedule.id ? { ...item, enabled: prevEnabled } : item,
+        ),
+      );
+      setScheduleError(networkErrorMessage());
+    } finally {
+      setTogglingScheduleIds((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
     }
   };
 
@@ -578,6 +722,35 @@ export default function AlertsPanel({
 
             <form onSubmit={handleCreateSchedule} className={styles.awsForm}>
               <div className={styles.awsInlineFields}>
+                <FormField
+                  label="AWS Account"
+                  className={styles.formGroup}
+                  invalid={Boolean(scheduleError && !selectedConnectionId)}
+                  externalErrorId={scheduleError ? scheduleErrorId : undefined}
+                >
+                  {(fieldProps) => (
+                    <select
+                      {...fieldProps}
+                      value={selectedConnectionId}
+                      onChange={(e) => setSelectedConnectionId(e.target.value)}
+                      disabled={loadingConnections || !hasConfiguredConnections}
+                      className={styles.formInput}
+                    >
+                      {loadingConnections ? (
+                        <option value="">Loading AWS accounts…</option>
+                      ) : !hasConfiguredConnections ? (
+                        <option value="">No connected AWS accounts</option>
+                      ) : (
+                        awsConnections.map((conn) => (
+                          <option key={String(conn.id)} value={String(conn.id)}>
+                            {formatConnectionOptionLabel(conn)}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  )}
+                </FormField>
+
                 <div className={styles.formGroup}>
                   <label htmlFor="schedule-cadence">Cadence</label>
                   <select
@@ -603,6 +776,12 @@ export default function AlertsPanel({
                   </label>
                 </div>
               </div>
+
+              {!loadingConnections && !hasConfiguredConnections && (
+                <p role="status" className={styles.awsError} style={{ margin: 0 }}>
+                  Connect an AWS IAM role in the Overview tab before creating a scheduled scan.
+                </p>
+              )}
 
               <CheckboxGroup
                 legend="Regions"
@@ -645,7 +824,7 @@ export default function AlertsPanel({
 
               <button
                 type="submit"
-                disabled={savingSchedule}
+                disabled={savingSchedule || loadingConnections || !hasConfiguredConnections}
                 className={styles.addAlertBtn}
                 style={{ alignSelf: "flex-start" }}
               >
@@ -659,34 +838,75 @@ export default function AlertsPanel({
               ) : schedules.length === 0 ? (
                 <div className={styles.emptyState}>No scheduled scans configured yet.</div>
               ) : (
-                schedules.map((s) => (
-                  <div key={s.id} className={styles.channelRow}>
-                    <div className={styles.channelInfo} style={{ flexWrap: "wrap" }}>
-                      <span className={styles.channelBadge}>
-                        {String(s.cadence).toUpperCase()}
-                      </span>
-                      <span className={styles.channelUrl}>
-                        {(s.regions ?? []).join(", ") || "us-east-1"}
-                        {s.send_digest ? " · digest on" : " · digest off"}
-                        {s.last_status ? ` · last: ${s.last_status}` : ""}
-                        {s.last_run_at ? ` (${formatTimestamp(s.last_run_at)})` : ""}
-                      </span>
-                      {s.last_error && (
-                        <span className={styles.awsError} style={{ width: "100%", margin: "0.2rem 0 0" }}>
-                          Last error: {s.last_error}
+                schedules.map((s) => {
+                  const isEnabled = s.enabled !== false;
+                  const isToggling = Boolean(togglingScheduleIds[String(s.id)]);
+                  const accountLabel = formatScheduleAccountLabel(
+                    s.connection_id,
+                    awsConnections,
+                  );
+                  return (
+                    <div key={s.id} className={styles.channelRow}>
+                      <div className={styles.channelInfo} style={{ flexWrap: "wrap" }}>
+                        <span className={styles.channelBadge}>
+                          {String(s.cadence).toUpperCase()}
                         </span>
-                      )}
+                        <span
+                          className={
+                            isEnabled ? styles.scheduleStatusActive : styles.scheduleStatusPaused
+                          }
+                        >
+                          {isEnabled ? "Active" : "Paused"}
+                        </span>
+                        <span className={styles.channelUrl}>
+                          {accountLabel}
+                          {" · "}
+                          {(s.regions ?? []).join(", ") || "us-east-1"}
+                          {s.send_digest ? " · digest on" : " · digest off"}
+                          {s.last_status ? ` · last: ${s.last_status}` : ""}
+                          {s.last_run_at ? ` (${formatTimestamp(s.last_run_at)})` : ""}
+                        </span>
+                        {s.last_error && (
+                          <span
+                            className={styles.awsError}
+                            style={{ width: "100%", margin: "0.2rem 0 0" }}
+                          >
+                            Last error: {s.last_error}
+                          </span>
+                        )}
+                      </div>
+                      <div className={styles.scheduleRowActions}>
+                        <button
+                          type="button"
+                          onClick={() => handleToggleSchedule(s)}
+                          disabled={isToggling}
+                          className={styles.toggleScheduleBtn}
+                          aria-label={
+                            isEnabled
+                              ? `Pause ${s.cadence} schedule for ${accountLabel}`
+                              : `Resume ${s.cadence} schedule for ${accountLabel}`
+                          }
+                        >
+                          {isToggling
+                            ? isEnabled
+                              ? "Pausing…"
+                              : "Resuming…"
+                            : isEnabled
+                              ? "Pause"
+                              : "Resume"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteSchedule(s.id)}
+                          className={styles.removeAlertBtn}
+                          aria-label={`Delete ${s.cadence} schedule`}
+                        >
+                          Delete
+                        </button>
+                      </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteSchedule(s.id)}
-                      className={styles.removeAlertBtn}
-                      aria-label={`Delete ${s.cadence} schedule`}
-                    >
-                      Delete
-                    </button>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </>

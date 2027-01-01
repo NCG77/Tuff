@@ -206,6 +206,71 @@ describe("Adopted form components accessibility semantics", () => {
     expect(html).toMatch(/<legend id="[^"]+-legend"[^>]*>Regions<\/legend>/);
     const regionCheckboxes = html.match(/type="checkbox"/g) ?? [];
     expect(regionCheckboxes.length).toBeGreaterThanOrEqual(7);
+
+    // AWS Account selector has a matching label htmlFor -> select id binding
+    const accountLabelFor = html.match(/<label for="([^"]+)">AWS Account<\/label>/)?.[1];
+    expect(accountLabelFor).toBeTruthy();
+    expect(html).toContain(`<select id="${accountLabelFor}"`);
+    // With zero configured connections, submit button is disabled and helper message is shown
+    expect(html).toContain("Connect an AWS IAM role in the Overview tab before creating a scheduled scan.");
+    expect(html).toMatch(/<button type="submit" disabled=""[^>]*>\+ Save Schedule<\/button>/);
+  });
+
+  it("AlertsPanel renders account selector options and accessible Pause/Resume schedule controls", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(AlertsPanel, {
+        alertConfigs: [],
+        triggeredAlerts: [],
+        onAddAlert: () => {},
+        onRemoveAlert: () => {},
+        initialConnections: [
+          {
+            id: 11,
+            role_arn: "arn:aws:iam::111111111111:role/ProdAudit",
+            region: "us-east-1",
+            account_alias: "Production",
+            is_default: true,
+          },
+          {
+            id: 12,
+            role_arn: "arn:aws:iam::222222222222:role/StagingAudit",
+            region: "us-west-2",
+            account_alias: "Staging",
+            is_default: false,
+          },
+        ],
+        initialSchedules: [
+          {
+            id: "sched-active",
+            connection_id: 11,
+            cadence: "daily",
+            regions: ["us-east-1"],
+            send_digest: true,
+            enabled: true,
+          },
+          {
+            id: "sched-paused",
+            connection_id: 12,
+            cadence: "weekly",
+            regions: ["us-west-2"],
+            send_digest: false,
+            enabled: false,
+          },
+        ],
+      }),
+    );
+
+    const accountLabelFor = html.match(/<label for="([^"]+)">AWS Account<\/label>/)?.[1];
+    expect(accountLabelFor).toBeTruthy();
+    expect(html).toContain(`<select id="${accountLabelFor}"`);
+    expect(html).toContain("Production (arn:aws:iam::111111111111:role/ProdAudit) · Default");
+    expect(html).toContain("Staging (arn:aws:iam::222222222222:role/StagingAudit)");
+
+    // Active and Paused badges and accessible Pause/Resume buttons
+    expect(html).toContain(">Active<");
+    expect(html).toContain(">Paused<");
+    expect(html).toContain('aria-label="Pause daily schedule for Production"');
+    expect(html).toContain('aria-label="Resume weekly schedule for Staging"');
   });
 
   it("AwsConnectForm binds IAM Role ARN helper paragraph via aria-describedby", () => {
