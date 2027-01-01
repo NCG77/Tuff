@@ -147,7 +147,12 @@ export default function AwsConnectForm({
         if (savedConn.account_alias) {
           setAccountAlias((prev) => prev || savedConn.account_alias || "");
         }
+        const numericSavedId =
+          savedConn.id !== undefined && savedConn.id !== null && Number.isFinite(Number(savedConn.id))
+            ? Number(savedConn.id)
+            : undefined;
         saveAwsConnection(user.uid, {
+          connectionId: numericSavedId,
           roleArn: savedConn.role_arn,
           region: savedConn.region || getPreferredRegion(),
           accountAlias: savedConn.account_alias || undefined,
@@ -383,7 +388,19 @@ export default function AwsConnectForm({
         return;
       }
 
+      let savedConnectionId: number | undefined;
+      try {
+        const savedPayload = await connRes.json();
+        const rawId = savedPayload?.connection?.id ?? savedPayload?.id;
+        if (rawId !== undefined && rawId !== null && Number.isFinite(Number(rawId))) {
+          savedConnectionId = Number(rawId);
+        }
+      } catch {
+        // Ignore if response has no JSON body.
+      }
+
       saveAwsConnection(user.uid, {
+        connectionId: savedConnectionId,
         roleArn: trimmedArn,
         region,
         accountAlias: trimmedAlias || undefined,
@@ -569,6 +586,7 @@ export default function AwsConnectForm({
 
       const nextRegion = conn.region || getPreferredRegion();
       saveAwsConnection(user.uid, {
+        connectionId: numericId,
         roleArn: conn.role_arn,
         region: nextRegion,
         accountAlias: conn.account_alias || undefined,
@@ -627,7 +645,14 @@ export default function AwsConnectForm({
         const replacement = remaining.find((c) => c.is_default) || remaining[0];
         if (replacement?.role_arn) {
           const nextRegion = replacement.region || getPreferredRegion();
+          const replacementId =
+            replacement.id !== undefined &&
+            replacement.id !== null &&
+            Number.isFinite(Number(replacement.id))
+              ? Number(replacement.id)
+              : undefined;
           saveAwsConnection(user.uid, {
+            connectionId: replacementId,
             roleArn: replacement.role_arn,
             region: nextRegion,
             accountAlias: replacement.account_alias || undefined,

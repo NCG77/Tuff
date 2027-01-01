@@ -454,19 +454,29 @@ Deletes a notification channel owned by the caller (`404` if not found).
 ### `POST /api/integrations/notifications/digest`
 *Requires Indie+ (`notifications`).* Dispatches a summary of the active role's latest completed or partial `InfrastructureLog` scan (plus drift deltas when `has_comparison: true`) to all enabled Slack, Discord, and Resend email channels.
 
+### `GET /api/integrations/github/config`
+*Requires Startup+ (`github_pr`).* Returns saved GitHub PR defaults (`repo`, `base_branch`, `file_path`) and masked credential status (`has_token`, `token_preview`) for the specified `connection_id` query parameter (or the caller's active default AWS connection). Never returns plaintext or encrypted tokens.
+
+### `PUT /api/integrations/github/config`
+*Requires Startup+ (`github_pr`).* Rate limit: `20` requests per `300s` per user. Upserts per-connection GitHub PR defaults and an optional repo-scoped GitHub token encrypted at rest with HKDF-SHA256 + AES-256-GCM (`backend/crypto.py`). Saving a token returns `503` when `TUFF_SECRET_ENCRYPTION_KEY` (or `ENCRYPTION_KEY`) is not configured. Passing `"revoke_token": true` clears the stored token while preserving repository defaults.
+
+### `DELETE /api/integrations/github/config`
+*Requires Startup+ (`github_pr`).* Deletes saved GitHub defaults and credentials for `connection_id` (or the active connection). Pass `?token_only=true` to revoke only the stored token while retaining repository defaults.
+
 ### `POST /api/integrations/github/pr`
 *Requires Startup+ (`github_pr`).* Rate limit: `10` requests per `300s` per user.
 
-Creates a branch from `base_branch` and opens a GitHub Pull Request containing a safe Markdown remediation proposal at `.tuff/remediations/<slug>.md` (referencing `file_path`, which must end in `.tf` or `.hcl`, without mutating live Terraform files directly).
+Creates a branch from `base_branch` and opens a GitHub Pull Request containing a safe Markdown remediation proposal at `.tuff/remediations/<slug>.md` (referencing `file_path`, which must end in `.tf` or `.hcl`, without mutating live Terraform files directly). When `repo`, `base_branch`, `file_path`, or `github_token` are omitted, Tuff resolves the saved per-connection defaults and encrypted credential for `connection_id` (or the active AWS connection); any field provided in the request overrides the saved default for that PR.
 
 **Request Body:**
 ```json
 {
+  "connection_id": 12,
   "repo": "owner/infra-repo",
   "file_path": "terraform/finops_remediations.tf",
   "base_branch": "main",
   "terraform_diff": "resource \"aws_s3_bucket_public_access_block\" \"b\" { ... }",
-  "github_token": "<GITHUB_PAT>",
+  "github_token": "<OPTIONAL_ONE_OFF_GITHUB_PAT>",
   "title": "Tuff FinOps Remediation",
   "branch_name": "tuff/remediation-s3",
   "resource_id": "my-bucket"

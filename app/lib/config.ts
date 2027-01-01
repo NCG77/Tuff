@@ -36,6 +36,7 @@ export const api = {
     iamLeastPrivilege: `${API_URL}/api/iam/least-privilege`,
     notifications: `${API_URL}/api/integrations/notifications`,
     notificationsDigest: `${API_URL}/api/integrations/notifications/digest`,
+    githubConfig: `${API_URL}/api/integrations/github/config`,
     githubPr: `${API_URL}/api/integrations/github/pr`,
     auditReport: `${API_URL}/api/reports/audit`,
   },

@@ -27,11 +27,18 @@ import {
   getPreferredRegion,
   loadAwsConnection,
 } from "@/app/lib/credentials";
+import {
+  deleteGithubConfig,
+  fetchGithubConfig,
+  saveGithubConfig,
+  submitGithubPr,
+} from "@/app/lib/githubPr";
 import type {
   DashboardTab,
   DryRunArtifact,
   ExecuteConfirmation,
   Finding,
+  GitHubIntegrationConfig,
   LeastPrivilegeResult,
   RemediationJob,
   ScanDriftSummary,
@@ -287,6 +294,10 @@ export default function FindingsPanel({
   const [prError, setPrError] = useState<string | null>(null);
   const [prSuccessUrl, setPrSuccessUrl] = useState<string | null>(null);
   const [prSuccessMsg, setPrSuccessMsg] = useState<string | null>(null);
+  const [savedGithubConfig, setSavedGithubConfig] = useState<GitHubIntegrationConfig | null>(null);
+  const [loadingGithubConfig, setLoadingGithubConfig] = useState(false);
+  const [savingGithubConfig, setSavingGithubConfig] = useState(false);
+  const [githubConfigNotice, setGithubConfigNotice] = useState<string | null>(null);
 
   // CloudTrail Least-Privilege IAM modal state
   const [showIamModal, setShowIamModal] = useState(false);
@@ -306,6 +317,34 @@ export default function FindingsPanel({
       setPrToken("");
     };
   }, []);
+
+  // Preload saved GitHub PR defaults and masked token status when the drawer opens.
+  useEffect(() => {
+    if (!showPrDrawer || !canUseGithubPr || !user) return;
+    let cancelled = false;
+    const loadDefaults = async () => {
+      setLoadingGithubConfig(true);
+      try {
+        const token = await user.getIdToken();
+        if (cancelled) return;
+        const conn = loadAwsConnection(user.uid);
+        const { config } = await fetchGithubConfig(token, conn?.connectionId);
+        if (cancelled) return;
+        setSavedGithubConfig(config);
+        if (config) {
+          if (config.repo) setPrRepo(config.repo);
+          if (config.base_branch) setPrBaseBranch(config.base_branch);
+          if (config.file_path) setPrFilePath(config.file_path);
+        }
+      } finally {
+        if (!cancelled) setLoadingGithubConfig(false);
+      }
+    };
+    void loadDefaults();
+    return () => {
+      cancelled = true;
+    };
+  }, [showPrDrawer, canUseGithubPr, user]);
 
   // Announce remediation execution state transitions (activeJobs and approved sets).
   const hasMountedExecutionRef = useRef(false);
@@ -358,6 +397,7 @@ export default function FindingsPanel({
     setPrError(null);
     setPrSuccessUrl(null);
     setPrSuccessMsg(null);
+    setGithubConfigNotice(null);
     if (finding) {
       setPrTitle(`chore(tuff): remediate ${finding.type} on ${finding.id}`);
     }
@@ -478,14 +518,103 @@ export default function FindingsPanel({
     [user],
   );
 
+  const handleSaveGithubDefaults = async () => {
+    if (!user) return;
+    if (!prRepo.trim() || !prFilePath.trim()) {
+      setPrError("Repository and Terraform file path are required to save defaults.");
+      return;
+    }
+
+    setSavingGithubConfig(true);
+    setPrError(null);
+    setGithubConfigNotice(null);
+
+    try {
+      const token = await user.getIdToken();
+      const conn = loadAwsConnection(user.uid);
+      const { config, error } = await saveGithubConfig(token, {
+        connectionId: conn?.connectionId,
+        repo: prRepo,
+        baseBranch: prBaseBranch,
+        filePath: prFilePath,
+        githubToken: prToken.trim() || undefined,
+      });
+      if (error || !config) {
+        setPrError(error || "Could not save GitHub defaults.");
+        return;
+      }
+      setSavedGithubConfig(config);
+      if (prToken.trim()) {
+        setPrToken("");
+      }
+      setGithubConfigNotice(
+        config.has_token
+          ? `Saved defaults and encrypted token (${config.token_preview || "••••"}) for this AWS connection.`
+          : "Saved GitHub repository defaults for this AWS connection.",
+      );
+    } catch {
+      setPrError(networkErrorMessage());
+    } finally {
+      setSavingGithubConfig(false);
+    }
+  };
+
+  const handleRevokeGithubToken = async () => {
+    if (!user) return;
+    setSavingGithubConfig(true);
+    setPrError(null);
+    setGithubConfigNotice(null);
+    try {
+      const token = await user.getIdToken();
+      const conn = loadAwsConnection(user.uid);
+      const { config, message, error } = await deleteGithubConfig(token, {
+        connectionId: conn?.connectionId,
+        tokenOnly: true,
+      });
+      if (error) {
+        setPrError(error);
+        return;
+      }
+      setSavedGithubConfig(config);
+      setGithubConfigNotice(message || "Saved GitHub token revoked.");
+    } catch {
+      setPrError(networkErrorMessage());
+    } finally {
+      setSavingGithubConfig(false);
+    }
+  };
+
+  const handleDeleteGithubDefaults = async () => {
+    if (!user) return;
+    setSavingGithubConfig(true);
+    setPrError(null);
+    setGithubConfigNotice(null);
+    try {
+      const token = await user.getIdToken();
+      const conn = loadAwsConnection(user.uid);
+      const { message, error } = await deleteGithubConfig(token, {
+        connectionId: conn?.connectionId,
+        tokenOnly: false,
+      });
+      if (error) {
+        setPrError(error);
+        return;
+      }
+      setSavedGithubConfig(null);
+      setPrRepo("");
+      setPrBaseBranch("main");
+      setPrFilePath("infra/main.tf");
+      setGithubConfigNotice(message || "Saved GitHub defaults deleted.");
+    } catch {
+      setPrError(networkErrorMessage());
+    } finally {
+      setSavingGithubConfig(false);
+    }
+  };
+
   const handleCreateGithubPr = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || !selectedFinding) return;
-
-    if (!prRepo.trim() || !prFilePath.trim() || !prToken.trim()) {
-      setPrError("Repository, file path, and GitHub token are required.");
-      return;
-    }
 
     setSubmittingPr(true);
     setPrError(null);
@@ -494,38 +623,36 @@ export default function FindingsPanel({
 
     try {
       const token = await user.getIdToken();
+      const conn = loadAwsConnection(user.uid);
       const terraformDiff =
         selectedFinding.terraform_diff?.trim() ||
         (await import("@/app/components/CodeDrawer")).generateTerraformFallback(selectedFinding);
-      const res = await fetch(api.endpoints.githubPr, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          repo: prRepo.trim(),
-          base_branch: prBaseBranch.trim() || "main",
-          file_path: prFilePath.trim(),
-          terraform_diff: terraformDiff,
-          title: prTitle.trim() || `chore(tuff): remediate ${selectedFinding.id}`,
-          github_token: prToken.trim(),
-        }),
+
+      const result = await submitGithubPr(token, {
+        finding: selectedFinding,
+        repo: prRepo,
+        baseBranch: prBaseBranch,
+        filePath: prFilePath,
+        title: prTitle,
+        manualToken: prToken,
+        hasSavedToken: Boolean(savedGithubConfig?.has_token),
+        connectionId: conn?.connectionId,
+        terraformDiff,
       });
 
-      if (!res.ok) {
-        setPrError(await extractErrorMessage(res, "Could not create GitHub Pull Request."));
+      if (!result.ok) {
+        setPrError(result.error || "Could not create GitHub Pull Request.");
         return;
       }
 
-      const data = await res.json();
-      const prLink = data.pr_url || data.html_url || data.url || null;
-      setPrSuccessUrl(typeof prLink === "string" ? prLink : null);
-      setPrSuccessMsg(data.message || "Pull Request created successfully.");
+      setPrSuccessUrl(result.prUrl);
+      setPrSuccessMsg(result.message || "Pull Request created successfully.");
+      if (result.clearManualToken) {
+        setPrToken("");
+      }
     } catch {
       setPrError(networkErrorMessage());
     } finally {
-      setPrToken("");
       setSubmittingPr(false);
     }
   };
@@ -1147,7 +1274,10 @@ export default function FindingsPanel({
                     return;
                   }
                   setShowPrDrawer((prev) => {
-                    if (prev) setPrToken("");
+                    if (prev) {
+                      setPrToken("");
+                      setGithubConfigNotice(null);
+                    }
                     return !prev;
                   });
                 }}
@@ -1162,10 +1292,54 @@ export default function FindingsPanel({
                 <form onSubmit={handleCreateGithubPr} className={styles.prDrawerCard}>
                   <p className={styles.prDrawerHint}>
                     Tuff opens a Pull Request adding a safe proposal file at{" "}
-                    <code>.tuff/remediations/*.md</code> — it never mutates or corrupts your{" "}
-                    <code>.tf</code> source files directly. Your GitHub token is used only for this
-                    request, cleared immediately, and never stored.
+                    <code>.tuff/remediations/{selectedFinding.id}.md</code> — it never mutates your{" "}
+                    <code>.tf</code> source files directly. Save repository defaults and an optional
+                    encrypted repo-scoped token per AWS connection, or enter a one-off token below.
                   </p>
+
+                  {loadingGithubConfig && (
+                    <p role="status" className={styles.prDrawerHint}>
+                      Loading saved GitHub defaults…
+                    </p>
+                  )}
+
+                  {!loadingGithubConfig && savedGithubConfig && (
+                    <div className={styles.prSavedConfigBar}>
+                      <div className={styles.prSavedConfigInfo}>
+                        <span className={styles.prSavedBadge}>
+                          {savedGithubConfig.has_token
+                            ? `Saved token: ${savedGithubConfig.token_preview || "••••"}`
+                            : "Saved repo defaults (no token)"}
+                        </span>
+                      </div>
+                      <div className={styles.prSavedConfigActions}>
+                        {savedGithubConfig.has_token && (
+                          <button
+                            type="button"
+                            onClick={handleRevokeGithubToken}
+                            disabled={savingGithubConfig || submittingPr}
+                            className={styles.prSecondaryBtn}
+                          >
+                            Revoke token
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={handleDeleteGithubDefaults}
+                          disabled={savingGithubConfig || submittingPr}
+                          className={styles.prSecondaryBtn}
+                        >
+                          Delete defaults
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {githubConfigNotice && (
+                    <p role="status" className={styles.awsSuccess}>
+                      ✓ {githubConfigNotice}
+                    </p>
+                  )}
 
                   {prError && (
                     <p role="alert" className={styles.awsError}>
@@ -1237,27 +1411,45 @@ export default function FindingsPanel({
                       />
                     </div>
                     <div className={styles.formGroup}>
-                      <label htmlFor="pr-github-token">GitHub Personal Access Token</label>
+                      <label htmlFor="pr-github-token">
+                        {savedGithubConfig?.has_token
+                          ? "GitHub Personal Access Token (optional override)"
+                          : "GitHub Personal Access Token"}
+                      </label>
                       <input
                         id="pr-github-token"
                         type="password"
                         autoComplete="off"
-                        placeholder="ghp_..."
+                        placeholder={
+                          savedGithubConfig?.has_token
+                            ? `Leave blank to use saved token (${savedGithubConfig.token_preview || "••••"})`
+                            : "ghp_..."
+                        }
                         value={prToken}
                         onChange={(e) => setPrToken(e.target.value)}
-                        required
+                        required={!savedGithubConfig?.has_token}
                         className={styles.formInput}
                       />
                     </div>
                   </div>
 
-                  <button
-                    type="submit"
-                    disabled={submittingPr}
-                    className={styles.awsPolicyBtn}
-                  >
-                    {submittingPr ? "Creating Pull Request…" : "Submit Fix Pull Request"}
-                  </button>
+                  <div className={styles.prDrawerActions}>
+                    <button
+                      type="submit"
+                      disabled={submittingPr || savingGithubConfig}
+                      className={styles.awsPolicyBtn}
+                    >
+                      {submittingPr ? "Creating Pull Request…" : "Submit Fix Pull Request"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSaveGithubDefaults}
+                      disabled={savingGithubConfig || submittingPr}
+                      className={styles.prSecondaryBtn}
+                    >
+                      {savingGithubConfig ? "Saving…" : "Save defaults"}
+                    </button>
+                  </div>
                 </form>
               )}
             </div>
