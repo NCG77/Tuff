@@ -51,6 +51,7 @@ from ai_insights import (
 )
 from aws_engine import (
     AWSEngine,
+    READONLY_ONBOARDING_IAM_ACTIONS,
     build_terraform_onboarding_module,
     generate_remediation_artifacts,
 )
@@ -1170,6 +1171,9 @@ def _count_connected_aws_accounts(db: Session, user_id: str) -> int:
 
 
 def _build_cloudformation_template(external_id: str, tuff_account_id: str) -> str:
+    yaml_actions = "\n".join(
+        f"                  - {action}" for action in READONLY_ONBOARDING_IAM_ACTIONS
+    )
     return f"""AWSTemplateFormatVersion: '2010-09-09'
 Description: Tuff minimal read-only cross-account IAM audit role
 Parameters:
@@ -1204,45 +1208,7 @@ Resources:
               - Sid: TuffReadOnlyAccess
                 Effect: Allow
                 Action:
-                  - ec2:DescribeInstances
-                  - ec2:DescribeInstanceAttribute
-                  - ec2:DescribeRegions
-                  - ec2:DescribeVolumes
-                  - ec2:DescribeVpcs
-                  - ec2:DescribeSubnets
-                  - ec2:DescribeNetworkInterfaces
-                  - ec2:DescribeNatGateways
-                  - ec2:DescribeInternetGateways
-                  - ec2:DescribeEgressOnlyInternetGateways
-                  - ec2:DescribeRouteTables
-                  - ec2:DescribeSecurityGroups
-                  - ec2:DescribeNetworkAcls
-                  - ec2:DescribeVpcEndpoints
-                  - ec2:DescribeVpcPeeringConnections
-                  - ec2:DescribeVpnGateways
-                  - ec2:DescribeAddresses
-                  - ec2:DescribeSnapshots
-                  - rds:DescribeDBInstances
-                  - s3:ListAllMyBuckets
-                  - s3:GetBucketPublicAccessBlock
-                  - s3:GetBucketLocation
-                  - s3:GetBucketPolicy
-                  - s3:GetEncryptionConfiguration
-                  - s3:GetBucketVersioning
-                  - s3:GetLifecycleConfiguration
-                  - cloudwatch:GetMetricData
-                  - cloudwatch:GetMetricStatistics
-                  - cloudwatch:ListMetrics
-                  - logs:DescribeLogGroups
-                  - elasticloadbalancing:DescribeLoadBalancers
-                  - autoscaling:DescribeAutoScalingGroups
-                  - autoscaling:DescribeAutoScalingInstances
-                  - sagemaker:ListEndpoints
-                  - sagemaker:DescribeEndpoint
-                  - bedrock:ListProvisionedModelThroughputs
-                  - pricing:GetProducts
-                  - cloudtrail:LookupEvents
-                  - access-analyzer:ValidatePolicy
+{yaml_actions}
                 Resource: "*"
 Outputs:
   RoleArn:

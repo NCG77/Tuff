@@ -451,6 +451,23 @@ class TestAwsOnboardingAndConnections:
         assert res2.status_code == 200
         assert res2.json()["external_id"] == data1["external_id"]
 
+    def test_aws_onboarding_templates_have_identical_readonly_iam_actions(self, isolated_api, monkeypatch):
+        from aws_engine import READONLY_ONBOARDING_IAM_ACTIONS
+
+        monkeypatch.setenv("TUFF_AWS_ACCOUNT_ID", "123456789012")
+        tc = isolated_api["client"]
+
+        res = tc.get("/api/aws/onboarding")
+        assert res.status_code == 200
+        data = res.json()
+        tf = data["terraform_module"]
+        cfn = data["cloudformation_template"]
+
+        assert len(READONLY_ONBOARDING_IAM_ACTIONS) == 39
+        for action in READONLY_ONBOARDING_IAM_ACTIONS:
+            assert f'      "{action}",' in tf
+            assert f"                  - {action}" in cfn
+
     def test_aws_connection_validation_and_persistence(self, isolated_api):
         tc = isolated_api["client"]
 

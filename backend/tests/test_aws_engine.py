@@ -19,6 +19,7 @@ if _BACKEND_DIR not in sys.path:
 from aws_engine import (
     AWSEngine,
     MAX_PARALLEL_S3_BUCKETS,
+    READONLY_ONBOARDING_IAM_ACTIONS,
     SCANNER_GROUPS,
     SENSITIVE_PUBLIC_PORTS,
     build_terraform_onboarding_module,
@@ -2638,14 +2639,18 @@ class TestCloudWatchBatchingAndScanCache:
 
     def test_iam_policy_templates_include_get_metric_data_and_statistics(self):
         """All read-only IAM templates grant both cloudwatch:GetMetricData and GetMetricStatistics."""
+        from app import _build_cloudformation_template
+
         tf = build_terraform_onboarding_module("ext-123", "123456789012")
         assert '"cloudwatch:GetMetricData"' in tf
         assert '"cloudwatch:GetMetricStatistics"' in tf
 
+        cfn = _build_cloudformation_template("ext-123", "123456789012")
+        assert "- cloudwatch:GetMetricData" in cfn
+        assert "- cloudwatch:GetMetricStatistics" in cfn
+
         with open(os.path.join(_BACKEND_DIR, "app.py"), encoding="utf-8") as fh:
             app_src = fh.read()
-        assert "- cloudwatch:GetMetricData" in app_src
-        assert "- cloudwatch:GetMetricStatistics" in app_src
         assert '"cloudwatch:GetMetricData"' in app_src
         assert '"cloudwatch:GetMetricStatistics"' in app_src
 
@@ -2653,6 +2658,41 @@ class TestCloudWatchBatchingAndScanCache:
             mcp_src = fh.read()
         assert '"cloudwatch:GetMetricData"' in mcp_src
         assert '"cloudwatch:GetMetricStatistics"' in mcp_src
+
+    def test_onboarding_templates_share_exact_readonly_iam_actions(self):
+        """Terraform and CloudFormation onboarding templates emit the exact same 39 shared actions."""
+        import re
+        from app import _build_cloudformation_template
+
+        assert isinstance(READONLY_ONBOARDING_IAM_ACTIONS, tuple)
+        assert len(READONLY_ONBOARDING_IAM_ACTIONS) == 39
+        assert len(set(READONLY_ONBOARDING_IAM_ACTIONS)) == 39
+
+        tf = build_terraform_onboarding_module("ext-123", "123456789012")
+        tf_match = re.search(
+            r'sid    = "TuffReadOnlyAccess"\n    effect = "Allow"\n    actions = \[\n(.*?)\n    \]',
+            tf,
+            re.DOTALL,
+        )
+        assert tf_match is not None
+        tf_lines = tf_match.group(1).splitlines()
+        assert all(line.startswith('      "') and line.endswith('",') for line in tf_lines)
+        tf_actions = tuple(line[len('      "'):-len('",')] for line in tf_lines)
+
+        cfn = _build_cloudformation_template("ext-123", "123456789012")
+        cfn_match = re.search(
+            r'                Action:\n(.*?)\n                Resource: "\*"',
+            cfn,
+            re.DOTALL,
+        )
+        assert cfn_match is not None
+        cfn_lines = cfn_match.group(1).splitlines()
+        assert all(line.startswith("                  - ") for line in cfn_lines)
+        cfn_actions = tuple(line[len("                  - "):] for line in cfn_lines)
+
+        assert tf_actions == READONLY_ONBOARDING_IAM_ACTIONS
+        assert cfn_actions == READONLY_ONBOARDING_IAM_ACTIONS
+        assert tf_actions == cfn_actions
 
 
 
