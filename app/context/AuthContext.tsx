@@ -12,12 +12,17 @@ import {
   onAuthStateChanged,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
+  sendPasswordResetEmail,
   signOut,
   GoogleAuthProvider,
   signInWithPopup,
 } from "firebase/auth";
 import { auth } from "../lib/firebase";
-import { getAuthErrorMessage, logErrorForDebug } from "../lib/errorHandler";
+import {
+  getAuthErrorMessage,
+  getPasswordResetErrorMessage,
+  logErrorForDebug,
+} from "../lib/errorHandler";
 import { clearCredentials, purgeLegacyCredentials } from "../lib/credentials";
 import { clearDashboardCache } from "../lib/sessionCache";
 
@@ -26,6 +31,7 @@ interface AuthContextType {
   loading: boolean;
   signIn: (email: string, password: string) => Promise<void>;
   signUp: (email: string, password: string) => Promise<void>;
+  resetPassword: (email: string) => Promise<void>;
   signInWithGoogle: () => Promise<void>;
   logout: () => Promise<void>;
 }
@@ -96,6 +102,29 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   };
 
+  const resetPassword = async (email: string) => {
+    const client = requireAuthClient();
+    const trimmedEmail = email.trim();
+    if (!trimmedEmail) {
+      throw new Error(getPasswordResetErrorMessage({ code: "auth/missing-email" }));
+    }
+    try {
+      await sendPasswordResetEmail(client, trimmedEmail);
+    } catch (error) {
+      const code =
+        error && typeof error === "object" && "code" in error
+          ? (error as { code?: string }).code
+          : undefined;
+      if (code === "auth/user-not-found") {
+        // Suppress account-not-found errors to prevent email enumeration when
+        // Firebase Email Enumeration Protection is disabled.
+        return;
+      }
+      logErrorForDebug(error, "AuthContext.resetPassword");
+      throw new Error(getPasswordResetErrorMessage(error));
+    }
+  };
+
   const signInWithGoogle = async () => {
     try {
       const provider = new GoogleAuthProvider();
@@ -120,7 +149,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   return (
     <AuthContext.Provider
-      value={{ user, loading, signIn, signUp, signInWithGoogle, logout }}
+      value={{ user, loading, signIn, signUp, resetPassword, signInWithGoogle, logout }}
     >
       {children}
     </AuthContext.Provider>

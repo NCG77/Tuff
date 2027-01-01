@@ -58,6 +58,31 @@ export function getAuthErrorMessage(error: unknown): string {
   return 'An unexpected error occurred. Please try again.';
 }
 
+export function getPasswordResetErrorMessage(error: unknown): string {
+  const { code = '', message = '' } = asErrorLike(error);
+
+  const errorMap: { [key: string]: string } = {
+    'auth/invalid-email': 'Please enter a valid email address.',
+    'auth/missing-email': 'Please enter your email address.',
+    'auth/too-many-requests': 'Too many password reset requests. Please try again later.',
+    'auth/network-request-failed': 'Network connection error. Please check your internet and try again.',
+  };
+
+  if (errorMap[code]) {
+    return errorMap[code];
+  }
+
+  if (/network/i.test(message)) {
+    return 'Network connection error. Please check your internet and try again.';
+  }
+
+  if (/timeout/i.test(message)) {
+    return 'Request took too long. Please try again.';
+  }
+
+  return 'Unable to send a password reset email right now. Please try again.';
+}
+
 export function getAPIErrorMessage(error: unknown): string {
   const { status, statusCode, message = '' } = asErrorLike(error);
   const code = status ?? statusCode;
