@@ -25,11 +25,12 @@ import {
   validateDevKeysInput,
   validateRoleArn,
 } from "@/app/lib/credentials";
-import { formatCurrency } from "@/app/lib/format";
+import { formatCurrency, formatTimestamp } from "@/app/lib/format";
 import type {
   AwsConnectionItem,
   AwsOnboardingData,
   Finding,
+  PortfolioAccountSummary,
   PortfolioSummary,
   TierEntitlements,
 } from "@/app/lib/types";
@@ -43,6 +44,7 @@ interface AwsConnectFormProps {
   onCreditsChange?: (credits: number) => void;
   maxAccounts?: number;
   awsAccountsCount?: number;
+  activeConnection?: AwsConnectionItem | null;
   onConnectionChange?: (connectedCount?: number) => void;
   entitlements?: TierEntitlements | null;
   useAi?: boolean;
@@ -64,12 +66,159 @@ const REGIONS = [
 // clearly longer than normal.
 const SLOW_SCAN_NOTICE_MS = 90_000;
 
+export interface PortfolioSummaryCardProps {
+  portfolio: PortfolioSummary | null;
+  loading: boolean;
+  busyConnectionId: string | number | null;
+  scanning: boolean;
+  onSwitchAccount: (conn: AwsConnectionItem) => void;
+}
+
+export function PortfolioSummaryCard({
+  portfolio,
+  loading,
+  busyConnectionId,
+  scanning,
+  onSwitchAccount,
+}: PortfolioSummaryCardProps) {
+  return (
+    <div className={styles.connectionsCard} style={{ marginBottom: "1rem" }}>
+      <div className={styles.connectionsHeader}>
+        <p className={styles.connectionsTitle}>Agency Portfolio Summary (All Accounts)</p>
+        {portfolio && (
+          <span className={styles.connectionsQuota}>
+            {portfolio.total_accounts} account{portfolio.total_accounts === 1 ? "" : "s"}
+          </span>
+        )}
+      </div>
+      {loading ? (
+        <p className={styles.onboardingStepDesc}>Loading cross-account rollup…</p>
+      ) : !portfolio ? (
+        <p className={styles.onboardingStepDesc}>
+          Portfolio summary will appear once at least one client account has scan history.
+        </p>
+      ) : (
+        <>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: "0.75rem" }}>
+            <div className={styles.insightBox} style={{ margin: 0 }}>
+              <div className={styles.insightLabel}>Connected</div>
+              <div className={styles.findingId}>{portfolio.total_accounts}</div>
+            </div>
+            <div className={styles.insightBox} style={{ margin: 0 }}>
+              <div className={styles.insightLabel}>Total Findings</div>
+              <div className={styles.findingId}>{portfolio.total_findings}</div>
+            </div>
+            <div className={styles.insightBox} style={{ margin: 0 }}>
+              <div className={styles.insightLabel}>Monthly Savings</div>
+              <div className={styles.findingId}>
+                {formatCurrency(portfolio.total_monthly_savings ?? 0)}
+              </div>
+            </div>
+            <div className={styles.insightBox} style={{ margin: 0 }}>
+              <div className={styles.insightLabel}>Critical Findings</div>
+              <div className={styles.findingId}>{portfolio.critical_findings ?? 0}</div>
+            </div>
+          </div>
+
+          {portfolio.accounts.length > 0 && (
+            <div className={styles.portfolioTableWrap}>
+              <table className={styles.portfolioTable} aria-label="Agency portfolio accounts">
+                <thead>
+                  <tr>
+                    <th scope="col">Account</th>
+                    <th scope="col">Region</th>
+                    <th scope="col">Findings</th>
+                    <th scope="col">Monthly Savings</th>
+                    <th scope="col">Critical</th>
+                    <th scope="col">Last Scan</th>
+                    <th scope="col">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {portfolio.accounts.map((acct: PortfolioAccountSummary) => {
+                    const label = acct.account_alias || acct.role_arn;
+                    const isBusy =
+                      busyConnectionId !== null &&
+                      Number(busyConnectionId) === acct.connection_id;
+                    return (
+                      <tr
+                        key={acct.connection_id}
+                        className={
+                          acct.is_default ? styles.portfolioTableRowActive : undefined
+                        }
+                      >
+                        <td>
+                          <div className={styles.portfolioAccountCell}>
+                            <span className={styles.portfolioAccountName}>{label}</span>
+                            {acct.account_alias && (
+                              <span className={styles.portfolioAccountArn}>
+                                {acct.role_arn}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td>{acct.region || "us-east-1"}</td>
+                        <td>{acct.findings_count}</td>
+                        <td>{formatCurrency(acct.monthly_savings ?? 0)}</td>
+                        <td>
+                          <span
+                            className={
+                              acct.critical_count > 0
+                                ? styles.portfolioCriticalCount
+                                : undefined
+                            }
+                          >
+                            {acct.critical_count}
+                          </span>
+                        </td>
+                        <td>
+                          {acct.latest_scan_at
+                            ? formatTimestamp(acct.latest_scan_at)
+                            : "Never"}
+                        </td>
+                        <td>
+                          {acct.is_default ? (
+                            <span className={styles.connectionActiveBadge}>Active</span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={scanning || busyConnectionId !== null}
+                              onClick={() =>
+                                onSwitchAccount({
+                                  id: acct.connection_id,
+                                  role_arn: acct.role_arn,
+                                  region: acct.region,
+                                  account_alias: acct.account_alias,
+                                  is_default: acct.is_default,
+                                })
+                              }
+                              className={styles.connectionSwitchBtn}
+                              aria-label={`Switch to ${label}`}
+                            >
+                              {isBusy ? "Switching…" : "Switch"}
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
 export default function AwsConnectForm({
   onScanComplete,
   onTokenLimit,
   onCreditsChange,
   maxAccounts,
   awsAccountsCount,
+  activeConnection,
   onConnectionChange,
   entitlements,
   useAi,
@@ -195,6 +344,48 @@ export default function AwsConnectForm({
       if (!signal?.aborted) setLoadingOnboarding(false);
     });
   }, [requestOnboarding, applyOnboardingData]);
+
+  const activeConnectionKey = activeConnection?.role_arn
+    ? `${activeConnection.id ?? ""}:${activeConnection.role_arn}:${activeConnection.region ?? ""}:${activeConnection.account_alias ?? ""}`
+    : "";
+  const [syncedActiveKey, setSyncedActiveKey] = useState(activeConnectionKey);
+  if (activeConnectionKey && activeConnectionKey !== syncedActiveKey) {
+    setSyncedActiveKey(activeConnectionKey);
+    if (activeConnection?.role_arn) {
+      setRoleArn(activeConnection.role_arn);
+      setAccountAlias(activeConnection.account_alias || "");
+      setRegion(activeConnection.region || getPreferredRegion());
+      setHasStoredConnection(true);
+      setOnboarding((prev) =>
+        prev
+          ? {
+              ...prev,
+              connections: prev.connections.map((item) => ({
+                ...item,
+                is_default:
+                  activeConnection.id !== undefined && item.id !== undefined
+                    ? item.id === activeConnection.id
+                    : item.role_arn === activeConnection.role_arn,
+              })),
+            }
+          : prev,
+      );
+      setPortfolio((prev) =>
+        prev
+          ? {
+              ...prev,
+              accounts: prev.accounts.map((acct) => ({
+                ...acct,
+                is_default:
+                  activeConnection.id !== undefined
+                    ? acct.connection_id === Number(activeConnection.id)
+                    : acct.role_arn === activeConnection.role_arn,
+              })),
+            }
+          : prev,
+      );
+    }
+  }
 
   useEffect(() => {
     const controller = new AbortController();
@@ -589,6 +780,17 @@ export default function AwsConnectForm({
             }
           : prev,
       );
+      setPortfolio((prev) =>
+        prev
+          ? {
+              ...prev,
+              accounts: prev.accounts.map((acct) => ({
+                ...acct,
+                is_default: acct.connection_id === numericId,
+              })),
+            }
+          : prev,
+      );
       onConnectionChange?.(savedConnections.length);
       setSuccess(`Active workspace switched to ${conn.account_alias || conn.role_arn}.`);
     } catch (err) {
@@ -700,44 +902,13 @@ export default function AwsConnectForm({
       )}
 
       {entitlements?.portfolio_rollup && (
-        <div className={styles.connectionsCard} style={{ marginBottom: "1rem" }}>
-          <div className={styles.connectionsHeader}>
-            <p className={styles.connectionsTitle}>Agency Portfolio Summary (All Accounts)</p>
-            {portfolio && (
-              <span className={styles.connectionsQuota}>
-                {portfolio.accounts_count} account{portfolio.accounts_count === 1 ? "" : "s"}
-              </span>
-            )}
-          </div>
-          {loadingPortfolio ? (
-            <p className={styles.onboardingStepDesc}>Loading cross-account rollup…</p>
-          ) : !portfolio ? (
-            <p className={styles.onboardingStepDesc}>
-              Portfolio summary will appear once at least one client account has scan history.
-            </p>
-          ) : (
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: "0.75rem" }}>
-              <div className={styles.insightBox} style={{ margin: 0 }}>
-                <div className={styles.insightLabel}>Connected</div>
-                <div className={styles.findingId}>{portfolio.accounts_count}</div>
-              </div>
-              <div className={styles.insightBox} style={{ margin: 0 }}>
-                <div className={styles.insightLabel}>Total Findings</div>
-                <div className={styles.findingId}>{portfolio.total_findings}</div>
-              </div>
-              <div className={styles.insightBox} style={{ margin: 0 }}>
-                <div className={styles.insightLabel}>Monthly Waste</div>
-                <div className={styles.findingId}>
-                  {formatCurrency(portfolio.total_monthly_waste ?? 0)}
-                </div>
-              </div>
-              <div className={styles.insightBox} style={{ margin: 0 }}>
-                <div className={styles.insightLabel}>Security Drift</div>
-                <div className={styles.findingId}>{portfolio.total_security_drift ?? 0}</div>
-              </div>
-            </div>
-          )}
-        </div>
+        <PortfolioSummaryCard
+          portfolio={portfolio}
+          loading={loadingPortfolio}
+          busyConnectionId={busyConnectionId}
+          scanning={scanning}
+          onSwitchAccount={handleSwitchConnection}
+        />
       )}
 
       {generatedWebhookToken && (

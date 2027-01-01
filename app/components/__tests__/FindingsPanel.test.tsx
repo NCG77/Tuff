@@ -278,4 +278,28 @@ describe("FindingsPanel row accessibility and keyboard behavior", () => {
     expect(onSelectFinding).toHaveBeenNthCalledWith(3, infoFinding);
     expect(onSelectFinding).toHaveBeenNthCalledWith(4, manualFinding);
   });
+
+  it("renders an explicit empty-scan state for the active account when it has no scan history", () => {
+    const { html } = captureFindingsPanelTree(
+      baseProps({
+        findings: [],
+        activeAccountLabel: "Staging Account",
+        isSwitchingAccount: false,
+      }),
+    );
+
+    expect(html).toContain("No scan history yet for Staging Account");
+  });
+
+  it("renders a loading status message while switching accounts", () => {
+    const { html } = captureFindingsPanelTree(
+      baseProps({
+        findings: [],
+        activeAccountLabel: "Staging Account",
+        isSwitchingAccount: true,
+      }),
+    );
+
+    expect(html).toContain("Loading scan results for Staging Account…");
+  });
 });

@@ -1325,6 +1325,11 @@ def bootstrap_me(
     ),
     logs_limit: int = Query(100, ge=1, le=500),
     alerts_limit: int = Query(100, ge=1, le=500),
+    connection_id: Optional[int] = Query(
+        None,
+        ge=1,
+        description="Optional AWS connection ID to scope latest_scan and drift slices",
+    ),
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_tenant_db),
 ):
@@ -1357,6 +1362,34 @@ def bootstrap_me(
             user_record = _ensure_user(db, uid)
             entitlements = _entitlements_for(user_record.effective_tier)
 
+        saved_connections: list[AwsConnection] = []
+        active_conn: Optional[AwsConnection] = None
+        target_conn: Optional[AwsConnection] = None
+        if "profile" in requested or "latest_scan" in requested or "drift" in requested or connection_id is not None:
+            saved_connections = (
+                db.query(AwsConnection)
+                .filter(
+                    AwsConnection.user_id == uid,
+                    AwsConnection.role_arn.isnot(None),
+                    AwsConnection.role_arn != "",
+                )
+                .order_by(
+                    AwsConnection.is_default.desc(),
+                    AwsConnection.updated_at.desc(),
+                    AwsConnection.id.asc(),
+                )
+                .all()
+            )
+            active_conn = next((c for c in saved_connections if c.is_default), None) or (
+                saved_connections[0] if saved_connections else None
+            )
+            if connection_id is not None:
+                target_conn = next((c for c in saved_connections if c.id == connection_id), None)
+                if target_conn is None:
+                    raise HTTPException(status_code=404, detail="AWS connection not found.")
+            else:
+                target_conn = active_conn
+
         if "profile" in requested:
             payload["profile"] = {
                 "tier": user_record.effective_tier,
@@ -1365,7 +1398,9 @@ def bootstrap_me(
                 "ai_remaining": _monthly_remaining(user_record, utcnow().strftime("%Y-%m")),
                 "credits_per_finding": CREDITS_PER_FINDING,
                 "entitlements": entitlements,
-                "aws_accounts_count": _count_connected_aws_accounts(db, uid),
+                "aws_accounts_count": len(saved_connections),
+                "connections": [_serialize_aws_connection(c) for c in saved_connections],
+                "active_connection": _serialize_aws_connection(active_conn) if active_conn else None,
             }
 
         if "alerts" in requested:
@@ -1436,15 +1471,7 @@ def bootstrap_me(
             ]
 
         if "latest_scan" in requested:
-            latest_log = (
-                db.query(InfrastructureLog)
-                .filter(
-                    InfrastructureLog.user_id == uid,
-                    InfrastructureLog.status.in_(["completed", "partial"]),
-                )
-                .order_by(InfrastructureLog.timestamp.desc(), InfrastructureLog.id.desc())
-                .first()
-            )
+            latest_log = _workspace_scans(db, uid, target_conn).first()
             payload["latest_scan"] = (
                 {
                     "scan_id": latest_log.scan_id,
@@ -1460,7 +1487,7 @@ def bootstrap_me(
 
         if "drift" in requested:
             if entitlements and entitlements.get("drift_history"):
-                drift_logs = _workspace_scans(db, uid, _active_connection(db, uid)).limit(2).all()
+                drift_logs = _workspace_scans(db, uid, target_conn).limit(2).all()
                 payload["drift"] = _compute_scan_drift(drift_logs)
             else:
                 payload["drift"] = None

@@ -68,6 +68,8 @@ interface FindingsPanelProps {
   driftSummary?: ScanDriftSummary | null;
   entitlements?: TierEntitlements | null;
   defaultAccountAlias?: string;
+  activeAccountLabel?: string;
+  isSwitchingAccount?: boolean;
   dryRunArtifacts?: Record<string, DryRunArtifact>;
   activeJobs?: Record<string, RemediationJob>;
   defaultActionForFinding?: (finding: Finding) => string;
@@ -243,6 +245,8 @@ export default function FindingsPanel({
   driftSummary,
   entitlements,
   defaultAccountAlias,
+  activeAccountLabel,
+  isSwitchingAccount,
   dryRunArtifacts,
   activeJobs,
   defaultActionForFinding,
@@ -805,9 +809,17 @@ export default function FindingsPanel({
         stickyHeader
         onRowClick={(f) => handleSelectFinding(f)}
         emptyState={
-          findings.length === 0 ? (
+          isSwitchingAccount ? (
+            <div className={styles.emptyState} role="status" aria-live="polite">
+              {activeAccountLabel
+                ? `Loading scan results for ${activeAccountLabel}…`
+                : "Loading scan results…"}
+            </div>
+          ) : findings.length === 0 ? (
             <div className={styles.emptyState}>
-              No scan results yet. Connect an AWS account and run a scan to see findings here.
+              {activeAccountLabel
+                ? `No scan history yet for ${activeAccountLabel}. Run a scan to see findings for this account.`
+                : "No scan results yet. Connect an AWS account and run a scan to see findings here."}
             </div>
           ) : (
             <div className={styles.emptyStateFiltered}>

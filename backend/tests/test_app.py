@@ -2939,3 +2939,151 @@ class TestBootstrapHydration:
         assert drift_only.status_code == 200
         assert drift_only.json()["drift"] == legacy_drift
 
+    def test_bootstrap_returns_connections_and_scopes_latest_scan_by_active_or_connection_id(self, startup_api):
+        tc = startup_api["client"]
+        uid = startup_api["uid"]
+        SessionCls = startup_api["session_cls"]
+
+        role_a = "arn:aws:iam::111111111111:role/TuffAuditRoleA"
+        role_b = "arn:aws:iam::222222222222:role/TuffAuditRoleB"
+        role_c = "arn:aws:iam::333333333333:role/TuffAuditRoleC"
+
+        t0 = datetime(2026, 12, 3, 10, 0, 0)
+        with SessionCls() as db:
+            conn_a = AwsConnection(
+                user_id=uid,
+                external_id="ext-a",
+                role_arn=role_a,
+                region="us-east-1",
+                account_alias="Prod Account",
+                is_default=True,
+                updated_at=t0,
+            )
+            conn_b = AwsConnection(
+                user_id=uid,
+                external_id="ext-b",
+                role_arn=role_b,
+                region="eu-west-1",
+                account_alias="Staging Account",
+                is_default=False,
+                updated_at=t0 + timedelta(minutes=1),
+            )
+            conn_c = AwsConnection(
+                user_id=uid,
+                external_id="ext-c",
+                role_arn=role_c,
+                region="ap-south-1",
+                account_alias="Fresh Account",
+                is_default=False,
+                updated_at=t0 + timedelta(minutes=2),
+            )
+            # Placeholder row without role_arn should be excluded
+            placeholder = AwsConnection(
+                user_id=uid,
+                external_id="ext-placeholder",
+                role_arn=None,
+                region="us-east-1",
+                is_default=False,
+            )
+            # Another user's connection (must not leak or be selectable)
+            other_conn = AwsConnection(
+                user_id="other-tenant-user",
+                external_id="ext-other",
+                role_arn="arn:aws:iam::999999999999:role/OtherRole",
+                region="us-west-2",
+                account_alias="Other Tenant",
+                is_default=True,
+            )
+            db.add_all([conn_a, conn_b, conn_c, placeholder, other_conn])
+            db.flush()
+            conn_a_id = conn_a.id
+            conn_b_id = conn_b.id
+            conn_c_id = conn_c.id
+            other_conn_id = other_conn.id
+
+            db.add_all([
+                InfrastructureLog(
+                    scan_id="scan-a-1",
+                    user_id=uid,
+                    role_arn=role_a,
+                    region="us-east-1",
+                    findings=[{"id": "i-prod-1", "res_type": "EC2", "save": 40.0}],
+                    findings_count=1,
+                    timestamp=t0,
+                    status="completed",
+                ),
+                InfrastructureLog(
+                    scan_id="scan-b-1",
+                    user_id=uid,
+                    role_arn=role_b,
+                    region="eu-west-1",
+                    findings=[
+                        {"id": "vol-stage-1", "res_type": "EBS_Volume", "save": 15.0},
+                        {"id": "vol-stage-2", "res_type": "EBS_Volume", "save": 12.0},
+                    ],
+                    findings_count=2,
+                    timestamp=t0 + timedelta(hours=1),
+                    status="completed",
+                ),
+            ])
+            db.commit()
+
+        # Default bootstrap returns connections + active_connection=Prod and scopes latest_scan to role_a
+        # even though scan-b-1 is newer globally.
+        res_default = tc.get(
+            "/api/me/bootstrap",
+            params={"include": "profile,latest_scan,drift"},
+        )
+        assert res_default.status_code == 200
+        body_default = res_default.json()
+        assert body_default["profile"]["aws_accounts_count"] == 3
+        assert len(body_default["profile"]["connections"]) == 3
+        assert body_default["profile"]["active_connection"]["id"] == conn_a_id
+        assert body_default["profile"]["active_connection"]["account_alias"] == "Prod Account"
+        assert body_default["profile"]["active_connection"]["role_arn"] == role_a
+        assert body_default["latest_scan"]["scan_id"] == "scan-a-1"
+        assert body_default["drift"]["latest_scan_id"] == "scan-a-1"
+
+        # Passing connection_id=conn_b_id scopes latest_scan and drift to Staging without mutating default
+        res_b = tc.get(
+            "/api/me/bootstrap",
+            params={"include": "profile,latest_scan,drift", "connection_id": conn_b_id},
+        )
+        assert res_b.status_code == 200
+        body_b = res_b.json()
+        assert body_b["latest_scan"]["scan_id"] == "scan-b-1"
+        assert body_b["latest_scan"]["findings_count"] == 2
+        assert body_b["drift"]["latest_scan_id"] == "scan-b-1"
+
+        # Passing connection_id for an account with no scan history returns latest_scan=None
+        res_c = tc.get(
+            "/api/me/bootstrap",
+            params={"include": "profile,latest_scan,drift", "connection_id": conn_c_id},
+        )
+        assert res_c.status_code == 200
+        body_c = res_c.json()
+        assert body_c["latest_scan"] is None
+        assert body_c["drift"]["latest_scan_id"] is None
+
+        # Switching default via POST /api/aws/connection/{id}/default persists across subsequent bootstrap calls
+        promote = tc.post(f"/api/aws/connection/{conn_b_id}/default")
+        assert promote.status_code == 200
+        res_after = tc.get(
+            "/api/me/bootstrap",
+            params={"include": "profile,latest_scan,drift"},
+        )
+        assert res_after.status_code == 200
+        body_after = res_after.json()
+        assert body_after["profile"]["active_connection"]["id"] == conn_b_id
+        assert body_after["profile"]["active_connection"]["account_alias"] == "Staging Account"
+        assert body_after["latest_scan"]["scan_id"] == "scan-b-1"
+        assert body_after["drift"]["latest_scan_id"] == "scan-b-1"
+
+        # Tenant isolation: another user's connection_id returns 404
+        res_other = tc.get(
+            "/api/me/bootstrap",
+            params={"include": "profile,latest_scan", "connection_id": other_conn_id},
+        )
+        assert res_other.status_code == 404
+
+

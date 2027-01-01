@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { useAuth } from "@/app/context/AuthContext";
 import StatsPanel from "@/app/components/StatsPanel";
 import FindingsPanel from "@/app/components/FindingsPanel";
+import AccountSwitcher, { formatConnectionLabel } from "@/app/components/AccountSwitcher";
 import ThemeToggle from "@/app/components/ThemeToggle";
 import { useFocusTrap } from "@/app/components/useFocusTrap";
 
@@ -57,6 +58,7 @@ import {
   getDevSessionKeys,
   getPreferredRegion,
   loadAwsConnection,
+  saveAwsConnection,
   setPreferredRegion,
 } from "@/app/lib/credentials";
 import { formatCurrency, sumSavings } from "@/app/lib/format";
@@ -68,6 +70,7 @@ import {
 import type {
   ActionRecord,
   AlertConfig,
+  AwsConnectionItem,
   DashboardTab,
   DryRunArtifact,
   Finding,
@@ -93,6 +96,8 @@ type ProfileSlice = {
   credits: number;
   entitlements?: TierEntitlements | null;
   awsAccountsCount?: number;
+  connections?: AwsConnectionItem[];
+  activeConnection?: AwsConnectionItem | null;
 };
 type AlertsSlice = { configs: AlertConfig[]; triggered: TriggeredAlert[] };
 type LogsSlice = ActionRecord[];
@@ -284,6 +289,9 @@ export default function MainPage() {
   const [credits, setCredits] = useState<number>(0);
   const [entitlements, setEntitlements] = useState<TierEntitlements | null>(null);
   const [awsAccountsCount, setAwsAccountsCount] = useState<number>(0);
+  const [savedConnections, setSavedConnections] = useState<AwsConnectionItem[]>([]);
+  const [activeConnection, setActiveConnection] = useState<AwsConnectionItem | null>(null);
+  const [switchingAccount, setSwitchingAccount] = useState(false);
   const [driftSummary, setDriftSummary] = useState<ScanDriftSummary | null>(null);
   const [isPricingModalOpen, setIsPricingModalOpen] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
@@ -307,6 +315,8 @@ export default function MainPage() {
   const alertWorkerRef = useRef<Worker | null>(null);
   const jobTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const lastServerEvalKeyRef = useRef<string>("");
+  const switchRequestIdRef = useRef<number>(0);
+  const switchAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (!loading && !user) router.replace("/src/login_page");
@@ -384,6 +394,7 @@ export default function MainPage() {
     const isInitialMount = profileVersion === 0;
 
     const loadProfile = async () => {
+      const reqId = switchRequestIdRef.current;
       if (isInitialMount) {
         const cached = readDashboardCache<ProfileSlice>(uid, "profile");
         if (cached) {
@@ -395,6 +406,19 @@ export default function MainPage() {
           if (typeof cached.awsAccountsCount === "number") {
             setAwsAccountsCount(cached.awsAccountsCount);
           }
+          if (Array.isArray(cached.connections)) {
+            setSavedConnections(cached.connections);
+          }
+          if (cached.activeConnection !== undefined) {
+            setActiveConnection(cached.activeConnection ?? null);
+            if (cached.activeConnection?.role_arn) {
+              saveAwsConnection(uid, {
+                roleArn: cached.activeConnection.role_arn,
+                region: cached.activeConnection.region || getPreferredRegion(),
+                accountAlias: cached.activeConnection.account_alias || undefined,
+              });
+            }
+          }
         }
         const cachedAlerts = readDashboardCache<AlertsSlice>(uid, "alerts");
         if (cachedAlerts) {
@@ -404,7 +428,7 @@ export default function MainPage() {
       }
 
       const token = await user.getIdToken();
-      if (cancelled) return;
+      if (cancelled || reqId !== switchRequestIdRef.current) return;
 
       const startedAt = Date.now();
       const wakeTimer = setTimeout(() => {
@@ -426,33 +450,52 @@ export default function MainPage() {
           },
           45_000,
         );
-        if (cancelled) return;
+        if (cancelled || reqId !== switchRequestIdRef.current) return;
         setIsColdStarting(false);
 
         if (res.ok) {
           const data = await res.json();
-          if (cancelled) return;
+          if (cancelled || reqId !== switchRequestIdRef.current) return;
           const tierValue = data.profile?.tier ?? "free";
           const creditsValue =
             typeof data.profile?.credits === "number" ? data.profile.credits : 0;
           const entitlementsValue: TierEntitlements | null =
             data.profile?.entitlements ?? data.entitlements ?? null;
+          const connectionsValue: AwsConnectionItem[] = Array.isArray(data.profile?.connections)
+            ? (data.profile.connections as AwsConnectionItem[])
+            : [];
+          const activeConnValue: AwsConnectionItem | null =
+            (data.profile?.active_connection as AwsConnectionItem | null | undefined) ??
+            connectionsValue.find((c) => c.is_default) ??
+            connectionsValue[0] ??
+            null;
           const accountsCountValue =
             typeof data.profile?.aws_accounts_count === "number"
               ? data.profile.aws_accounts_count
               : typeof data.aws_accounts_count === "number"
                 ? data.aws_accounts_count
-                : 0;
+                : connectionsValue.length;
           setAiRemaining(data.profile?.ai_remaining ?? null);
           setTier(tierValue);
           setCredits(creditsValue);
           setEntitlements(entitlementsValue);
           setAwsAccountsCount(accountsCountValue);
+          setSavedConnections(connectionsValue);
+          setActiveConnection(activeConnValue);
+          if (activeConnValue?.role_arn) {
+            saveAwsConnection(uid, {
+              roleArn: activeConnValue.role_arn,
+              region: activeConnValue.region || getPreferredRegion(),
+              accountAlias: activeConnValue.account_alias || undefined,
+            });
+          }
           writeDashboardCache<ProfileSlice>(uid, "profile", {
             tier: tierValue,
             credits: creditsValue,
             entitlements: entitlementsValue,
             awsAccountsCount: accountsCountValue,
+            connections: connectionsValue,
+            activeConnection: activeConnValue,
           });
 
           if (isInitialMount) {
@@ -711,12 +754,13 @@ export default function MainPage() {
     };
   }, [user, bootstrapDoneFor, latestScanLoadedFor]);
 
-  // Cleanup any active job polling timers on unmount.
+  // Cleanup any active job polling timers and in-flight switch requests on unmount.
   useEffect(() => {
     const timers = jobTimersRef.current;
     return () => {
       timers.forEach((id) => clearTimeout(id));
       timers.clear();
+      switchAbortRef.current?.abort();
     };
   }, []);
 
@@ -821,18 +865,19 @@ export default function MainPage() {
     let cancelled = false;
 
     const loadInitialDrift = async () => {
+      const reqId = switchRequestIdRef.current;
       try {
         const token = await user.getIdToken();
-        if (cancelled) return;
+        if (cancelled || reqId !== switchRequestIdRef.current) return;
         const res = await fetch(api.endpoints.scansDrift, {
           headers: {
             "Content-Type": "application/json",
             Authorization: `Bearer ${token}`,
           },
         });
-        if (!res.ok || cancelled) return;
+        if (!res.ok || cancelled || reqId !== switchRequestIdRef.current) return;
         const data = (await res.json()) as ScanDriftSummary;
-        if (!cancelled) {
+        if (!cancelled && reqId === switchRequestIdRef.current) {
           setDriftSummary(data);
         }
       } catch (err) {
@@ -849,26 +894,169 @@ export default function MainPage() {
   }, [user, driftVersion, entitlements?.drift_history]);
 
   const handleConnectionChange = useCallback(
-    (nextCount?: number) => {
+    async (nextCount?: number, targetConnection?: AwsConnectionItem | null) => {
+      switchAbortRef.current?.abort();
+      const controller = new AbortController();
+      switchAbortRef.current = controller;
+      const reqId = ++switchRequestIdRef.current;
+
       setDriftSummary(null);
-      setDriftVersion((version) => version + 1);
       setFindings([]);
       setSelectedFinding(null);
+      setApproved(new Set());
+      setDismissed(new Set());
       setCostTabScanned(false);
+      setError(null);
       if (typeof nextCount === "number") {
         setAwsAccountsCount(nextCount);
       }
-      if (user?.uid) {
-        writeDashboardCache<ProfileSlice>(user.uid, "profile", {
-          tier,
-          credits,
-          entitlements,
-          awsAccountsCount: typeof nextCount === "number" ? nextCount : awsAccountsCount,
+
+      if (!user) return;
+      const uid = user.uid;
+      setSwitchingAccount(true);
+
+      try {
+        const token = await user.getIdToken();
+        if (reqId !== switchRequestIdRef.current || controller.signal.aborted) return;
+
+        let targetId: number | null = null;
+        if (targetConnection && targetConnection.id !== undefined && targetConnection.id !== null) {
+          const numericId = Number(targetConnection.id);
+          if (Number.isFinite(numericId)) {
+            targetId = numericId;
+            const defaultRes = await fetchWithTimeout(
+              api.endpoints.awsConnectionDefault(numericId),
+              {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Authorization: `Bearer ${token}`,
+                },
+                signal: controller.signal,
+              },
+              20_000,
+            );
+            if (reqId !== switchRequestIdRef.current || controller.signal.aborted) return;
+            if (!defaultRes.ok) {
+              setError(await extractErrorMessage(defaultRes, "Could not switch AWS account."));
+              return;
+            }
+            const nextRegion = targetConnection.region || getPreferredRegion();
+            saveAwsConnection(uid, {
+              roleArn: targetConnection.role_arn,
+              region: nextRegion,
+              accountAlias: targetConnection.account_alias || undefined,
+            });
+            setActiveConnection({ ...targetConnection, is_default: true });
+            setSavedConnections((prev) =>
+              prev.map((item) => ({
+                ...item,
+                is_default: item.id === targetConnection.id,
+              })),
+            );
+          }
+        }
+
+        const params = new URLSearchParams({ include: "profile,latest_scan,drift" });
+        if (targetId !== null) {
+          params.set("connection_id", String(targetId));
+        }
+        const res = await fetchWithTimeout(
+          `${api.endpoints.meBootstrap}?${params.toString()}`,
+          {
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${token}`,
+            },
+            signal: controller.signal,
+          },
+          45_000,
+        );
+        if (reqId !== switchRequestIdRef.current || controller.signal.aborted) return;
+
+        if (!res.ok) {
+          setError(
+            await extractErrorMessage(
+              res,
+              "Could not load scan data for the selected AWS account.",
+            ),
+          );
+          return;
+        }
+
+        const data = await res.json();
+        if (reqId !== switchRequestIdRef.current || controller.signal.aborted) return;
+
+        const tierValue = data.profile?.tier ?? tier;
+        const creditsValue =
+          typeof data.profile?.credits === "number" ? data.profile.credits : credits;
+        const entitlementsValue: TierEntitlements | null =
+          data.profile?.entitlements ?? entitlements;
+        const connectionsValue: AwsConnectionItem[] = Array.isArray(data.profile?.connections)
+          ? (data.profile.connections as AwsConnectionItem[])
+          : savedConnections;
+        const activeConnValue: AwsConnectionItem | null =
+          (data.profile?.active_connection as AwsConnectionItem | null | undefined) ??
+          connectionsValue.find((c) => c.is_default) ??
+          connectionsValue[0] ??
+          null;
+        const accountsCountValue =
+          typeof data.profile?.aws_accounts_count === "number"
+            ? data.profile.aws_accounts_count
+            : typeof nextCount === "number"
+              ? nextCount
+              : connectionsValue.length;
+
+        setAiRemaining(data.profile?.ai_remaining ?? aiRemaining);
+        setTier(tierValue);
+        setCredits(creditsValue);
+        setEntitlements(entitlementsValue);
+        setAwsAccountsCount(accountsCountValue);
+        setSavedConnections(connectionsValue);
+        setActiveConnection(activeConnValue);
+
+        if (activeConnValue?.role_arn) {
+          saveAwsConnection(uid, {
+            roleArn: activeConnValue.role_arn,
+            region: activeConnValue.region || getPreferredRegion(),
+            accountAlias: activeConnValue.account_alias || undefined,
+          });
+        }
+
+        writeDashboardCache<ProfileSlice>(uid, "profile", {
+          tier: tierValue,
+          credits: creditsValue,
+          entitlements: entitlementsValue,
+          awsAccountsCount: accountsCountValue,
+          connections: connectionsValue,
+          activeConnection: activeConnValue,
         });
+
+        const restored = normalizePersistedFindings(data.latest_scan?.findings);
+        setFindings(restored);
+        setLatestScanLoadedFor(uid);
+        setDriftSummary((data.drift as ScanDriftSummary | null) ?? null);
+
+        if (targetConnection) {
+          setNotice(`Switched active AWS account to ${formatConnectionLabel(targetConnection)}.`);
+        }
+      } catch (err) {
+        if (
+          reqId !== switchRequestIdRef.current ||
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
+        setError(networkErrorMessage());
+        devError("Failed to switch AWS account:", err);
+      } finally {
+        if (reqId === switchRequestIdRef.current) {
+          setSwitchingAccount(false);
+        }
       }
-      setProfileVersion((v) => v + 1);
     },
-    [user, tier, credits, entitlements, awsAccountsCount],
+    [user, tier, credits, entitlements, savedConnections, aiRemaining],
   );
 
   const handleScanSuccess = useCallback(
@@ -1530,6 +1718,15 @@ export default function MainPage() {
             <h1>{TAB_TITLES[activeTab]}</h1>
           </div>
           <div className={styles.topbarRight}>
+            <AccountSwitcher
+              connections={savedConnections}
+              activeConnection={activeConnection}
+              switching={switchingAccount}
+              onSelectConnection={(conn) => {
+                void handleConnectionChange(savedConnections.length, conn);
+              }}
+              onAddAccount={() => setShowAwsForm(true)}
+            />
             <div className={styles.topbarPlanWrap}>
               <div className={styles.planBadge} title="AI explanations remaining this UTC month">
                 <div
@@ -1658,7 +1855,10 @@ export default function MainPage() {
               }}
               maxAccounts={entitlements?.max_aws_accounts}
               awsAccountsCount={awsAccountsCount}
-              onConnectionChange={handleConnectionChange}
+              activeConnection={activeConnection}
+              onConnectionChange={(count) => {
+                void handleConnectionChange(count);
+              }}
               entitlements={entitlements}
               useAi={useAi}
               onToggleUseAi={setUseAi}
@@ -1696,7 +1896,13 @@ export default function MainPage() {
                 onUpgradeClick={() => setIsPricingModalOpen(true)}
                 driftSummary={entitlements?.drift_history === true ? driftSummary : null}
                 entitlements={entitlements}
-                defaultAccountAlias={loadAwsConnection(user.uid)?.accountAlias}
+                defaultAccountAlias={
+                  activeConnection?.account_alias || loadAwsConnection(user.uid)?.accountAlias
+                }
+                activeAccountLabel={
+                  activeConnection ? formatConnectionLabel(activeConnection) : undefined
+                }
+                isSwitchingAccount={switchingAccount}
                 dryRunArtifacts={dryRunArtifacts}
                 activeJobs={activeJobs}
                 defaultActionForFinding={defaultActionFor}
