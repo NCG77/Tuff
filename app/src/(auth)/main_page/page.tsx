@@ -61,6 +61,11 @@ import {
 } from "@/app/lib/credentials";
 import { formatCurrency, sumSavings } from "@/app/lib/format";
 import {
+  getFindingServiceCategory,
+  getServiceLabel,
+  mergeSingleServiceFindings,
+} from "@/app/lib/services";
+import {
   clearDashboardCache,
   readDashboardCache,
   writeDashboardCache,
@@ -120,8 +125,29 @@ function normalizePersistedFindings(raw: unknown): Finding[] {
     .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
     .map((item, idx) => {
       const id = String(item.id ?? item.resource_id ?? `finding-${idx}`);
-      const type = String(item.type ?? item.issue ?? item.res_type ?? "AWS Finding");
+      const rawIssue = typeof item.issue === "string" && item.issue.trim() ? item.issue.trim() : null;
+      const rawResType =
+        typeof item.res_type === "string" && item.res_type.trim()
+          ? item.res_type.trim()
+          : typeof item.resource_type === "string" && item.resource_type.trim()
+            ? item.resource_type.trim()
+            : null;
+      const type = String(
+        item.type ??
+          (rawIssue && rawResType
+            ? `${rawIssue} (${rawResType})`
+            : rawIssue ?? rawResType ?? "AWS Finding"),
+      );
       const region = String(item.region ?? "us-east-1");
+      const service =
+        typeof item.service === "string" && item.service.trim()
+          ? item.service.trim()
+          : getFindingServiceCategory({
+              type,
+              res_type: rawResType ?? undefined,
+              issue: rawIssue ?? undefined,
+              inst: typeof item.inst === "string" ? item.inst : undefined,
+            }) ?? undefined;
       const rawCost = item.cur ?? item.cost ?? item.estimated_monthly_cost;
       const rawSave = item.save ?? item.estimated_monthly_savings ?? item.estimated_savings;
       const cur =
@@ -149,6 +175,7 @@ function normalizePersistedFindings(raw: unknown): Finding[] {
         uid,
         id,
         type,
+        service,
         inst: String(item.inst ?? item.res_type ?? item.resource_type ?? type),
         region,
         cur,
@@ -212,56 +239,6 @@ function defaultActionFor(finding: Finding): string {
   return "stop_instance";
 }
 
-function matchesResourceCategory(findingType: string, category: string): boolean {
-  const lowerType = findingType.toLowerCase();
-  const lowerCat = category.toLowerCase();
-  if (lowerCat === "ebs" || lowerCat === "volume") {
-    return lowerType.includes("volume") || lowerType.includes("ebs") || lowerType.includes("gp2");
-  }
-  if (lowerCat === "eip") {
-    return (
-      lowerType.includes("elastic ip") ||
-      lowerType.includes("elastic_ip") ||
-      lowerType.includes("eip")
-    );
-  }
-  if (lowerCat === "snapshots" || lowerCat === "snapshot") {
-    return lowerType.includes("snapshot");
-  }
-  if (lowerCat === "logs" || lowerCat === "log_group") {
-    return (
-      lowerType.includes("log_group") ||
-      lowerType.includes("log retention") ||
-      lowerType.includes("cloudwatch") ||
-      lowerType.includes("log group")
-    );
-  }
-  if (lowerCat === "elb" || lowerCat === "load_balancer") {
-    return (
-      lowerType.includes("load_balancer") ||
-      lowerType.includes("load balancer") ||
-      lowerType.includes("alb") ||
-      lowerType.includes("nlb")
-    );
-  }
-  if (lowerCat === "sg" || lowerCat === "security_group") {
-    return (
-      lowerType.includes("security_group") ||
-      lowerType.includes("security group") ||
-      lowerType.includes("sg ingress")
-    );
-  }
-  if (lowerCat === "ai" || lowerCat === "ai_endpoint") {
-    return (
-      lowerType.includes("ai_endpoint") ||
-      lowerType.includes("ai endpoint") ||
-      lowerType.includes("sagemaker") ||
-      lowerType.includes("bedrock")
-    );
-  }
-  return lowerType.includes(lowerCat);
-}
-
 export default function MainPage() {
   const { user, loading, logout } = useAuth();
   const router = useRouter();
@@ -269,6 +246,11 @@ export default function MainPage() {
   const [findings, setFindings] = useState<Finding[]>([]);
   const [approved, setApproved] = useState(new Set<string>());
   const [dismissed, setDismissed] = useState(new Set<string>());
+  const [serviceFilter, setServiceFilter] = useState<string | null>(null);
+  const [snapshotScope, setSnapshotScope] = useState<{
+    region: string | null;
+    roleArn: string | null;
+  }>({ region: null, roleArn: null });
   const [activeTab, setActiveTab] = useState<DashboardTab>("all");
   const [selectedFinding, setSelectedFinding] = useState<Finding | null>(null);
   const [showAwsForm, setShowAwsForm] = useState(false);
@@ -468,6 +450,17 @@ export default function MainPage() {
               const restored = normalizePersistedFindings(data.latest_scan?.findings);
               if (restored.length > 0) {
                 setFindings((prev) => (prev.length > 0 ? prev : restored));
+                setSnapshotScope((prev) =>
+                  prev.region
+                    ? prev
+                    : {
+                        region:
+                          typeof data.latest_scan?.region === "string"
+                            ? data.latest_scan.region
+                            : null,
+                        roleArn: loadAwsConnection(uid)?.roleArn ?? null,
+                      },
+                );
               }
               setLatestScanLoadedFor(uid);
             }
@@ -695,6 +688,17 @@ export default function MainPage() {
         const restored = normalizePersistedFindings(detailData?.scan?.findings);
         if (restored.length > 0) {
           setFindings((prev) => (prev.length > 0 ? prev : restored));
+          setSnapshotScope((prev) =>
+            prev.region
+              ? prev
+              : {
+                  region:
+                    typeof detailData?.scan?.region === "string"
+                      ? detailData.scan.region
+                      : latest.region || null,
+                  roleArn: loadAwsConnection(uid)?.roleArn ?? null,
+                },
+          );
         }
         setLatestScanLoadedFor(uid);
       } catch (err) {
@@ -853,6 +857,10 @@ export default function MainPage() {
       setDriftSummary(null);
       setDriftVersion((version) => version + 1);
       setFindings([]);
+      setApproved(new Set());
+      setDismissed(new Set());
+      setServiceFilter(null);
+      setSnapshotScope({ region: null, roleArn: null });
       setSelectedFinding(null);
       setCostTabScanned(false);
       if (typeof nextCount === "number") {
@@ -874,6 +882,11 @@ export default function MainPage() {
   const handleScanSuccess = useCallback(
     (liveData: Finding[], meta?: { region: string; roleArn?: string; useAi?: boolean }) => {
       setFindings(liveData);
+      setServiceFilter(null);
+      setSnapshotScope({
+        region: meta?.region ?? null,
+        roleArn: meta?.roleArn ?? null,
+      });
       setScanSeq((prev) => prev + 1);
       if (meta?.region) setPreferredRegion(meta.region);
       if (typeof meta?.useAi === "boolean") setUseAi(meta.useAi);
@@ -1227,17 +1240,58 @@ export default function MainPage() {
       }
 
       const all: Finding[] = data.data;
+      const scanRoleArn = conn?.roleArn ?? null;
       if (resourceType === "all") {
-        handleScanSuccess(all, { region: targetRegion, useAi: effectiveUseAi });
+        handleScanSuccess(all, {
+          region: targetRegion,
+          roleArn: scanRoleArn ?? undefined,
+          useAi: effectiveUseAi,
+        });
         return;
       }
 
-      const filtered = all.filter((f) => matchesResourceCategory(f.type, resourceType));
-      handleScanSuccess(filtered, { region: targetRegion, useAi: effectiveUseAi });
-      if (filtered.length === 0 && all.length > 0) {
+      const merged = mergeSingleServiceFindings({
+        existingFindings: findings,
+        incomingFindings: all,
+        scannedService: resourceType,
+        existingRegion: snapshotScope.region,
+        scanRegion: targetRegion,
+        existingRoleArn: snapshotScope.roleArn,
+        scanRoleArn,
+        existingApproved: approved,
+        existingDismissed: dismissed,
+      });
+
+      setFindings(merged.findings);
+      setApproved(merged.approved);
+      setDismissed(merged.dismissed);
+      setServiceFilter(resourceType);
+      setSnapshotScope({
+        region: merged.region,
+        roleArn: merged.roleArn,
+      });
+      setScanSeq((prev) => prev + 1);
+      setPreferredRegion(targetRegion);
+      setUseAi(effectiveUseAi);
+      setSelectedFinding(merged.serviceFindings.length > 0 ? merged.serviceFindings[0] : null);
+      setCostTabScanned(true);
+      setShowAwsForm(false);
+      setDriftVersion((version) => version + 1);
+      setProfileVersion((version) => version + 1);
+
+      const serviceLabel = getServiceLabel(resourceType);
+      if (merged.serviceFindings.length > 0) {
         setNotice(
-          `No ${resourceType} findings. Tuff found ${all.length} finding(s) in other resource types — switch to "All Resources" to see them.`,
+          merged.preservedCount > 0
+            ? `${serviceLabel} scan complete — ${merged.serviceFindings.length} finding(s) in ${serviceLabel}. ${merged.preservedCount} finding(s) from other services preserved.`
+            : `${serviceLabel} scan complete — ${merged.serviceFindings.length} finding(s) need review.`,
         );
+      } else if (merged.preservedCount > 0) {
+        setNotice(
+          `${serviceLabel} scan complete — 0 findings in ${serviceLabel}. ${merged.preservedCount} finding(s) from other services remain available.`,
+        );
+      } else {
+        setNotice(`${serviceLabel} scan complete — no waste or exposure detected.`);
       }
     } catch (err) {
       const elapsed = Date.now() - startedAt;
@@ -1606,6 +1660,7 @@ export default function MainPage() {
             driftSummary={driftSummary}
             entitlements={entitlements}
             awsAccountsCount={awsAccountsCount}
+            serviceFilter={serviceFilter}
           />
         )}
 
@@ -1700,6 +1755,8 @@ export default function MainPage() {
                 dryRunArtifacts={dryRunArtifacts}
                 activeJobs={activeJobs}
                 defaultActionForFinding={defaultActionFor}
+                serviceFilter={serviceFilter}
+                onClearServiceFilter={() => setServiceFilter(null)}
                 onDriftItemSnoozed={({ resourceId, resourceType, action, reason, expiresAt }) => {
                   setActionHistory((prev) => [
                     {

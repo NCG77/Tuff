@@ -278,4 +278,71 @@ describe("FindingsPanel row accessibility and keyboard behavior", () => {
     expect(onSelectFinding).toHaveBeenNthCalledWith(3, infoFinding);
     expect(onSelectFinding).toHaveBeenNthCalledWith(4, manualFinding);
   });
+
+  it("renders an active service filter bar, filters rows by service, and resets in one click", () => {
+    const ec2Finding = makeFinding({
+      uid: "uid-ec2",
+      id: "i-111",
+      type: "Idle Instance (EC2)",
+      service: "ec2",
+    });
+    const rdsFinding = makeFinding({
+      uid: "uid-rds",
+      id: "db-222",
+      type: "Idle RDS (RDS)",
+      service: "rds",
+    });
+    const onClearServiceFilter = vi.fn();
+
+    const { tree, html } = captureFindingsPanelTree(
+      baseProps({
+        findings: [ec2Finding, rdsFinding],
+        serviceFilter: "ec2",
+        onClearServiceFilter,
+      }),
+    );
+
+    expect(html).toContain("Service filter: EC2 Instances");
+    expect(html).toContain("Showing 1 of 2 open findings");
+    expect(html).toContain("i-111");
+    expect(html).not.toContain("db-222");
+
+    const nodes = collectNodesWithAncestors(tree);
+    const resetBtn = nodes.find(
+      ({ element }) =>
+        element.type === "button" && hasClass(element, styles.serviceFilterResetBtn),
+    );
+    expect(resetBtn).toBeDefined();
+    (resetBtn?.element.props.onClick as () => void)();
+    expect(onClearServiceFilter).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders a zero-findings service empty state with a direct button to reveal preserved findings", () => {
+    const ec2Finding = makeFinding({
+      uid: "uid-ec2",
+      id: "i-111",
+      type: "Idle Instance (EC2)",
+      service: "ec2",
+    });
+    const rdsFinding = makeFinding({
+      uid: "uid-rds",
+      id: "db-222",
+      type: "Idle RDS (RDS)",
+      service: "rds",
+    });
+    const onClearServiceFilter = vi.fn();
+
+    const { html } = captureFindingsPanelTree(
+      baseProps({
+        findings: [ec2Finding, rdsFinding],
+        serviceFilter: "s3",
+        onClearServiceFilter,
+      }),
+    );
+
+    expect(html).toContain("No findings detected for S3 Buckets.");
+    expect(html).toContain("2 findings from other services are still preserved");
+    expect(html).toContain("Show All Resources (2)");
+    expect(html).not.toContain("switch to &quot;All Resources&quot;");
+  });
 });

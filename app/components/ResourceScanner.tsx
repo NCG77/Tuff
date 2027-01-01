@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useLiveAnnouncer } from "@/app/context/LiveAnnouncerContext";
 import styles from "@/app/src/(auth)/main_page/page.module.css";
 import { getPreferredRegion, setPreferredRegion } from "@/app/lib/credentials";
+import { RESOURCE_TYPES } from "@/app/lib/services";
 
 interface ResourceScannerProps {
   scanningResource: string | null;
@@ -13,23 +14,6 @@ interface ResourceScannerProps {
     useAiOverride?: boolean,
   ) => void;
 }
-
-/** Canonical scanner keys match `backend/aws_engine.py` `SCANNER_GROUPS`. */
-const RESOURCE_TYPES = [
-  { id: "ec2", title: "EC2 Instances", desc: "Find idle or underutilized instances" },
-  { id: "ebs", title: "EBS Volumes", desc: "Detect unattached volumes & gp2→gp3 upgrades" },
-  { id: "s3", title: "S3 Buckets", desc: "Identify public, unencrypted, or unversioned buckets" },
-  { id: "vpc", title: "VPCs", desc: "Find unused VPCs and resources" },
-  { id: "rds", title: "RDS Databases", desc: "Detect idle database instances" },
-  { id: "nat", title: "NAT Gateways", desc: "Spot idle or zero-traffic NAT Gateways" },
-  { id: "eip", title: "Elastic IPs", desc: "Release unattached Elastic IP addresses" },
-  { id: "snapshots", title: "Aged Snapshots", desc: "Flag EBS snapshots older than 90 days" },
-  { id: "elb", title: "Load Balancers", desc: "Detect idle ALB/NLB endpoints" },
-  { id: "logs", title: "CloudWatch Logs", desc: "Find log groups with unbounded retention" },
-  { id: "sg", title: "Security Groups", desc: "Detect public SSH/RDP/DB ingress rules" },
-  { id: "ai", title: "AI Endpoints", desc: "Spot idle SageMaker & Bedrock endpoints" },
-  { id: "all", title: "All Resources", desc: "Comprehensive infrastructure scan" },
-];
 
 export default function ResourceScanner({
   scanningResource,

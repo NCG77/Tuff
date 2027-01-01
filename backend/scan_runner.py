@@ -23,7 +23,9 @@ from ai_insights import (
 )
 from aws_engine import (
     AWSEngine,
+    finding_service_category,
     generate_remediation_artifacts,
+    is_global_service,
     normalize_service_filter,
 )
 from db import AwsConnection, InfrastructureLog, UserSubscription, utcnow
@@ -338,6 +340,7 @@ def build_finding_payload(finding: dict, analysis: dict, requested_region: str) 
         "uid": finding_uid(finding["resource_id"], finding["issue"]),
         "id": finding["resource_id"],
         "type": f"{finding['issue']} ({finding['resource_type']})",
+        "service": finding_service_category(finding),
         "inst": metrics.get("instance_type", finding["resource_type"]),
         "cpu": cpu_display,
         "region": finding.get("region", requested_region),
@@ -370,6 +373,7 @@ def build_stored_finding(finding: dict, analysis: dict, requested_region: str = 
         "id": finding["resource_id"],
         "uid": finding_uid(finding["resource_id"], finding["issue"]),
         "res_type": finding["resource_type"],
+        "service": finding_service_category(finding),
         "issue": finding["issue"],
         "severity": finding.get("severity") or "medium",
         "region": finding.get("region", requested_region),
@@ -499,6 +503,59 @@ def scan_global_resources(
         except Exception as exc:
             logger.warning("Global %s scan failed: %s", label, redact_secrets_in_text(str(exc)))
     return findings
+
+
+def _merge_scoped_findings(
+    previous_findings: list,
+    new_findings: list[dict],
+    scanned_services: set[str],
+    previous_region: Optional[str],
+    scan_region: str,
+) -> tuple[list[dict], str, bool]:
+    """Merge a service-scoped scan into a previous account snapshot when region scopes match.
+
+    Returns ``(merged_findings, persisted_region, did_merge)``.
+    """
+    prev_items = [f for f in (previous_findings or []) if isinstance(f, dict)]
+    if not previous_region:
+        return new_findings, scan_region, False
+
+    if previous_region == scan_region:
+        preserved = [
+            f for f in prev_items if finding_service_category(f) not in scanned_services
+        ]
+        return preserved + new_findings, scan_region, True
+
+    if previous_region == "all" and scan_region != "all":
+        preserved = []
+        for f in prev_items:
+            cat = finding_service_category(f)
+            if cat in scanned_services and (
+                is_global_service(cat) or (f.get("region") or "") == scan_region
+            ):
+                continue
+            preserved.append(f)
+        return preserved + new_findings, "all", True
+
+    # Incompatible region scopes (e.g. us-east-1 vs eu-west-1, or us-east-1 vs all):
+    # avoid mixing stale findings from another region.
+    return new_findings, scan_region, False
+
+
+def _latest_compatible_log(
+    db: Session,
+    uid: str,
+    role_arn: Optional[str],
+) -> Optional[InfrastructureLog]:
+    query = db.query(InfrastructureLog).filter(
+        InfrastructureLog.user_id == uid,
+        InfrastructureLog.status.in_(["completed", "partial"]),
+    )
+    if role_arn:
+        query = query.filter(InfrastructureLog.role_arn == role_arn)
+    else:
+        query = query.filter(InfrastructureLog.role_arn.is_(None))
+    return query.order_by(InfrastructureLog.timestamp.desc(), InfrastructureLog.id.desc()).first()
 
 
 def execute_scan(
@@ -731,14 +788,28 @@ def execute_scan(
             refreshed = db.query(UserSubscription).filter_by(user_id=uid).first()
             credits_remaining = (refreshed.credits or 0) if refreshed else 0
 
+        persisted_findings = stored_findings
+        persisted_region = region
+        snapshot_merged = False
+        if normalized_services is not None:
+            prev_log = _latest_compatible_log(db, uid, role_arn)
+            if prev_log is not None:
+                persisted_findings, persisted_region, snapshot_merged = _merge_scoped_findings(
+                    prev_log.findings or [],
+                    stored_findings,
+                    normalized_services,
+                    prev_log.region,
+                    region,
+                )
+
         db.add(
             InfrastructureLog(
                 scan_id=resolved_scan_id,
                 user_id=uid,
                 role_arn=role_arn,
-                region=region,
-                findings=stored_findings,
-                findings_count=len(stored_findings),
+                region=persisted_region,
+                findings=persisted_findings,
+                findings_count=len(persisted_findings),
                 status="completed" if not failed_regions else "partial",
                 error_message=f"Could not scan: {', '.join(failed_regions)}" if failed_regions else None,
             )
@@ -758,7 +829,9 @@ def execute_scan(
             "degraded_count": degraded,
             "failed_regions": failed_regions,
             "services_applied": service_list,
-            "stored_findings": stored_findings,
+            "snapshot_merged": snapshot_merged,
+            "snapshot_region": persisted_region,
+            "stored_findings": persisted_findings,
             "role_arn": role_arn,
         }
     except (QuotaExhaustedError, AiUnavailableError, AllRegionsFailedError):
