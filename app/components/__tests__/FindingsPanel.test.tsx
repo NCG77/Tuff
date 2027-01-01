@@ -279,3 +279,80 @@ describe("FindingsPanel row accessibility and keyboard behavior", () => {
     expect(onSelectFinding).toHaveBeenNthCalledWith(4, manualFinding);
   });
 });
+
+describe("FindingsPanel unified tabs and Scan Again trigger", () => {
+  const costFinding = makeFinding({
+    uid: "uid-ec2-cost",
+    id: "i-cost-1",
+    type: "Idle EC2",
+  });
+  const securityFinding = makeFinding({
+    uid: "uid-s3-sec",
+    id: "bucket-public-1",
+    type: "Public S3 Bucket",
+    save: "$0/mo",
+  });
+
+  const baseProps = (overrides: Partial<React.ComponentProps<typeof FindingsPanel>> = {}) => ({
+    findings: [costFinding, securityFinding],
+    dismissed: new Set<string>(),
+    approved: new Set<string>(),
+    selectedFinding: null,
+    activeTab: "all" as const,
+    onSelectFinding: vi.fn(),
+    onApprove: vi.fn(),
+    onDismiss: vi.fn(),
+    setActiveTab: vi.fn(),
+    onScanAgain: vi.fn(),
+    ...overrides,
+  });
+
+  it("renders TabFilters with labels matching sidebar navigation and item counts", () => {
+    const { html } = captureFindingsPanelTree(baseProps());
+
+    expect(html).toContain("Overview (2)");
+    expect(html).toContain("Cost Explorer (1)");
+    expect(html).toContain("Security (1)");
+    expect(html).not.toContain("All Targets");
+    expect(html).not.toContain("FinOps Leaks");
+    expect(html).not.toContain("Security Vectors");
+  });
+
+  it("wires TabFilters directly to setActiveTab without local override divergence", () => {
+    const setActiveTab = vi.fn();
+    const { tree } = captureFindingsPanelTree(
+      baseProps({ activeTab: "cost", setActiveTab }),
+    );
+    const nodes = collectNodesWithAncestors(tree);
+
+    const tabFiltersEntry = nodes.find(
+      ({ element }) =>
+        typeof element.type === "function" && element.type.name === "TabFilters",
+    );
+    expect(tabFiltersEntry).toBeDefined();
+    expect(tabFiltersEntry?.element.props.activeTab).toBe("cost");
+    expect(tabFiltersEntry?.element.props.setActiveTab).toBe(setActiveTab);
+
+    (tabFiltersEntry?.element.props.setActiveTab as (tab: string) => void)("security");
+    expect(setActiveTab).toHaveBeenCalledTimes(1);
+    expect(setActiveTab).toHaveBeenCalledWith("security");
+  });
+
+  it("shows Scan Again button on Overview, Cost Explorer, and Security tabs and calls onScanAgain", () => {
+    for (const tab of ["all", "cost", "security"] as const) {
+      const onScanAgain = vi.fn();
+      const { tree, html } = captureFindingsPanelTree(
+        baseProps({ activeTab: tab, onScanAgain }),
+      );
+      expect(html).toContain("Scan Again");
+
+      const nodes = collectNodesWithAncestors(tree);
+      const scanAgainBtn = nodes.find(
+        ({ element }) => element.type === "button" && hasClass(element, styles.scanAgainBtn),
+      );
+      expect(scanAgainBtn).toBeDefined();
+      (scanAgainBtn?.element.props.onClick as () => void)();
+      expect(onScanAgain).toHaveBeenCalledTimes(1);
+    }
+  });
+});

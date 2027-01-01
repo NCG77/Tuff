@@ -27,10 +27,12 @@ const AlertsPanel = dynamic(() => import("@/app/components/AlertsPanel"), {
 const HelpPanel = dynamic(() => import("@/app/components/HelpPanel"), {
   loading: LazyLoadingFallback,
 });
-const ResourceScanner = dynamic(() => import("@/app/components/ResourceScanner"), {
-  ssr: false,
-  loading: LazyLoadingFallback,
-});
+const ResourceScannerDrawer = dynamic(
+  () => import("@/app/components/ResourceScannerDrawer"),
+  {
+    ssr: false,
+  },
+);
 const PricingModal = dynamic(() => import("@/app/components/PricingModal"), {
   ssr: false,
 });
@@ -276,7 +278,7 @@ export default function MainPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [scanningResource, setScanningResource] = useState<string | null>(null);
   const [actionHistory, setActionHistory] = useState<ActionRecord[]>([]);
-  const [costTabScanned, setCostTabScanned] = useState(false);
+  const [isScannerOpen, setIsScannerOpen] = useState(false);
   const [useAi, setUseAi] = useState(true);
 
   const [tier, setTier] = useState<string>("free");
@@ -854,7 +856,6 @@ export default function MainPage() {
       setDriftVersion((version) => version + 1);
       setFindings([]);
       setSelectedFinding(null);
-      setCostTabScanned(false);
       if (typeof nextCount === "number") {
         setAwsAccountsCount(nextCount);
       }
@@ -880,7 +881,10 @@ export default function MainPage() {
       setApproved(new Set());
       setDismissed(new Set());
       setSelectedFinding(liveData.length > 0 ? liveData[0] : null);
-      setCostTabScanned(true);
+      setIsScannerOpen(false);
+      setActiveTab((prev) =>
+        prev === "logs" || prev === "alerts" || prev === "help" ? "all" : prev,
+      );
       setShowAwsForm(false);
       setNotice(
         liveData.length > 0
@@ -1195,6 +1199,7 @@ export default function MainPage() {
         const bodyText = await response.text();
         const detail = parseErrorDetail(bodyText);
         if (isTuffCreditsExhausted(response.status, detail)) {
+          setIsScannerOpen(false);
           setIsPricingModalOpen(true);
           return;
         }
@@ -1366,8 +1371,8 @@ export default function MainPage() {
       setShowAwsForm(true);
       return;
     }
-    setActiveTab("cost");
-    setCostTabScanned(false);
+    setError(null);
+    setIsScannerOpen(true);
   };
 
   if (loading || !user) {
@@ -1392,7 +1397,7 @@ export default function MainPage() {
     { tab: "alerts", label: "Alerts", icon: <Bell size={18} /> },
   ];
 
-  const showStats = activeTab === "all" || activeTab === "security";
+  const showStats = activeTab === "all" || activeTab === "cost" || activeTab === "security";
 
   return (
     <div className={styles.dashboardLayout}>
@@ -1625,15 +1630,6 @@ export default function MainPage() {
           </div>
         )}
 
-        {activeTab === "cost" && !costTabScanned && (
-          <ResourceScanner
-            scanningResource={scanningResource}
-            useAi={useAi}
-            onToggleUseAi={setUseAi}
-            onScanResourceType={handleScanResourceType}
-          />
-        )}
-
         {showAwsForm && (
           <div className={styles.largeCard}>
             <div className={styles.cardHeader}>
@@ -1681,47 +1677,58 @@ export default function MainPage() {
               onUpgradeClick={() => setIsPricingModalOpen(true)}
             />
           ) : (
-            (activeTab !== "cost" || costTabScanned) && (
-              <FindingsPanel
-                findings={findings}
-                dismissed={dismissed}
-                approved={approved}
-                selectedFinding={selectedFinding}
-                activeTab={activeTab}
-                onSelectFinding={setSelectedFinding}
-                onApprove={handleApprove}
-                onDismiss={handleDismissWithHistory}
-                setActiveTab={setActiveTab}
-                onScanAgain={() => setCostTabScanned(false)}
-                onUpgradeClick={() => setIsPricingModalOpen(true)}
-                driftSummary={entitlements?.drift_history === true ? driftSummary : null}
-                entitlements={entitlements}
-                defaultAccountAlias={loadAwsConnection(user.uid)?.accountAlias}
-                dryRunArtifacts={dryRunArtifacts}
-                activeJobs={activeJobs}
-                defaultActionForFinding={defaultActionFor}
-                onDriftItemSnoozed={({ resourceId, resourceType, action, reason, expiresAt }) => {
-                  setActionHistory((prev) => [
-                    {
-                      id: `local-${Date.now()}`,
-                      resourceId,
-                      action,
-                      type: resourceType,
-                      timestamp: new Date().toISOString(),
-                      reason: reason ?? null,
-                      expires_at: action === "Snoozed" ? expiresAt : null,
-                    },
-                    ...prev,
-                  ]);
-                  setLogsLoadedFor(null);
-                  setNotice(`${action} ${resourceId}.`);
-                }}
-              />
-            )
+            <FindingsPanel
+              findings={findings}
+              dismissed={dismissed}
+              approved={approved}
+              selectedFinding={selectedFinding}
+              activeTab={activeTab}
+              onSelectFinding={setSelectedFinding}
+              onApprove={handleApprove}
+              onDismiss={handleDismissWithHistory}
+              setActiveTab={setActiveTab}
+              onScanAgain={handleStartScan}
+              onUpgradeClick={() => setIsPricingModalOpen(true)}
+              driftSummary={entitlements?.drift_history === true ? driftSummary : null}
+              entitlements={entitlements}
+              defaultAccountAlias={loadAwsConnection(user.uid)?.accountAlias}
+              dryRunArtifacts={dryRunArtifacts}
+              activeJobs={activeJobs}
+              defaultActionForFinding={defaultActionFor}
+              onDriftItemSnoozed={({ resourceId, resourceType, action, reason, expiresAt }) => {
+                setActionHistory((prev) => [
+                  {
+                    id: `local-${Date.now()}`,
+                    resourceId,
+                    action,
+                    type: resourceType,
+                    timestamp: new Date().toISOString(),
+                    reason: reason ?? null,
+                    expires_at: action === "Snoozed" ? expiresAt : null,
+                  },
+                  ...prev,
+                ]);
+                setLogsLoadedFor(null);
+                setNotice(`${action} ${resourceId}.`);
+              }}
+            />
           )}
         </div>
         </main>
       </div>
+
+      {isScannerOpen && (
+        <ResourceScannerDrawer
+          isOpen={isScannerOpen}
+          onClose={() => setIsScannerOpen(false)}
+          scanningResource={scanningResource}
+          useAi={useAi}
+          onToggleUseAi={setUseAi}
+          onScanResourceType={handleScanResourceType}
+          error={error}
+          onDismissError={() => setError(null)}
+        />
+      )}
 
       {isPricingModalOpen && (
         <PricingModal

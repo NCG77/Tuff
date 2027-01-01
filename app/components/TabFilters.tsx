@@ -31,21 +31,21 @@ export default function TabFilters({
   const tabs: AccessibleTabItem<FilterTabId>[] = [
     {
       id: "all",
-      label: `All Targets (${allCount})`,
+      label: `Overview (${allCount})`,
       panelId,
       tabClassName: styles.tabFilterBtn,
       activeTabClassName: styles.tabFilterBtnActive,
     },
     {
       id: "cost",
-      label: `FinOps Leaks (${costCount})`,
+      label: `Cost Explorer (${costCount})`,
       panelId,
       tabClassName: `${styles.tabFilterBtn} ${styles.tabFilterBtnCost}`,
       activeTabClassName: styles.tabFilterBtnActive,
     },
     {
       id: "security",
-      label: `Security Vectors (${securityCount})`,
+      label: `Security (${securityCount})`,
       panelId,
       tabClassName: `${styles.tabFilterBtn} ${styles.tabFilterBtnSecurity}`,
       activeTabClassName: styles.tabFilterBtnActive,
