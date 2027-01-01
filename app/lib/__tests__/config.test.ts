@@ -1,15 +1,22 @@
 import { describe, expect, it } from "vitest";
 import {
   api,
+  extractFeatureUpgradeContext,
   extractSafeErrorMessageFromBody,
   isTuffAccountLimitReached,
   isTuffCreditsExhausted,
+  isTuffFeatureRequiresUpgrade,
   sanitizeErrorText,
 } from "../config";
 
 describe("api endpoints", () => {
   it("exposes Wave 2 launch endpoints", () => {
     expect(api.endpoints.subscriptionsUpgrade).toMatch(/\/api\/subscriptions\/upgrade$/);
+    expect(api.endpoints.subscriptionsScheduledChange).toMatch(/\/api\/subscriptions\/scheduled-change$/);
+    expect(api.endpoints.billingProfile).toMatch(/\/api\/billing\/profile$/);
+    expect(api.endpoints.billingInvoices).toMatch(/\/api\/billing\/invoices$/);
+    expect(api.endpoints.billingInvoicePdf("inv 1/2")).toMatch(/\/api\/billing\/invoices\/inv%201%2F2\/pdf$/);
+    expect(api.endpoints.billingPaymentMethod).toMatch(/\/api\/billing\/payment-method$/);
     expect(api.endpoints.executeConfirm).toMatch(/\/api\/execute\/confirm$/);
     expect(api.endpoints.executeJob("job 1/2")).toMatch(/\/api\/execute\/jobs\/job%201%2F2$/);
     expect(api.endpoints.awsWebhookToken(42)).toMatch(/\/api\/aws\/connection\/42\/webhook-token$/);
@@ -133,5 +140,31 @@ describe("quota helpers", () => {
     expect(isTuffAccountLimitReached(402, { code: "TUFF_ACCOUNT_LIMIT_REACHED" })).toBe(true);
     expect(isTuffAccountLimitReached(402, "TUFF_ACCOUNT_LIMIT_REACHED")).toBe(true);
     expect(isTuffAccountLimitReached(402, { code: "OTHER" })).toBe(false);
+  });
+
+  it("detects TUFF_FEATURE_REQUIRES_UPGRADE and extracts contextual upgrade metadata", () => {
+    const payload = {
+      code: "TUFF_FEATURE_REQUIRES_UPGRADE",
+      feature: "github_pr",
+      message: "Upgrade your plan to unlock this feature.",
+    };
+    expect(isTuffFeatureRequiresUpgrade(402, payload)).toBe(true);
+    expect(isTuffFeatureRequiresUpgrade(403, payload)).toBe(false);
+    expect(isTuffFeatureRequiresUpgrade(402, { code: "TUFF_CREDITS_EXHAUSTED" })).toBe(false);
+
+    const ctx = extractFeatureUpgradeContext(402, payload);
+    expect(ctx).toEqual({
+      feature: "github_pr",
+      featureLabel: "GitHub Fix-as-a-PR proposals",
+      requiredTier: "startup",
+      message: "GitHub Fix-as-a-PR proposals requires the Startup plan or higher.",
+    });
+
+    const whiteLabelCtx = extractFeatureUpgradeContext(402, {
+      code: "TUFF_FEATURE_REQUIRES_UPGRADE",
+      feature: "white_label_reports",
+    });
+    expect(whiteLabelCtx?.requiredTier).toBe("agency");
+    expect(whiteLabelCtx?.featureLabel).toBe("White-label branded reports");
   });
 });

@@ -1,15 +1,36 @@
 "use client";
 
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useMemo, useState, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import FormField from "@/app/components/FormField";
 import ThemeToggle from "@/app/components/ThemeToggle";
 import { useAuth } from "@/app/context/AuthContext";
 import { logErrorForDebug } from "@/app/lib/errorHandler";
+import {
+  buildDashboardUrlWithPlanIntent,
+  formatPlanIntentSummary,
+  parsePlanIntent,
+  savePlanIntentToSession,
+  type PlanIntent,
+} from "@/app/lib/planIntent";
 import styles from "./index.module.css";
 
 const MIN_PASSWORD_LENGTH = 8;
+
+function subscribeToLocation(onStoreChange: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  window.addEventListener("popstate", onStoreChange);
+  return () => window.removeEventListener("popstate", onStoreChange);
+}
+
+function getLocationSearchSnapshot(): string {
+  return typeof window === "undefined" ? "" : window.location.search;
+}
+
+function getServerLocationSearchSnapshot(): string {
+  return "";
+}
 
 export default function SignupPage() {
   const [email, setEmail] = useState("");
@@ -20,12 +41,36 @@ export default function SignupPage() {
     null,
   );
   const [loading, setLoading] = useState(false);
+  const locationSearch = useSyncExternalStore(
+    subscribeToLocation,
+    getLocationSearchSnapshot,
+    getServerLocationSearchSnapshot,
+  );
+  const planIntent = useMemo<PlanIntent | null>(
+    () => parsePlanIntent(locationSearch),
+    [locationSearch],
+  );
   const formErrorId = useId();
   const { signUp, signInWithGoogle, user, loading: authLoading } = useAuth();
   const router = useRouter();
 
+  const readCurrentIntent = (): PlanIntent | null => {
+    if (typeof window === "undefined") return planIntent;
+    return parsePlanIntent(window.location.search) ?? planIntent;
+  };
+
   useEffect(() => {
-    if (!authLoading && user) router.replace("/src/main_page");
+    if (planIntent) {
+      savePlanIntentToSession(planIntent);
+    }
+  }, [planIntent]);
+
+  useEffect(() => {
+    if (!authLoading && user) {
+      const intent = typeof window !== "undefined" ? parsePlanIntent(window.location.search) : null;
+      if (intent) savePlanIntentToSession(intent);
+      router.replace(buildDashboardUrlWithPlanIntent(intent));
+    }
   }, [authLoading, user, router]);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -56,8 +101,10 @@ export default function SignupPage() {
     setLoading(true);
 
     try {
+      const intent = readCurrentIntent();
+      if (intent) savePlanIntentToSession(intent);
       await signUp(email, password);
-      router.push("/src/main_page");
+      router.push(buildDashboardUrlWithPlanIntent(intent));
     } catch (err) {
       logErrorForDebug(err, 'Signup.handleSubmit');
       // AuthContext already mapped the Firebase code to readable copy.
@@ -74,8 +121,10 @@ export default function SignupPage() {
     setLoading(true);
 
     try {
+      const intent = readCurrentIntent();
+      if (intent) savePlanIntentToSession(intent);
       await signInWithGoogle();
-      router.push("/src/main_page");
+      router.push(buildDashboardUrlWithPlanIntent(intent));
     } catch (err) {
       logErrorForDebug(err, 'Signup.handleGoogleSignIn');
       setError(err instanceof Error ? err.message : "Unable to sign in with Google. Please try again.");
@@ -103,6 +152,24 @@ export default function SignupPage() {
         <div className={styles.card}>
           <h1 className={styles.title}>Create Account</h1>
           <p className={styles.subtitle}>Get started with Tuff</p>
+
+          {planIntent && (
+            <div
+              role="status"
+              style={{
+                marginBottom: "14px",
+                padding: "8px 12px",
+                borderRadius: "10px",
+                border: "1px solid var(--border-control)",
+                background: "var(--bg-subtle)",
+                color: "var(--text-primary)",
+                fontSize: "12.5px",
+                fontWeight: 500,
+              }}
+            >
+              Selected plan: <strong>{formatPlanIntentSummary(planIntent)}</strong> — checkout will open after signup.
+            </div>
+          )}
 
           {error && (
             <div id={formErrorId} className={styles.error} role="alert" aria-live="assertive">

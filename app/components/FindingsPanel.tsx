@@ -20,7 +20,15 @@ const DriftDrawer = dynamic(() => import("@/app/components/DriftDrawer"), {
 });
 import { useAuth } from "@/app/context/AuthContext";
 import { useLiveAnnouncer } from "@/app/context/LiveAnnouncerContext";
-import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
+import {
+  api,
+  extractErrorMessage,
+  extractFeatureUpgradeContext,
+  extractSafeErrorMessageFromBody,
+  networkErrorMessage,
+  parseErrorDetail,
+  type FeatureUpgradeContext,
+} from "@/app/lib/config";
 import { formatCurrency } from "@/app/lib/format";
 import {
   getDevSessionKeys,
@@ -64,7 +72,7 @@ interface FindingsPanelProps {
   onDismiss: (uid: string, finding: Finding) => void;
   setActiveTab: (tab: DashboardTab) => void;
   onScanAgain?: () => void;
-  onUpgradeClick?: () => void;
+  onUpgradeClick?: (context?: FeatureUpgradeContext) => void;
   driftSummary?: ScanDriftSummary | null;
   entitlements?: TierEntitlements | null;
   defaultAccountAlias?: string;
@@ -459,7 +467,19 @@ export default function FindingsPanel({
           body: JSON.stringify(payload),
         });
         if (!res.ok) {
-          const errMsg = await extractErrorMessage(res, "Could not prepare remediation preflight.");
+          const body = await res.text();
+          const detail = parseErrorDetail(body);
+          const featureCtx = extractFeatureUpgradeContext(res.status, detail);
+          if (featureCtx && onUpgradeClick) {
+            setConfirmation(null);
+            onUpgradeClick(featureCtx);
+            return;
+          }
+          const errMsg = extractSafeErrorMessageFromBody(
+            res.status,
+            body,
+            "Could not prepare remediation preflight.",
+          );
           setConfirmation((prev) =>
             prev ? { ...prev, loading: false, error: errMsg } : prev,
           );
@@ -475,7 +495,7 @@ export default function FindingsPanel({
         );
       }
     },
-    [user],
+    [user, onUpgradeClick],
   );
 
   const handleCreateGithubPr = async (e: React.FormEvent) => {
@@ -514,7 +534,16 @@ export default function FindingsPanel({
       });
 
       if (!res.ok) {
-        setPrError(await extractErrorMessage(res, "Could not create GitHub Pull Request."));
+        const body = await res.text();
+        const detail = parseErrorDetail(body);
+        const featureCtx = extractFeatureUpgradeContext(res.status, detail);
+        if (featureCtx && onUpgradeClick) {
+          onUpgradeClick(featureCtx);
+          return;
+        }
+        setPrError(
+          extractSafeErrorMessageFromBody(res.status, body, "Could not create GitHub Pull Request."),
+        );
         return;
       }
 
@@ -573,8 +602,19 @@ export default function FindingsPanel({
       });
 
       if (!res.ok) {
+        const body = await res.text();
+        const detail = parseErrorDetail(body);
+        const featureCtx = extractFeatureUpgradeContext(res.status, detail);
+        if (featureCtx && onUpgradeClick) {
+          onUpgradeClick(featureCtx);
+          return;
+        }
         setIamError(
-          await extractErrorMessage(res, "Could not synthesize least-privilege IAM policy."),
+          extractSafeErrorMessageFromBody(
+            res.status,
+            body,
+            "Could not synthesize least-privilege IAM policy.",
+          ),
         );
         return;
       }
@@ -997,7 +1037,7 @@ export default function FindingsPanel({
                 {onUpgradeClick && (
                   <button
                     type="button"
-                    onClick={onUpgradeClick}
+                    onClick={() => onUpgradeClick?.()}
                     className={styles.upgradeInlineBtn}
                   >
                     Upgrade plan

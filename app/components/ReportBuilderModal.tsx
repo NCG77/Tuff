@@ -2,7 +2,14 @@ import { useId, useState } from "react";
 import styles from "@/app/src/(auth)/main_page/page.module.css";
 import FormField from "@/app/components/FormField";
 import { useAuth } from "@/app/context/AuthContext";
-import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
+import {
+  api,
+  extractFeatureUpgradeContext,
+  extractSafeErrorMessageFromBody,
+  networkErrorMessage,
+  parseErrorDetail,
+  type FeatureUpgradeContext,
+} from "@/app/lib/config";
 import type { TierEntitlements } from "@/app/lib/types";
 import AccessibleDialog from "./AccessibleDialog";
 
@@ -13,7 +20,7 @@ interface ReportBuilderModalProps {
   onClose: () => void;
   entitlements?: TierEntitlements | null;
   defaultAccountAlias?: string;
-  onUpgradeClick?: () => void;
+  onUpgradeClick?: (context?: FeatureUpgradeContext) => void;
 }
 
 const VALID_HTTPS_LOGO = /^https:\/\/[^\s]+$/i;
@@ -82,7 +89,14 @@ export default function ReportBuilderModal({
       headers: { Authorization: `Bearer ${token}` },
     });
     if (!res.ok) {
-      setError(await extractErrorMessage(res, "Could not generate audit report."));
+      const body = await res.text();
+      const featureCtx = extractFeatureUpgradeContext(res.status, parseErrorDetail(body));
+      if (featureCtx && onUpgradeClick) {
+        onClose();
+        onUpgradeClick(featureCtx);
+        return null;
+      }
+      setError(extractSafeErrorMessageFromBody(res.status, body, "Could not generate audit report."));
       return null;
     }
     return res;
@@ -225,7 +239,14 @@ export default function ReportBuilderModal({
             {onUpgradeClick && (
               <button
                 type="button"
-                onClick={onUpgradeClick}
+                onClick={() =>
+                  onUpgradeClick({
+                    feature: "audit_reports",
+                    featureLabel: "Audit report exports",
+                    requiredTier: "startup",
+                    message: "Audit report exports require a Startup or Agency plan.",
+                  })
+                }
                 className={styles.upgradeInlineBtn}
               >
                 Upgrade plan
@@ -244,7 +265,14 @@ export default function ReportBuilderModal({
             {onUpgradeClick && (
               <button
                 type="button"
-                onClick={onUpgradeClick}
+                onClick={() =>
+                  onUpgradeClick({
+                    feature: "white_label_reports",
+                    featureLabel: "White-label branded reports",
+                    requiredTier: "agency",
+                    message: "White-label branding is included on the Agency plan.",
+                  })
+                }
                 className={styles.upgradeInlineBtn}
               >
                 Upgrade to Agency

@@ -23,6 +23,7 @@ import {
 import AccessibleDialog from '@/app/components/AccessibleDialog';
 import { useLiveAnnouncer } from '@/app/context/LiveAnnouncerContext';
 import DataTable, { type DataTableColumn } from '@/app/components/DataTable';
+import { buildSignupUrlWithPlanIntent } from '@/app/lib/planIntent';
 import './index.css';
 
 type Currency = 'USD' | 'INR';
@@ -978,6 +979,11 @@ export default function LandingPage() {
             {LANDING_TIERS.map((tier) => {
               const price = tier.prices[currency][billingCycle];
               const period = tier.id === 'free' ? '/forever' : billingCycle === 'monthly' ? '/mo' : '/yr';
+              const ctaHref = buildSignupUrlWithPlanIntent({
+                tier: tier.id,
+                cycle: billingCycle,
+                currency,
+              });
               return (
                 <article
                   key={tier.id}
@@ -1048,7 +1054,7 @@ export default function LandingPage() {
                   </div>
 
                   <Link
-                    href={tier.href}
+                    href={ctaHref}
                     prefetch={false}
                     className="w-full inline-flex items-center justify-center min-h-[42px] px-4 py-2.5 rounded-lg text-xs font-semibold uppercase tracking-[0.08em] no-underline transition-opacity hover:opacity-90"
                     style={

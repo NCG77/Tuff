@@ -91,6 +91,42 @@ def seeded_tenants(pg_owner_engine):
                     plan="indie",
                     amount=99900,
                 ),
+                db_module.BillingProfile(
+                    user_id="rls-tenant-a",
+                    billing_name="Tenant A Corp",
+                    tax_id="TAX-A-001",
+                ),
+                db_module.BillingProfile(
+                    user_id="rls-tenant-b",
+                    billing_name="Tenant B Corp",
+                    tax_id="TAX-B-002",
+                ),
+                db_module.BillingInvoice(
+                    id="inv-rls-a",
+                    user_id="rls-tenant-a",
+                    invoice_number="TUFF-RLS-A",
+                    provider="paypal",
+                    provider_payment_id="sale-rls-a",
+                    tier="indie",
+                    billing_cycle="monthly",
+                    amount_minor=1900,
+                    currency="USD",
+                    status="paid",
+                    issued_at=now,
+                ),
+                db_module.BillingInvoice(
+                    id="inv-rls-b",
+                    user_id="rls-tenant-b",
+                    invoice_number="TUFF-RLS-B",
+                    provider="razorpay",
+                    provider_payment_id="pay-rls-b",
+                    tier="startup",
+                    billing_cycle="yearly",
+                    amount_minor=2999900,
+                    currency="INR",
+                    status="paid",
+                    issued_at=now,
+                ),
                 db_module.AwsConnection(
                     user_id="rls-tenant-a",
                     external_id="ext-rls-a",
@@ -188,6 +224,8 @@ def seeded_tenants(pg_owner_engine):
             (db_module.ActionConfirmation, db_module.ActionConfirmation.user_id.in_(["rls-tenant-a", "rls-tenant-b"])),
             (db_module.AwsWebhookEvent, db_module.AwsWebhookEvent.user_id.in_(["rls-tenant-a", "rls-tenant-b"])),
             (db_module.AwsConnection, db_module.AwsConnection.user_id.in_(["rls-tenant-a", "rls-tenant-b"])),
+            (db_module.BillingInvoice, db_module.BillingInvoice.user_id.in_(["rls-tenant-a", "rls-tenant-b"])),
+            (db_module.BillingProfile, db_module.BillingProfile.user_id.in_(["rls-tenant-a", "rls-tenant-b"])),
             (db_module.PaymentOrder, db_module.PaymentOrder.user_id.in_(["rls-tenant-a", "rls-tenant-b"])),
             (db_module.UserSubscription, db_module.UserSubscription.user_id.in_(["rls-tenant-a", "rls-tenant-b"])),
         ):
@@ -245,6 +283,8 @@ def test_unset_tenant_sees_no_rows_but_reads_global_price_cache(
         assert db.query(db_module.RemediationJob).all() == []
         assert db.query(db_module.ScanSchedule).all() == []
         assert db.query(db_module.AwsWebhookEvent).all() == []
+        assert db.query(db_module.BillingProfile).all() == []
+        assert db.query(db_module.BillingInvoice).all() == []
         assert (
             db.query(db_module.AwsPriceCache)
             .filter_by(service="ec2", region="us-east-1", sku_key="t3.micro")
@@ -267,6 +307,8 @@ def test_rls_isolates_tenants_across_commit_and_rollback(pg_app_session_factory,
         assert [r.id for r in db.query(db_module.RemediationJob).all()] == ["job-rls-a"]
         assert [r.id for r in db.query(db_module.ScanSchedule).all()] == ["sched-rls-a"]
         assert [r.message_id for r in db.query(db_module.AwsWebhookEvent).all()] == ["msg-rls-a"]
+        assert [r.user_id for r in db.query(db_module.BillingProfile).all()] == ["rls-tenant-a"]
+        assert [r.id for r in db.query(db_module.BillingInvoice).all()] == ["inv-rls-a"]
 
         # Persist across commit()
         db.commit()

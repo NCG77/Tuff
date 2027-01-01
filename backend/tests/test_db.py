@@ -472,6 +472,8 @@ class TestNewModelsAndRlsContext:
         expected = {
             "user_subscriptions",
             "payment_orders",
+            "billing_profiles",
+            "billing_invoices",
             "alert_configs",
             "triggered_alerts",
             "infrastructure_logs",
