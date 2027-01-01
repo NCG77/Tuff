@@ -20,6 +20,7 @@
 - [ ] Any database schema change includes an idempotent Alembic migration under `backend/migrations/versions/`.
 - [ ] Documentation (`README.md`, `SETUP.md`, `docs/API.md`, `MCP_SETUP.md`) is updated if behavior, env vars, or API contracts changed.
 - [ ] Relevant checks pass locally:
+  - [ ] `ruff check backend --select E9,F63,F7,F82`
   - [ ] `backend/.venv/bin/pytest backend/tests -q`
   - [ ] `npm run type-check`
   - [ ] `npm run lint`
