@@ -30,9 +30,21 @@ a second lockfile (`yarn.lock`, `pnpm-lock.yaml`, `bun.lockb`, etc.).
 cd backend
 python -m venv .venv
 source .venv/bin/activate  # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
+pip install -r requirements.lock -r requirements-dev.lock
 cp .env.example .env
 uvicorn app:app --reload
+```
+
+`backend/requirements.txt` is the human-edited runtime manifest and
+`backend/requirements-dev.in` lists CI/dev tools (`pytest`, `pip-audit`,
+`ruff`). CI and `backend/Dockerfile` install from the compiled lockfiles
+(`backend/requirements.lock` and `backend/requirements-dev.lock`). After editing
+`backend/requirements.txt` or `backend/requirements-dev.in`, regenerate the
+lockfiles from the repository root and commit the updated files:
+
+```bash
+uv pip compile --universal --python-version 3.11 backend/requirements.txt -o backend/requirements.lock
+uv pip compile --universal --python-version 3.11 --constraint backend/requirements.lock backend/requirements-dev.in -o backend/requirements-dev.lock
 ```
 
 For full database, Firebase, AWS cross-account IAM, billing, and MCP setup
@@ -64,8 +76,11 @@ details, see [SETUP.md](SETUP.md) and [MCP_SETUP.md](MCP_SETUP.md).
 Run the checks relevant to your changes (or all of them for cross-stack PRs):
 
 ```bash
-# Backend unit & API tests
-backend/.venv/bin/pytest backend/tests -q   # Windows: backend\.venv\Scripts\pytest.exe backend/tests -q
+# Backend lint, dependency audit, and unit/API tests (matching CI)
+backend/.venv/bin/ruff check backend --select E9,F63,F7,F82
+backend/.venv/bin/pip-audit -r backend/requirements.lock
+ENVIRONMENT=test FIREBASE_PROJECT_ID=ci-placeholder backend/.venv/bin/pytest backend/tests -q
+# Windows: replace backend/.venv/bin/<tool> with backend\.venv\Scripts\<tool>.exe
 
 # Frontend checks
 npm run type-check
