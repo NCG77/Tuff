@@ -100,7 +100,6 @@ cp .env.example .env
 - `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` - Optional Upstash Redis REST credentials for restart-safe distributed sliding-window rate limits (`backend/rate_limit_store.py`), with thread-safe in-memory fallback.
 - `SENTRY_DSN` - Optional Sentry DSN (`send_default_pii=False`, secrets scrubbed via `backend/redaction.py`).
 - `RESEND_API_KEY` / `RESEND_FROM_EMAIL` - Optional Resend API credentials for email notification digests/alerts (`backend/email_service.py`).
-- `TURNSTILE_SECRET_KEY` - Optional Cloudflare Turnstile secret for bot verification (`backend/turnstile.py`; fails closed in production when unset).
 - `LOG_FORMAT` / `LOG_LEVEL` - Controls structured logging (`backend/logging_config.py`): defaults to single-line JSON with `request_id` outside `development`/`test` and readable text in dev.
 - `BACKEND_HOST` / `BACKEND_PORT` - Server bind host/port (defaults: `127.0.0.1` / `8000`; use `0.0.0.0` in containers).
 - `FRONTEND_URL` - Comma-separated list of exact allowed CORS origins and checkout `return_url` base (default: `http://localhost:3000`; wildcards are rejected).
@@ -291,7 +290,7 @@ Review existing external subscriptions before cutover. Existing mandates cannot 
 ### Render / Backend Hosting (`render.yaml` & `backend/Dockerfile`)
 The repository includes a multi-stage, non-root `backend/Dockerfile` (`python:3.11-slim`, user `tuff`, healthcheck on `/api/health/live`) and a Render Blueprint at `render.yaml` (`runtime: docker`, `rootDir: backend`, `healthCheckPath: /api/health/live`, `LOG_FORMAT=json`, fail-closed defaults).
 1. Deploy via Blueprint (`render.yaml`) or create a Docker Web Service pointing to `backend/`.
-2. Set runtime secrets: `DATABASE_URL` (non-owner `tuff_app` role with `?sslmode=require`), `DATABASE_URL_UNPOOLED` (migrations/backups only), `FRONTEND_URL` (exact HTTPS origins, no wildcards), `FIREBASE_PROJECT_ID`, `TUFF_AWS_ACCOUNT_ID`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_DEFAULT_REGION`, `TUFF_SECRET_ENCRYPTION_KEY`, `TUFF_ADMIN_SECRET`, AI keys (`OPENROUTER_API_KEY` / `GROQ_API_KEY`, keeping `TUFF_GROQ_ZDR_VERIFIED=false` until verified), billing secrets (`RAZORPAY_*`, `PAYPAL_*`), and optional SaaS integrations (`UPSTASH_REDIS_REST_*`, `SENTRY_DSN`, `RESEND_*`, `TURNSTILE_SECRET_KEY`).
+2. Set runtime secrets: `DATABASE_URL` (non-owner `tuff_app` role with `?sslmode=require`), `DATABASE_URL_UNPOOLED` (migrations/backups only), `FRONTEND_URL` (exact HTTPS origins, no wildcards), `FIREBASE_PROJECT_ID`, `TUFF_AWS_ACCOUNT_ID`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_DEFAULT_REGION`, `TUFF_SECRET_ENCRYPTION_KEY`, `TUFF_ADMIN_SECRET`, AI keys (`OPENROUTER_API_KEY` / `GROQ_API_KEY`, keeping `TUFF_GROQ_ZDR_VERIFIED=false` until verified), billing secrets (`RAZORPAY_*`, `PAYPAL_*`), and optional SaaS integrations (`UPSTASH_REDIS_REST_*`, `SENTRY_DSN`, `RESEND_*`).
 3. Point uptime monitoring (e.g., **Better Stack**) at `GET /api/health/live` (zero-DB liveness probe) and use `GET /api/health/ready` for DB readiness checks.
 
 #### AWS STS Caller Account Setup (Tuff's Own Account)

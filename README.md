@@ -75,13 +75,13 @@ TUFF_MCP_BEARER_TOKEN="$(openssl rand -hex 32)" uvx --from ./backend tuff-mcp --
 
 - **Frontend:** Next.js, React, TypeScript, Tailwind CSS, Firebase Auth, Vitest (`npm run test:unit`)
 - **Backend:** Python 3.11+ (`.python-version`), FastAPI, SQLAlchemy, Alembic (`0001_baseline`–`0004_scan_schedule_leases`), `psycopg[binary]` v3, PostgreSQL (Neon Serverless PostgreSQL with Row-Level Security & non-owner `tuff_app` role; local SQLite fallback)
-- **Cloud, Security & Observability:** AWS SDK (Boto3 STS `AssumeRole`, CloudTrail, IAM Access Analyzer, free cached Price List API), HKDF + AES-256-GCM (`v3.`), SSRF-pinned egress, fail-closed ZDR AI (OpenRouter ZDR / opt-in Groq ZDR), Upstash Redis REST rate limiting, Sentry, Resend Email, Cloudflare Turnstile, structured JSON logging
+- **Cloud, Security & Observability:** AWS SDK (Boto3 STS `AssumeRole`, CloudTrail, IAM Access Analyzer, free cached Price List API), HKDF + AES-256-GCM (`v3.`), SSRF-pinned egress, fail-closed ZDR AI (OpenRouter ZDR / opt-in Groq ZDR), Upstash Redis REST rate limiting, Sentry, Resend Email, structured JSON logging
 - **Billing:** PayPal Subscriptions (USD) and Razorpay Subscriptions (INR)
 - **Tooling, Deployment & CI:** `uv` / `uvx` (`backend/pyproject.toml`), `backend/Dockerfile`, `render.yaml`, `.nvmrc`, Neon CLI (`neon.ts`), GitHub Actions (`ci.yml`, `scheduled-scans.yml`, `db-backup.yml`, `neon-pr-branch.yml`)
 
 ## Documentation
 
-- [SETUP.md](SETUP.md) — Production deployment (`Dockerfile`, `render.yaml`), env vars, Alembic migrations, `tuff_app` RLS role, billing webhooks, `TUFF_ALLOW_LIVE_DESTRUCTIVE`, CI/CD, and Better Stack / Sentry / Upstash / Resend / Turnstile setup
+- [SETUP.md](SETUP.md) — Production deployment (`Dockerfile`, `render.yaml`), env vars, Alembic migrations, `tuff_app` RLS role, billing webhooks, `TUFF_ALLOW_LIVE_DESTRUCTIVE`, CI/CD, and Better Stack / Sentry / Upstash / Resend setup
 - [MCP_SETUP.md](MCP_SETUP.md) — 8-tool `uvx tuff-mcp` server, `tuff_prepare_remediation`, `--allow-write` gate, multi-tenant `streamable-http` transport, and `>=32`-char `TUFF_MCP_BEARER_TOKEN`
 - [docs/API.md](docs/API.md) — FastAPI REST endpoint schemas, auth headers, response payloads, error codes, and cURL examples
 

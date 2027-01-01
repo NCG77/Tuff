@@ -125,8 +125,8 @@ const SUB_PROCESSORS: SubProcessor[] = [
     isolation: 'Ephemeral STS credentials held strictly in request memory for scan duration',
   },
   {
-    name: 'Cloudflare (DNS / WAF / Turnstile)',
-    role: 'DNS, web application firewall & bot protection',
+    name: 'Cloudflare (DNS / WAF)',
+    role: 'DNS & web application firewall',
     isolation: 'Edge TLS termination and abuse filtering without storing AWS telemetry payloads',
   },
   {
