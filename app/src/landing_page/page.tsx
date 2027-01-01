@@ -21,6 +21,7 @@ import {
   type TerminalProgress,
 } from './motion';
 import AccessibleDialog from '@/app/components/AccessibleDialog';
+import { useLiveAnnouncer } from '@/app/context/LiveAnnouncerContext';
 import './index.css';
 
 type Currency = 'USD' | 'INR';
@@ -260,6 +261,7 @@ function renderTerminalLines(
 }
 
 export default function LandingPage() {
+  const { announce } = useLiveAnnouncer();
   const grainCanvasRef = useRef<HTMLCanvasElement>(null);
   const savingsCountRef = useRef<HTMLDivElement>(null);
   const terminalRef = useRef<HTMLDivElement>(null);
@@ -472,10 +474,37 @@ export default function LandingPage() {
 
   const handleApprove = (id: string) => {
     setApproved((prev) => new Set(prev).add(id));
+    announce(`Approved ${id}. Queued for remediation.`);
   };
 
   const handleDismiss = (id: string) => {
+    const remaining = DEMO_FINDINGS.filter((f) => f.id !== id && !dismissed.has(f.id)).length;
     setDismissed((prev) => new Set(prev).add(id));
+    announce(
+      remaining === 0
+        ? `Dismissed ${id}. All findings processed.`
+        : `Dismissed ${id}. ${remaining} pending finding${remaining === 1 ? '' : 's'} remaining.`,
+    );
+  };
+
+  const handleBillingCycleChange = (nextCycle: BillingCycle) => {
+    if (nextCycle === billingCycle) return;
+    setBillingCycle(nextCycle);
+    announce(
+      nextCycle === 'yearly'
+        ? 'Pricing updated to yearly billing. Save approximately 17 percent.'
+        : 'Pricing updated to monthly billing.',
+    );
+  };
+
+  const handleCurrencyChange = (nextCurrency: Currency) => {
+    if (nextCurrency === currency) return;
+    setCurrencyOverride(nextCurrency);
+    announce(
+      nextCurrency === 'USD'
+        ? 'Pricing currency updated to USD (PayPal).'
+        : 'Pricing currency updated to INR (Razorpay).',
+    );
   };
 
   const handleToggleTerminalPause = () => {
@@ -820,7 +849,7 @@ export default function LandingPage() {
                     <button
                       key={cycle}
                       type="button"
-                      onClick={() => setBillingCycle(cycle)}
+                      onClick={() => handleBillingCycleChange(cycle)}
                       aria-pressed={active}
                       className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold transition-all cursor-pointer"
                       style={{
@@ -857,7 +886,7 @@ export default function LandingPage() {
               >
                 <button
                   type="button"
-                  onClick={() => setCurrencyOverride('USD')}
+                  onClick={() => handleCurrencyChange('USD')}
                   aria-pressed={currency === 'USD'}
                   className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold transition-all cursor-pointer"
                   style={{
@@ -871,7 +900,7 @@ export default function LandingPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setCurrencyOverride('INR')}
+                  onClick={() => handleCurrencyChange('INR')}
                   aria-pressed={currency === 'INR'}
                   className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold transition-all cursor-pointer"
                   style={{

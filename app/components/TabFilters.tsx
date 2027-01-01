@@ -1,7 +1,10 @@
 "use client";
 
+import AccessibleTabs, { type AccessibleTabItem } from "@/app/components/AccessibleTabs";
 import styles from "@/app/src/main_page/page.module.css";
 import type { DashboardTab } from "@/app/lib/types";
+
+type FilterTabId = "all" | "cost" | "security";
 
 interface TabFiltersProps {
   activeTab: DashboardTab;
@@ -9,6 +12,8 @@ interface TabFiltersProps {
   allCount: number;
   costCount: number;
   securityCount: number;
+  idPrefix?: string;
+  panelId?: string;
 }
 
 export default function TabFilters({
@@ -17,42 +22,44 @@ export default function TabFilters({
   allCount,
   costCount,
   securityCount,
+  idPrefix,
+  panelId,
 }: TabFiltersProps) {
+  const currentTab: FilterTabId =
+    activeTab === "cost" || activeTab === "security" ? activeTab : "all";
+
+  const tabs: AccessibleTabItem<FilterTabId>[] = [
+    {
+      id: "all",
+      label: `All Targets (${allCount})`,
+      panelId,
+      tabClassName: styles.tabFilterBtn,
+      activeTabClassName: styles.tabFilterBtnActive,
+    },
+    {
+      id: "cost",
+      label: `FinOps Leaks (${costCount})`,
+      panelId,
+      tabClassName: `${styles.tabFilterBtn} ${styles.tabFilterBtnCost}`,
+      activeTabClassName: styles.tabFilterBtnActive,
+    },
+    {
+      id: "security",
+      label: `Security Vectors (${securityCount})`,
+      panelId,
+      tabClassName: `${styles.tabFilterBtn} ${styles.tabFilterBtnSecurity}`,
+      activeTabClassName: styles.tabFilterBtnActive,
+    },
+  ];
+
   return (
-    <div className={styles.tabFiltersBar}>
-      <button
-        type="button"
-        onClick={() => setActiveTab("all")}
-        className={
-          activeTab === "all"
-            ? `${styles.tabFilterBtn} ${styles.tabFilterBtnActive}`
-            : styles.tabFilterBtn
-        }
-      >
-        All Targets ({allCount})
-      </button>
-      <button
-        type="button"
-        onClick={() => setActiveTab("cost")}
-        className={
-          activeTab === "cost"
-            ? `${styles.tabFilterBtn} ${styles.tabFilterBtnCost} ${styles.tabFilterBtnActive}`
-            : `${styles.tabFilterBtn} ${styles.tabFilterBtnCost}`
-        }
-      >
-        FinOps Leaks ({costCount})
-      </button>
-      <button
-        type="button"
-        onClick={() => setActiveTab("security")}
-        className={
-          activeTab === "security"
-            ? `${styles.tabFilterBtn} ${styles.tabFilterBtnSecurity} ${styles.tabFilterBtnActive}`
-            : `${styles.tabFilterBtn} ${styles.tabFilterBtnSecurity}`
-        }
-      >
-        Security Vectors ({securityCount})
-      </button>
-    </div>
+    <AccessibleTabs
+      tabs={tabs}
+      activeTab={currentTab}
+      onChange={setActiveTab}
+      ariaLabel="Filter findings"
+      idPrefix={idPrefix}
+      tabListClassName={styles.tabFiltersBar}
+    />
   );
 }
