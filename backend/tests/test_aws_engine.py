@@ -2317,4 +2317,343 @@ class TestHardenedScannersAndEscaping:
             build_terraform_onboarding_module("ext-ok", "not-an-account")
 
 
+class TestCloudWatchBatchingAndScanCache:
+    """Tests for batched CloudWatch GetMetricData, AccessDenied fallback, and shared per-scan cache."""
+
+    @pytest.fixture
+    def mock_engine(self):
+        aws_pricing.clear_memory_cache()
+        with patch("aws_engine.boto3.Session"):
+            return AWSEngine(region="us-east-1")
+
+    def test_batch_metric_values_pagination_and_valid_query_ids(self, mock_engine):
+        """_batch_metric_values follows NextToken pages and uses AWS-valid lowercase query IDs."""
+        import re
+
+        mock_cw = MagicMock()
+        seen_ids = []
+
+        def fake_get_metric_data(**kwargs):
+            queries = kwargs["MetricDataQueries"]
+            for q in queries:
+                qid = q["Id"]
+                assert re.fullmatch(r"[a-z][a-z0-9_]*", qid), f"Invalid query ID: {qid}"
+                assert "-" not in qid
+                seen_ids.append(qid)
+            if kwargs.get("NextToken") is None:
+                return {
+                    "MetricDataResults": [
+                        {"Id": "m_0", "Values": [1.5, 2.0]},
+                        {"Id": "m_1", "Values": [10.0]},
+                    ],
+                    "NextToken": "page-2",
+                }
+            return {
+                "MetricDataResults": [
+                    {"Id": "m_0", "Values": [2.5]},
+                    {"Id": "m_1", "Values": [20.0, 30.0]},
+                ]
+            }
+
+        mock_cw.get_metric_data.side_effect = fake_get_metric_data
+
+        queries = [
+            {
+                "key": ("i-0abc-123", "CPUUtilization"),
+                "namespace": "AWS/EC2",
+                "metric_name": "CPUUtilization",
+                "dimensions": [{"Name": "InstanceId", "Value": "i-0abc-123"}],
+                "statistic": "Average",
+            },
+            {
+                "key": ("i-0abc-123", "NetworkIn"),
+                "namespace": "AWS/EC2",
+                "metric_name": "NetworkIn",
+                "dimensions": [{"Name": "InstanceId", "Value": "i-0abc-123"}],
+                "statistic": "Average",
+            },
+        ]
+
+        res = mock_engine._batch_metric_values(mock_cw, queries)
+        assert mock_cw.get_metric_data.call_count == 2
+        assert res[("i-0abc-123", "CPUUtilization")] == [1.5, 2.0, 2.5]
+        assert res[("i-0abc-123", "NetworkIn")] == [10.0, 20.0, 30.0]
+
+    def test_batch_metric_values_chunks_over_500_queries(self, mock_engine):
+        """More than 500 metrics are split into chunks of at most 500 MetricDataQueries."""
+        mock_cw = MagicMock()
+        chunk_sizes = []
+
+        def fake_get_metric_data(**kwargs):
+            queries = kwargs["MetricDataQueries"]
+            chunk_sizes.append(len(queries))
+            return {
+                "MetricDataResults": [
+                    {"Id": q["Id"], "Values": [float(idx)]}
+                    for idx, q in enumerate(queries)
+                ]
+            }
+
+        mock_cw.get_metric_data.side_effect = fake_get_metric_data
+
+        queries = [
+            {
+                "key": f"db-{i}",
+                "namespace": "AWS/RDS",
+                "metric_name": "DatabaseConnections",
+                "dimensions": [{"Name": "DBInstanceIdentifier", "Value": f"db-{i}"}],
+                "statistic": "Maximum",
+            }
+            for i in range(505)
+        ]
+
+        res = mock_engine._batch_metric_values(mock_cw, queries)
+        assert chunk_sizes == [500, 5]
+        assert mock_cw.get_metric_data.call_count == 2
+        assert len(res) == 505
+        assert res["db-0"] == [0.0]
+        assert res["db-499"] == [499.0]
+        assert res["db-500"] == [0.0]
+        assert res["db-504"] == [4.0]
+
+    def test_access_denied_falls_back_to_get_metric_statistics_and_caches_flag(self, mock_engine, caplog):
+        """AccessDenied on GetMetricData logs info and falls back to get_metric_statistics for the scan."""
+        now = datetime.now(timezone.utc)
+        mock_ec2 = MagicMock()
+        mock_rds = MagicMock()
+        mock_cw = MagicMock()
+        mock_asg = MagicMock()
+
+        ec2_pag = MagicMock()
+        ec2_pag.paginate.return_value = [{
+            "Reservations": [{"Instances": [{
+                "InstanceId": "i-fallback-1",
+                "InstanceType": "t3.medium",
+                "LaunchTime": now - timedelta(days=5),
+            }]}]
+        }]
+        mock_ec2.get_paginator.return_value = ec2_pag
+
+        asg_pag = MagicMock()
+        asg_pag.paginate.return_value = [{"AutoScalingInstances": []}]
+        mock_asg.get_paginator.return_value = asg_pag
+
+        rds_pag = MagicMock()
+        rds_pag.paginate.return_value = [{
+            "DBInstances": [{
+                "DBInstanceIdentifier": "db-fallback-1",
+                "DBInstanceClass": "db.t3.small",
+                "DBInstanceStatus": "available",
+                "Engine": "postgres",
+            }]
+        }]
+        mock_rds.get_paginator.return_value = rds_pag
+
+        mock_cw.get_metric_data.side_effect = ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": "Not authorized for GetMetricData"}},
+            "GetMetricData",
+        )
+
+        def fake_get_metric_statistics(**kwargs):
+            ns = kwargs["Namespace"]
+            mname = kwargs["MetricName"]
+            if ns == "AWS/EC2" and mname == "CPUUtilization":
+                return {"Datapoints": [{"Average": 2.0}]}
+            if ns == "AWS/EC2" and mname == "NetworkIn":
+                return {"Datapoints": [{"Average": 50.0}]}
+            if ns == "AWS/RDS" and mname == "DatabaseConnections":
+                return {"Datapoints": [{"Maximum": 0.0}]}
+            return {"Datapoints": []}
+
+        mock_cw.get_metric_statistics.side_effect = fake_get_metric_statistics
+
+        clients = {
+            "ec2": mock_ec2,
+            "rds": mock_rds,
+            "cloudwatch": mock_cw,
+            "autoscaling": mock_asg,
+        }
+        mock_engine.session.client.side_effect = lambda svc, **kw: clients.get(svc, MagicMock())
+
+        with caplog.at_level("INFO", logger="aws_engine"):
+            findings = mock_engine.execute_full_scan(include_global=False, services=["ec2", "rds"])
+
+        # GetMetricData attempted only once for the entire scan before falling back
+        assert mock_cw.get_metric_data.call_count == 1
+        assert mock_cw.get_metric_statistics.call_count == 3  # CPU, NetworkIn, RDS Connections
+        assert any("GetMetricData denied" in rec.message for rec in caplog.records)
+
+        by_id = {f["resource_id"]: f for f in findings}
+        assert by_id["i-fallback-1"]["issue"] == "Idle Instance"
+        assert by_id["db-fallback-1"]["issue"] == "Idle Database Instance"
+        # Scan cache cleared after execute_full_scan
+        assert mock_engine._scan_cache is None
+
+    def test_execute_full_scan_deduplicates_ec2_asg_cpu_and_cloudwatch_client(self, mock_engine):
+        """scan_zombie_ec2 + scan_scaling_candidates inside execute_full_scan query EC2, ASG, and CPU once."""
+        now = datetime.now(timezone.utc)
+        mock_ec2 = MagicMock()
+        mock_asg = MagicMock()
+        mock_cw = MagicMock()
+
+        instances = [
+            {
+                "InstanceId": "i-idle-001",
+                "InstanceType": "t3.large",
+                "LaunchTime": now - timedelta(days=10),
+            },
+            {
+                "InstanceId": "i-rightsize-002",
+                "InstanceType": "m5.xlarge",
+                "LaunchTime": now - timedelta(days=10),
+            },
+        ]
+
+        running_pag = MagicMock()
+        running_pag.paginate.return_value = [{"Reservations": [{"Instances": instances}]}]
+        stopped_pag = MagicMock()
+        stopped_pag.paginate.return_value = [{"Reservations": []}]
+
+        describe_calls = []
+
+        def ec2_get_paginator(name):
+            if name == "describe_instances":
+                p = MagicMock()
+
+                def paginate(**kwargs):
+                    states = kwargs.get("Filters", [{}])[0].get("Values", [])
+                    describe_calls.append(tuple(states))
+                    if states == ["running"]:
+                        return [{"Reservations": [{"Instances": instances}]}]
+                    return [{"Reservations": []}]
+
+                p.paginate.side_effect = paginate
+                return p
+            return MagicMock()
+
+        mock_ec2.get_paginator.side_effect = ec2_get_paginator
+
+        asg_pag = MagicMock()
+        asg_pag.paginate.return_value = [{
+            "AutoScalingInstances": [
+                {"InstanceId": "i-rightsize-002", "AutoScalingGroupName": "app-asg"}
+            ]
+        }]
+        mock_asg.get_paginator.return_value = asg_pag
+
+        cpu_queries_seen = []
+
+        def fake_get_metric_data(**kwargs):
+            results = []
+            for q in kwargs["MetricDataQueries"]:
+                metric = q["MetricStat"]["Metric"]
+                mname = metric["MetricName"]
+                iid = metric["Dimensions"][0]["Value"]
+                if mname == "CPUUtilization":
+                    cpu_queries_seen.append(iid)
+                    vals = [1.5] if iid == "i-idle-001" else [7.0]
+                elif mname == "NetworkIn":
+                    vals = [50.0] if iid == "i-idle-001" else [5000.0]
+                else:
+                    vals = []
+                results.append({"Id": q["Id"], "Values": vals})
+            return {"MetricDataResults": results}
+
+        mock_cw.get_metric_data.side_effect = fake_get_metric_data
+
+        client_creations = []
+
+        def session_client(svc, **kwargs):
+            client_creations.append(svc)
+            if svc == "ec2":
+                return mock_ec2
+            if svc == "autoscaling":
+                return mock_asg
+            if svc == "cloudwatch":
+                return mock_cw
+            return MagicMock()
+
+        mock_engine.session.client.side_effect = session_client
+
+        findings = mock_engine.execute_full_scan(include_global=False, services=["ec2"])
+
+        # describe_instances for running called once (not twice across zombie + scaling)
+        assert describe_calls.count(("running",)) == 1
+        # describe_auto_scaling_instances called once
+        assert asg_pag.paginate.call_count == 1
+        # CloudWatch GetMetricData called once total, and CPUUtilization queried once per instance
+        assert mock_cw.get_metric_data.call_count == 1
+        assert sorted(cpu_queries_seen) == ["i-idle-001", "i-rightsize-002"]
+        # CloudWatch, EC2, and AutoScaling clients each created at most once
+        assert client_creations.count("cloudwatch") == 1
+        assert client_creations.count("ec2") == 1
+        assert client_creations.count("autoscaling") == 1
+        # Cache cleared after scan
+        assert mock_engine._scan_cache is None
+
+        by_id = {f["resource_id"]: f for f in findings}
+        assert by_id["i-idle-001"]["issue"] == "Idle Instance"
+        assert by_id["i-rightsize-002"]["issue"] == "Scaling Candidate"
+        assert by_id["i-rightsize-002"]["metrics"]["auto_scaling_group"] == "app-asg"
+
+    def test_standalone_scan_scaling_candidates_without_prior_zombie_scan(self, mock_engine):
+        """Standalone scan_scaling_candidates fetches EC2, ASGs, and CPUUtilization via GetMetricData."""
+        now = datetime.now(timezone.utc)
+        mock_ec2 = MagicMock()
+        mock_asg = MagicMock()
+        mock_cw = MagicMock()
+
+        ec2_pag = MagicMock()
+        ec2_pag.paginate.return_value = [{
+            "Reservations": [{"Instances": [{
+                "InstanceId": "i-standalone-scale",
+                "InstanceType": "m5.large",
+                "LaunchTime": now - timedelta(days=7),
+            }]}]
+        }]
+        mock_ec2.get_paginator.return_value = ec2_pag
+
+        asg_pag = MagicMock()
+        asg_pag.paginate.return_value = [{"AutoScalingInstances": []}]
+        mock_asg.get_paginator.return_value = asg_pag
+
+        mock_cw.get_metric_data.return_value = {
+            "MetricDataResults": [{"Id": "m_0", "Values": [6.5, 7.5]}]
+        }
+
+        mock_engine.session.client.side_effect = lambda svc, **kw: {
+            "ec2": mock_ec2,
+            "autoscaling": mock_asg,
+            "cloudwatch": mock_cw,
+        }[svc]
+
+        findings = mock_engine.scan_scaling_candidates()
+        assert len(findings) == 1
+        assert findings[0]["resource_id"] == "i-standalone-scale"
+        assert findings[0]["issue"] == "Scaling Candidate"
+        assert findings[0]["metrics"]["average_cpu"] == 7.0
+        assert findings[0]["metrics"]["suggested_type"] == "m5.medium"
+        assert mock_cw.get_metric_data.call_count == 1
+        assert mock_engine._scan_cache is None
+
+    def test_iam_policy_templates_include_get_metric_data_and_statistics(self):
+        """All read-only IAM templates grant both cloudwatch:GetMetricData and GetMetricStatistics."""
+        tf = build_terraform_onboarding_module("ext-123", "123456789012")
+        assert '"cloudwatch:GetMetricData"' in tf
+        assert '"cloudwatch:GetMetricStatistics"' in tf
+
+        with open(os.path.join(_BACKEND_DIR, "app.py"), encoding="utf-8") as fh:
+            app_src = fh.read()
+        assert "- cloudwatch:GetMetricData" in app_src
+        assert "- cloudwatch:GetMetricStatistics" in app_src
+        assert '"cloudwatch:GetMetricData"' in app_src
+        assert '"cloudwatch:GetMetricStatistics"' in app_src
+
+        with open(os.path.join(_BACKEND_DIR, "mcp_server.py"), encoding="utf-8") as fh:
+            mcp_src = fh.read()
+        assert '"cloudwatch:GetMetricData"' in mcp_src
+        assert '"cloudwatch:GetMetricStatistics"' in mcp_src
+
+
+
 

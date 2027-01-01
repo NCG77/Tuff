@@ -1189,6 +1189,7 @@ def tuff_get_least_privilege_iam_policy(
                 "s3:ListAllMyBuckets",
                 "s3:GetBucketPublicAccessBlock",
                 "s3:GetBucketLocation",
+                "cloudwatch:GetMetricData",
                 "cloudwatch:GetMetricStatistics",
                 "cloudwatch:ListMetrics",
                 "autoscaling:DescribeAutoScalingGroups",
