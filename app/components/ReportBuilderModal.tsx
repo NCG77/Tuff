@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import styles from "@/app/src/main_page/page.module.css";
 import { useAuth } from "@/app/context/AuthContext";
 import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
 import type { TierEntitlements } from "@/app/lib/types";
+import AccessibleDialog from "./AccessibleDialog";
 
 type ReportFormat = "html" | "markdown" | "json";
 
@@ -36,15 +37,6 @@ export default function ReportBuilderModal({
   const [busyMode, setBusyMode] = useState<"download" | "print" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 
@@ -190,17 +182,13 @@ export default function ReportBuilderModal({
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="report-builder-title"
-      className={styles.confirmOverlay}
-      onClick={onClose}
+    <AccessibleDialog
+      isOpen={isOpen}
+      onClose={onClose}
+      ariaLabelledBy="report-builder-title"
+      backdropClassName={styles.confirmOverlay}
+      dialogClassName={styles.iamModalDialog}
     >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className={styles.iamModalDialog}
-      >
         <div className={styles.iamModalHeader}>
           <div>
             <h3 id="report-builder-title" className={styles.iamModalTitle}>
@@ -370,7 +358,6 @@ export default function ReportBuilderModal({
             </button>
           </div>
         </form>
-      </div>
-    </div>
+    </AccessibleDialog>
   );
 }
