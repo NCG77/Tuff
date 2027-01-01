@@ -29,6 +29,9 @@
   --accent: #745638;
   --accent-strong: #543c24;
   --accent-contrast: #fdfaf6;
+  --focus-ring-color: #543c24;
+  --focus-ring-offset: #fdfaf6;
+  --header-scroll-offset: 80px;
   --accent-gradient: linear-gradient(135deg, #7c5c3d, #593f26);
   --accent-gradient-hover: linear-gradient(135deg, #684b30, #47311c);
 
@@ -93,6 +96,8 @@
     --accent: #d4b48a;
     --accent-strong: #ebd1ad;
     --accent-contrast: #140e09;
+    --focus-ring-color: #ebd1ad;
+    --focus-ring-offset: #140e09;
     --accent-gradient: linear-gradient(135deg, #c9a77d, #a37d52);
     --accent-gradient-hover: linear-gradient(135deg, #d8b88f, #b58d5f);
 
@@ -157,6 +162,8 @@
   --accent: #d4b48a;
   --accent-strong: #ebd1ad;
   --accent-contrast: #140e09;
+  --focus-ring-color: #ebd1ad;
+  --focus-ring-offset: #140e09;
   --accent-gradient: linear-gradient(135deg, #c9a77d, #a37d52);
   --accent-gradient-hover: linear-gradient(135deg, #d8b88f, #b58d5f);
 
@@ -200,8 +207,59 @@
   --font-mono: var(--font-geist-mono);
 }
 
+@media (max-width: 768px) {
+  :root {
+    --header-scroll-offset: 76px;
+  }
+}
+
+@media (max-width: 480px) {
+  :root {
+    --header-scroll-offset: 72px;
+  }
+}
+
+@layer base {
+  :where(
+    a[href],
+    area[href],
+    button,
+    input,
+    select,
+    textarea,
+    summary,
+    details,
+    [tabindex]:not([tabindex="-1"]),
+    [contenteditable="true"]
+  ):focus-visible {
+    outline: 2px solid var(--focus-ring-color);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 2px var(--focus-ring-offset);
+  }
+
+  @media (forced-colors: active) {
+    :where(
+      a[href],
+      area[href],
+      button,
+      input,
+      select,
+      textarea,
+      summary,
+      details,
+      [tabindex]:not([tabindex="-1"]),
+      [contenteditable="true"]
+    ):focus-visible {
+      outline: 2px solid transparent;
+      outline-offset: 2px;
+      box-shadow: none;
+    }
+  }
+}
+
 html {
   scroll-behavior: smooth;
+  scroll-padding-top: var(--header-scroll-offset, 80px);
   overflow-x: hidden;
 }
 
@@ -247,8 +305,9 @@ body {
 }
 
 .tuff-theme-toggle:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus-ring-color);
   outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--focus-ring-offset), var(--shadow-sm);
 }
 
 .tuff-theme-toggle--overlay {
@@ -261,6 +320,21 @@ body {
 .tuff-theme-toggle--overlay:hover {
   background: rgba(14, 10, 7, 0.55);
   border-color: rgba(247, 241, 232, 0.6);
+}
+
+.tuff-theme-toggle--overlay:focus-visible {
+  outline: 2px solid #f7f1e8;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 2px rgba(14, 10, 7, 0.92), var(--shadow-sm);
+}
+
+@media (forced-colors: active) {
+  .tuff-theme-toggle:focus-visible,
+  .tuff-theme-toggle--overlay:focus-visible {
+    outline: 2px solid transparent;
+    outline-offset: 2px;
+    box-shadow: none;
+  }
 }
 
 .tuff-theme-toggle-label {

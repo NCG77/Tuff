@@ -507,7 +507,6 @@
   border-radius: 6px;
   font-size: 12px;
   font-weight: 600;
-  outline: none;
   font-family: "Jost", sans-serif;
 }
 
@@ -813,7 +812,6 @@
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-  outline: none;
   font-family: "Jost", sans-serif;
 }
 
@@ -848,6 +846,8 @@
   border-left: 1px solid var(--border-default);
   box-shadow: var(--shadow-lg);
   overflow-y: auto;
+  scroll-padding-top: 104px;
+  scroll-padding-bottom: 88px;
   z-index: 1050;
   animation: slideInRight 0.25s ease;
 }
@@ -1372,6 +1372,7 @@
 .logsContainer {
   max-height: 600px;
   overflow-y: auto;
+  scroll-padding-top: 48px;
 }
 
 .logRow {
@@ -1501,7 +1502,6 @@
 }
 
 .formInput:focus {
-  outline: none;
   border-color: var(--accent);
 }
 
@@ -1773,7 +1773,6 @@
   color: var(--text-primary);
   border-radius: 6px;
   font-size: 14px;
-  outline: none;
 }
 
 .awsInput:focus {
@@ -3094,6 +3093,8 @@
     width: 100%;
     z-index: 1100;
     border-left: none;
+    scroll-padding-top: 88px;
+    scroll-padding-bottom: 96px;
   }
 
   .detailHeader {
@@ -3140,6 +3141,10 @@
   .alertHistoryHeader,
   .logsHeader {
     display: none;
+  }
+
+  .logsContainer {
+    scroll-padding-top: 0;
   }
 
   .alertConfigRow,
