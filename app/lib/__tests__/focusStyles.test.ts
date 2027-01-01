@@ -62,10 +62,8 @@ describe("keyboard focus visibility and scroll-padding stylesheets", () => {
   });
 
   it("provides accessible :focus-visible and forced-colors rules on login and signup inputs", () => {
-    for (const relPath of ["src/(auth)/login_page/login.module.css", "src/(auth)/signup_page/index.module.css"]) {
-      const css = fs.readFileSync(path.join(APP_DIR, relPath), "utf8");
-      expect(css).toMatch(/\.input:focus-visible\s*\{[^}]*outline\s*:\s*2px\s+solid\s+var\(--focus-ring-color\)/);
-      expect(css).toMatch(/@media\s*\(forced-colors\s*:\s*active\)[\s\S]*\.input:focus-visible[\s\S]*outline\s*:\s*2px\s+solid\s+transparent/);
-    }
+    const css = fs.readFileSync(path.join(APP_DIR, "src/(auth)/auth.module.css"), "utf8");
+    expect(css).toMatch(/\.input:focus-visible\s*\{[^}]*outline\s*:\s*2px\s+solid\s+var\(--focus-ring-color\)/);
+    expect(css).toMatch(/@media\s*\(forced-colors\s*:\s*active\)[\s\S]*\.input:focus-visible[\s\S]*outline\s*:\s*2px\s+solid\s+transparent/);
   });
 });

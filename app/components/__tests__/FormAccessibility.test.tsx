@@ -28,8 +28,7 @@ vi.mock("@/app/context/AuthContext", () => ({
   }),
 }));
 
-vi.mock("@/app/src/(auth)/login_page/login.module.css", () => ({ default: {} }));
-vi.mock("@/app/src/(auth)/signup_page/index.module.css", () => ({ default: {} }));
+vi.mock("@/app/src/(auth)/auth.module.css", () => ({ default: {} }));
 vi.mock("@/app/src/(auth)/main_page/page.module.css", () => ({ default: {} }));
 
 import Login from "@/app/src/(auth)/login_page/page";

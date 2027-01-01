@@ -165,17 +165,11 @@ describe("semantic contrast and control border tokens", () => {
     expect(mainCss).toMatch(/\.confirmCancelBtn\s*\{[^}]*border:\s*1px solid var\(--border-control\);/);
     expect(mainCss).toMatch(/\.awsInput\s*\{[^}]*border:\s*1px solid var\(--border-control\);/);
 
-    const loginCss = readFileSync(
-      path.join(repoRoot, "app/src/(auth)/login_page/login.module.css"),
+    const authCss = readFileSync(
+      path.join(repoRoot, "app/src/(auth)/auth.module.css"),
       "utf8"
     );
-    expect(loginCss).toMatch(/\.input\s*\{[^}]*border:\s*1\.5px solid var\(--border-control\);/);
-
-    const signupCss = readFileSync(
-      path.join(repoRoot, "app/src/(auth)/signup_page/index.module.css"),
-      "utf8"
-    );
-    expect(signupCss).toMatch(/\.input\s*\{[^}]*border:\s*1\.5px solid var\(--border-control\);/);
+    expect(authCss).toMatch(/\.input\s*\{[^}]*border:\s*1\.5px solid var\(--border-control\);/);
 
     const landingCss = readFileSync(
       path.join(repoRoot, "app/src/landing_page/index.css"),
