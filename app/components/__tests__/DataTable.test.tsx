@@ -181,6 +181,12 @@ describe("Migrated public page tables", () => {
 
     // Table 1: Landing page findings queue
     expect(extractCaption(tables[0])).toBe("Example agent findings awaiting approval");
+    expect(tables[0]).toContain('role="table"');
+    expect(tables[0]).toContain('role="rowheader"');
+    expect(tables[0]).toContain('role="cell"');
+    for (const label of ["Resource", "Type", "Region", "Current", "Savings", "CPU avg", "Action"]) {
+      expect(tables[0]).toContain(`data-label="${label}"`);
+    }
     expect(extractColHeaders(tables[0])).toEqual([
       "Resource",
       "Type",
@@ -194,8 +200,22 @@ describe("Migrated public page tables", () => {
 
     // Table 2: Local MCP vs Paid Cloud matrix
     expect(extractCaption(tables[1])).toBe("Free Local MCP vs Paid Cloud comparison");
+    expect(tables[1]).toContain('role="table"');
+    expect(tables[1]).toContain('role="rowheader"');
+    expect(tables[1]).toContain('role="cell"');
+    for (const label of ["Capability", "Local MCP", "Paid Cloud"]) {
+      expect(tables[1]).toContain(`data-label="${label}"`);
+    }
     expect(extractColHeaders(tables[1])).toEqual(["Capability", "Local MCP", "Paid Cloud"]);
     expect(extractRowHeaders(tables[1]).length).toBeGreaterThanOrEqual(4);
+
+    // Hero primary and secondary CTAs
+    const heroMatch = html.match(/<section class="hero">[\s\S]*?<\/section>/);
+    expect(heroMatch).not.toBeNull();
+    expect(heroMatch![0]).toContain('href="/src/signup_page"');
+    expect(heroMatch![0]).toContain("Start Free");
+    expect(heroMatch![0]).toContain('href="#demo"');
+    expect(heroMatch![0]).toContain("View Live Demo");
   });
 
   it("renders security page Sub-Processors table with explicit headers and 14 row headers", () => {

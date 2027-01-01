@@ -33,4 +33,20 @@ describe("SecurityPage", () => {
     const accessibleText = homeAnchor!.replace(/<[^>]+>/g, "").trim();
     expect(accessibleText).toBe("Home");
   });
+
+  it("hides the redundant Security & Trust Pack header subtitle below the sm breakpoint", () => {
+    const html = renderToStaticMarkup(
+      <ThemeProvider>
+        <SecurityPage />
+      </ThemeProvider>,
+    );
+
+    const headerMatch = html.match(/<header[\s\S]*?<\/header>/);
+    expect(headerMatch).not.toBeNull();
+    const headerHtml = headerMatch![0];
+
+    expect(headerHtml).toMatch(
+      /<span[^>]*class="[^"]*\bhidden\b[^"]*\bsm:inline\b[^"]*"[^>]*>Security &amp; Trust Pack<\/span>/,
+    );
+  });
 });

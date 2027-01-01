@@ -261,7 +261,7 @@ export default function SecurityPage() {
               aria-hidden="true"
             />
             <span
-              className="text-xs uppercase tracking-[0.16em] font-medium truncate"
+              className="hidden sm:inline text-xs uppercase tracking-[0.16em] font-medium truncate"
               style={{ color: 'var(--text-muted)' }}
             >
               Security &amp; Trust Pack
