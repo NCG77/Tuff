@@ -232,7 +232,7 @@ Retrieves past audit records and summaries for the current tenant (`_current_ten
 ### 7. `tuff_prepare_remediation`
 *Annotations:* `readOnlyHint=True`, `destructiveHint=False` · *HTTP Rate Limit:* `20 / 60s`
 
-Runs read-only preflight checks and issues a single-use, 5-minute SHA-256-hashed `confirmation_token` bound to `(user_id, resource_id, region, action_type, target_type)`. Returns deterministic `artifacts`, `is_destructive`, `snapshot_available`, `rollback_note`, and `expires_at`.
+Runs read-only preflight checks and issues a single-use, 5-minute SHA-256-hashed `confirmation_token` bound to `(user_id, resource_id, region, action_type, target_type, connection_id)` (with `connection_id` matching the resolved `AwsConnection`, or `null` when none). Returns deterministic `artifacts`, `is_destructive`, `snapshot_available`, `rollback_note`, and `expires_at`.
 
 * **Parameters:**
   * `resource_id` *(string, required)*: Target resource ID.
