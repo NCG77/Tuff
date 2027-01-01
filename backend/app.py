@@ -24,7 +24,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import desc, text
+from sqlalchemy import bindparam, desc, func, text
 from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 from sqlalchemy.orm import Session
 
@@ -1321,7 +1321,7 @@ def sync_user_tier(current_user: dict = Depends(get_current_user), db: Session =
 def bootstrap_me(
     include: str = Query(
         "profile",
-        description="Comma-separated slices: profile, alerts, logs (or all)",
+        description="Comma-separated slices: profile, alerts, logs, latest_scan, drift (or all)",
     ),
     logs_limit: int = Query(100, ge=1, le=500),
     alerts_limit: int = Query(100, ge=1, le=500),
@@ -1340,7 +1340,7 @@ def bootstrap_me(
     if not requested:
         requested = {"profile"}
 
-    unknown = requested - {"profile", "alerts", "logs"}
+    unknown = requested - {"profile", "alerts", "logs", "latest_scan", "drift"}
     if unknown:
         raise HTTPException(
             status_code=400,
@@ -1351,15 +1351,20 @@ def bootstrap_me(
     payload: dict = {"status": "ok", "include": sorted(requested)}
 
     try:
-        if "profile" in requested:
+        user_record = None
+        entitlements = None
+        if "profile" in requested or "drift" in requested:
             user_record = _ensure_user(db, uid)
+            entitlements = _entitlements_for(user_record.effective_tier)
+
+        if "profile" in requested:
             payload["profile"] = {
                 "tier": user_record.effective_tier,
                 "credits": user_record.credits,
                 "user_id": user_record.user_id,
                 "ai_remaining": _monthly_remaining(user_record, utcnow().strftime("%Y-%m")),
                 "credits_per_finding": CREDITS_PER_FINDING,
-                "entitlements": _entitlements_for(user_record.effective_tier),
+                "entitlements": entitlements,
                 "aws_accounts_count": _count_connected_aws_accounts(db, uid),
             }
 
@@ -1429,6 +1434,36 @@ def bootstrap_me(
                 }
                 for log in logs
             ]
+
+        if "latest_scan" in requested:
+            latest_log = (
+                db.query(InfrastructureLog)
+                .filter(
+                    InfrastructureLog.user_id == uid,
+                    InfrastructureLog.status.in_(["completed", "partial"]),
+                )
+                .order_by(InfrastructureLog.timestamp.desc(), InfrastructureLog.id.desc())
+                .first()
+            )
+            payload["latest_scan"] = (
+                {
+                    "scan_id": latest_log.scan_id,
+                    "region": latest_log.region,
+                    "findings_count": latest_log.findings_count,
+                    "findings": latest_log.findings,
+                    "status": latest_log.status,
+                    "timestamp": format_datetime(latest_log.timestamp),
+                }
+                if latest_log
+                else None
+            )
+
+        if "drift" in requested:
+            if entitlements and entitlements.get("drift_history"):
+                drift_logs = _workspace_scans(db, uid, _active_connection(db, uid)).limit(2).all()
+                payload["drift"] = _compute_scan_drift(drift_logs)
+            else:
+                payload["drift"] = None
 
         payload["timing_ms"] = round((time.perf_counter() - t0) * 1000, 1)
         return JSONResponse(content=payload)
@@ -3097,6 +3132,7 @@ def execute_remediation(
                 region=request.region,
                 action_type=request.action_type,
                 target_type=request.target_type,
+                connection_id=creds.get("connection_id"),
             )
         except ConfirmationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -3437,7 +3473,14 @@ def get_infrastructure_logs(
 ):
     try:
         logs = (
-            db.query(InfrastructureLog)
+            db.query(
+                InfrastructureLog.scan_id,
+                InfrastructureLog.region,
+                InfrastructureLog.findings_count,
+                InfrastructureLog.status,
+                InfrastructureLog.timestamp,
+                InfrastructureLog.error_message,
+            )
             .filter(InfrastructureLog.user_id == current_user["uid"])
             .order_by(InfrastructureLog.timestamp.desc())
             .limit(limit)
@@ -3642,6 +3685,174 @@ def get_scan_drift(
         raise HTTPException(status_code=500, detail="Could not compute scan drift.")
 
 
+_POSTGRES_PORTFOLIO_ROLLUP_SQL = text(
+    """
+    WITH ranked AS (
+        SELECT
+            id,
+            ROW_NUMBER() OVER (
+                PARTITION BY role_arn
+                ORDER BY timestamp DESC, id DESC
+            ) AS rn
+        FROM infrastructure_logs
+        WHERE user_id = :uid
+          AND role_arn IN :role_arns
+          AND status IN ('completed', 'partial')
+    ),
+    latest AS (
+        SELECT
+            il.role_arn,
+            il.scan_id,
+            il.timestamp,
+            il.status,
+            il.findings
+        FROM ranked r
+        JOIN infrastructure_logs il ON il.id = r.id
+        WHERE r.rn = 1
+    )
+    SELECT
+        l.role_arn,
+        l.scan_id,
+        l.timestamp,
+        l.status,
+        COALESCE(
+            COUNT(*) FILTER (WHERE json_typeof(elem.value) = 'object'),
+            0
+        ) AS findings_count,
+        COALESCE(
+            SUM(
+                CASE
+                    WHEN json_typeof(elem.value) = 'object'
+                         AND json_typeof(elem.value->'cost') = 'number'
+                    THEN (elem.value->>'cost')::double precision
+                    WHEN json_typeof(elem.value) = 'object'
+                         AND json_typeof(elem.value->'cost') = 'string'
+                         AND (elem.value->>'cost') ~ '^\\s*[+-]?(\\d+(\\.\\d*)?|\\.\\d+)([eE][+-]?\\d+)?\\s*$'
+                    THEN (elem.value->>'cost')::double precision
+                    ELSE 0.0
+                END
+            ),
+            0.0
+        ) AS monthly_cost,
+        COALESCE(
+            SUM(
+                CASE
+                    WHEN json_typeof(elem.value) = 'object'
+                         AND json_typeof(elem.value->'save') = 'number'
+                    THEN (elem.value->>'save')::double precision
+                    WHEN json_typeof(elem.value) = 'object'
+                         AND json_typeof(elem.value->'save') = 'string'
+                         AND (elem.value->>'save') ~ '^\\s*[+-]?(\\d+(\\.\\d*)?|\\.\\d+)([eE][+-]?\\d+)?\\s*$'
+                    THEN (elem.value->>'save')::double precision
+                    ELSE 0.0
+                END
+            ),
+            0.0
+        ) AS monthly_savings,
+        COALESCE(
+            COUNT(*) FILTER (
+                WHERE json_typeof(elem.value) = 'object'
+                  AND LOWER(BTRIM(COALESCE(elem.value->>'severity', ''))) = 'critical'
+            ),
+            0
+        ) AS critical_count
+    FROM latest l
+    LEFT JOIN LATERAL json_array_elements(
+        CASE
+            WHEN l.findings IS NOT NULL AND json_typeof(l.findings::json) = 'array'
+            THEN l.findings::json
+            ELSE '[]'::json
+        END
+    ) AS elem(value) ON TRUE
+    GROUP BY l.role_arn, l.scan_id, l.timestamp, l.status
+    """
+).bindparams(bindparam("role_arns", expanding=True))
+
+
+def _safe_finding_float(value) -> float:
+    if value is None or value == "":
+        return 0.0
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _latest_portfolio_rollups(db: Session, uid: str, role_arns: list[str]) -> dict[str, dict]:
+    """Return latest completed/partial scan metadata and rollup totals keyed by role_arn."""
+    unique_roles = list(dict.fromkeys(r for r in role_arns if r))
+    if not unique_roles:
+        return {}
+
+    bind = db.get_bind()
+    dialect_name = bind.dialect.name if bind is not None else ""
+
+    if dialect_name == "postgresql":
+        rows = db.execute(
+            _POSTGRES_PORTFOLIO_ROLLUP_SQL,
+            {"uid": uid, "role_arns": unique_roles},
+        ).all()
+        return {
+            row.role_arn: {
+                "scan_id": row.scan_id,
+                "timestamp": row.timestamp,
+                "status": row.status,
+                "findings_count": int(row.findings_count or 0),
+                "monthly_cost": round(float(row.monthly_cost or 0.0), 2),
+                "monthly_savings": round(float(row.monthly_savings or 0.0), 2),
+                "critical_count": int(row.critical_count or 0),
+            }
+            for row in rows
+        }
+
+    ranked = (
+        db.query(
+            InfrastructureLog.id.label("id"),
+            func.row_number()
+            .over(
+                partition_by=InfrastructureLog.role_arn,
+                order_by=(InfrastructureLog.timestamp.desc(), InfrastructureLog.id.desc()),
+            )
+            .label("rn"),
+        )
+        .filter(
+            InfrastructureLog.user_id == uid,
+            InfrastructureLog.role_arn.in_(unique_roles),
+            InfrastructureLog.status.in_(["completed", "partial"]),
+        )
+        .subquery()
+    )
+    rows = (
+        db.query(
+            InfrastructureLog.role_arn,
+            InfrastructureLog.scan_id,
+            InfrastructureLog.timestamp,
+            InfrastructureLog.status,
+            InfrastructureLog.findings,
+        )
+        .join(ranked, InfrastructureLog.id == ranked.c.id)
+        .filter(ranked.c.rn == 1)
+        .all()
+    )
+
+    rollups: dict[str, dict] = {}
+    for row in rows:
+        raw_findings = row.findings if isinstance(row.findings, list) else []
+        findings = [f for f in raw_findings if isinstance(f, dict)]
+        rollups[row.role_arn] = {
+            "scan_id": row.scan_id,
+            "timestamp": row.timestamp,
+            "status": row.status,
+            "findings_count": len(findings),
+            "monthly_cost": round(sum(_safe_finding_float(f.get("cost")) for f in findings), 2),
+            "monthly_savings": round(sum(_safe_finding_float(f.get("save")) for f in findings), 2),
+            "critical_count": sum(
+                1 for f in findings if str(f.get("severity") or "").strip().lower() == "critical"
+            ),
+        }
+    return rollups
+
+
 @app.get("/api/portfolio/summary")
 def get_portfolio_summary(
     current_user: dict = Depends(get_current_user),
@@ -3660,6 +3871,11 @@ def get_portfolio_summary(
         .order_by(AwsConnection.is_default.desc(), AwsConnection.created_at.asc())
         .all()
     )
+    rollups_by_role = (
+        _latest_portfolio_rollups(db, uid, [conn.role_arn for conn in connections])
+        if connections
+        else {}
+    )
     accounts = []
     total_findings = 0
     total_monthly_cost = 0.0
@@ -3667,14 +3883,12 @@ def get_portfolio_summary(
     total_critical = 0
 
     for conn in connections:
-        latest = _workspace_scans(db, uid, conn).first()
-        findings = [f for f in (latest.findings or []) if isinstance(f, dict)] if latest else []
-        acct_cost = round(sum(float(f.get("cost") or 0) for f in findings), 2)
-        acct_save = round(sum(float(f.get("save") or 0) for f in findings), 2)
-        acct_crit = sum(
-            1 for f in findings if str(f.get("severity") or "").strip().lower() == "critical"
-        )
-        total_findings += len(findings)
+        latest = rollups_by_role.get(conn.role_arn)
+        acct_findings = latest["findings_count"] if latest else 0
+        acct_cost = latest["monthly_cost"] if latest else 0.0
+        acct_save = latest["monthly_savings"] if latest else 0.0
+        acct_crit = latest["critical_count"] if latest else 0
+        total_findings += acct_findings
         total_monthly_cost += acct_cost
         total_monthly_savings += acct_save
         total_critical += acct_crit
@@ -3684,10 +3898,10 @@ def get_portfolio_summary(
             "role_arn": conn.role_arn,
             "region": conn.region,
             "is_default": bool(conn.is_default),
-            "latest_scan_id": latest.scan_id if latest else None,
-            "latest_scan_at": format_datetime(latest.timestamp) if latest else None,
-            "latest_status": latest.status if latest else None,
-            "findings_count": len(findings),
+            "latest_scan_id": latest["scan_id"] if latest else None,
+            "latest_scan_at": format_datetime(latest["timestamp"]) if latest else None,
+            "latest_status": latest["status"] if latest else None,
+            "findings_count": acct_findings,
             "monthly_cost": acct_cost,
             "monthly_savings": acct_save,
             "critical_count": acct_crit,

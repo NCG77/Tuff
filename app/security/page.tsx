@@ -13,9 +13,10 @@ import {
   Terminal,
 } from 'lucide-react';
 import ThemeToggle from '@/app/components/ThemeToggle';
+import DataTable, { type DataTableColumn } from '@/app/components/DataTable';
 
 export const metadata: Metadata = {
-  title: 'Security & Trust Pack — Tuff FinOps',
+  title: 'Security & Trust Pack',
   description:
     'Zero credential custody (sts:AssumeRole + ExternalId), read-only defaults, Zero Data Retention (ZDR) LLM routing, sub-processor isolation, and liability terms.',
 };
@@ -181,6 +182,28 @@ const SUB_PROCESSORS: SubProcessor[] = [
   },
 ];
 
+const SUB_PROCESSOR_COLUMNS: DataTableColumn<(typeof SUB_PROCESSORS)[number]>[] = [
+  {
+    id: 'sub-processor',
+    header: 'Sub-Processor',
+    isRowHeader: true,
+    className: 'p-4 sm:px-6 text-left text-sm font-semibold align-top text-[color:var(--text-primary)]',
+    renderCell: (sp) => sp.name,
+  },
+  {
+    id: 'role',
+    header: 'Role',
+    className: 'p-4 sm:px-6 text-left text-xs sm:text-sm align-top text-[color:var(--text-secondary)]',
+    renderCell: (sp) => sp.role,
+  },
+  {
+    id: 'isolation',
+    header: 'Data Isolation',
+    className: 'p-4 sm:px-6 text-left text-xs sm:text-[13px] align-top text-[color:var(--text-muted)]',
+    renderCell: (sp) => sp.isolation,
+  },
+];
+
 function PillarIcon({ icon }: { icon: TrustCard['icon'] }) {
   switch (icon) {
     case 'key':
@@ -246,35 +269,38 @@ export default function SecurityPage() {
           </div>
 
           <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-            <Link
-              href="/"
-              className="inline-flex items-center gap-1.5 text-xs uppercase tracking-[0.12em] font-medium px-3 py-2 rounded-full border transition-colors no-underline"
-              style={{
-                borderColor: 'var(--border-default)',
-                color: 'var(--text-secondary)',
-                background: 'var(--bg-surface)',
-              }}
-            >
-              <ArrowLeft size={14} aria-hidden="true" />
-              <span className="hidden xs:inline">Home</span>
-            </Link>
-            <Link
-              href="/src/main_page"
-              className="inline-flex items-center gap-1.5 text-xs uppercase tracking-[0.12em] font-semibold px-3.5 py-2 rounded-full no-underline"
-              style={{
-                background: 'var(--accent-gradient)',
-                color: 'var(--accent-contrast)',
-              }}
-            >
-              Dashboard
-            </Link>
+            <nav aria-label="Security page navigation" className="flex items-center gap-2 sm:gap-3">
+              <Link
+                href="/"
+                className="inline-flex items-center gap-1.5 text-xs uppercase tracking-[0.12em] font-medium px-3 py-2 rounded-full border transition-colors no-underline"
+                style={{
+                  borderColor: 'var(--border-default)',
+                  color: 'var(--text-secondary)',
+                  background: 'var(--bg-surface)',
+                }}
+              >
+                <ArrowLeft size={14} aria-hidden="true" />
+                <span className="sr-only sm:not-sr-only">Home</span>
+              </Link>
+              <Link
+                href="/src/main_page"
+                prefetch={false}
+                className="inline-flex items-center gap-1.5 text-xs uppercase tracking-[0.12em] font-semibold px-3.5 py-2 rounded-full no-underline"
+                style={{
+                  background: 'var(--accent-gradient)',
+                  color: 'var(--accent-contrast)',
+                }}
+              >
+                Dashboard
+              </Link>
+            </nav>
             <ThemeToggle />
           </div>
         </div>
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-10 sm:py-16 space-y-12">
+      <main id="main-content" tabIndex={-1} className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-10 sm:py-16 space-y-12">
         {/* Hero */}
         <section
           className="rounded-2xl border p-6 sm:p-10 shadow-sm"
@@ -330,6 +356,7 @@ export default function SecurityPage() {
           <div className="flex flex-wrap gap-3">
             <Link
               href="/src/main_page"
+              prefetch={false}
               className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg text-xs uppercase tracking-[0.13em] font-semibold no-underline"
               style={{
                 background: 'var(--accent-gradient)',
@@ -477,25 +504,20 @@ export default function SecurityPage() {
             </span>
             </div>
 
-            <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
-              {SUB_PROCESSORS.map((sp) => (
-                <div
-                  key={sp.name}
-                  className="p-4 sm:px-6 grid grid-cols-1 md:grid-cols-3 gap-2 md:gap-4 items-start"
-                  style={{ borderColor: 'var(--border-subtle)' }}
-                >
-                  <div className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
-                    {sp.name}
-                  </div>
-                  <div className="text-xs sm:text-sm" style={{ color: 'var(--text-secondary)' }}>
-                    {sp.role}
-                  </div>
-                  <div className="text-xs sm:text-[13px]" style={{ color: 'var(--text-muted)' }}>
-                    {sp.isolation}
-                  </div>
-                </div>
-              ))}
-            </div>
+            <DataTable
+              caption="Verified infrastructure, messaging, and billing sub-processors"
+              rows={SUB_PROCESSORS}
+              getRowKey={(sp) => sp.name}
+              columns={SUB_PROCESSOR_COLUMNS}
+              classNames={{
+                region: 'focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]',
+                table: 'w-full min-w-[600px] border-collapse',
+                thead: 'border-b border-[color:var(--border-default)] bg-[color:var(--bg-subtle)]',
+                th: 'px-4 sm:px-6 py-3 text-left text-[10px] font-bold uppercase tracking-[0.14em] text-[color:var(--text-secondary)]',
+                tbody: 'divide-y divide-[color:var(--border-subtle)]',
+                row: 'transition-colors hover:bg-[color:var(--bg-surface-hover)]',
+              }}
+            />
           </div>
         </section>
 
@@ -581,6 +603,7 @@ export default function SecurityPage() {
                 </Link>
                 <Link
                   href="/src/main_page"
+                  prefetch={false}
                   className="text-xs font-semibold uppercase tracking-[0.12em] no-underline"
                   style={{ color: 'var(--accent-strong)' }}
                 >
@@ -616,6 +639,7 @@ export default function SecurityPage() {
             </Link>
             <Link
               href="/src/main_page"
+              prefetch={false}
               className="hover:underline no-underline"
               style={{ color: 'inherit' }}
             >
