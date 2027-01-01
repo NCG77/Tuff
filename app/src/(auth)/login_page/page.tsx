@@ -1,29 +1,24 @@
-"use client";
+"use client"
 
 import { useEffect, useId, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import FormField from "@/app/components/FormField";
 import ThemeToggle from "@/app/components/ThemeToggle";
-import { useAuth } from "../../context/AuthContext";
-import { logErrorForDebug } from "../../lib/errorHandler";
-import styles from "./index.module.css";
+import { useAuth } from "@/app/context/AuthContext";
+import { logErrorForDebug } from "@/app/lib/errorHandler";
+import styles from "./login.module.css";
 
-const MIN_PASSWORD_LENGTH = 8;
-
-export default function SignupPage() {
+export default function Login() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [confirmPassword, setConfirmPassword] = useState("");
   const [error, setError] = useState("");
-  const [errorTarget, setErrorTarget] = useState<"password" | "confirmPassword" | "form" | null>(
-    null,
-  );
   const [loading, setLoading] = useState(false);
   const formErrorId = useId();
-  const { signUp, signInWithGoogle, user, loading: authLoading } = useAuth();
+  const { signIn, signInWithGoogle, user, loading: authLoading } = useAuth();
   const router = useRouter();
 
+  // Someone who is already signed in has no reason to see the form.
   useEffect(() => {
     if (!authLoading && user) router.replace("/src/main_page");
   }, [authLoading, user, router]);
@@ -31,38 +26,17 @@ export default function SignupPage() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
-    setErrorTarget(null);
-
-    if (password !== confirmPassword) {
-      setError("Passwords do not match");
-      setErrorTarget("confirmPassword");
-      return;
-    }
-
-    // Tuff holds AWS credentials that can stop and delete infrastructure, so
-    // the 6-character Firebase floor is too low for this account.
-    if (password.length < MIN_PASSWORD_LENGTH) {
-      setError(`Password must be at least ${MIN_PASSWORD_LENGTH} characters`);
-      setErrorTarget("password");
-      return;
-    }
-
-    if (!/[a-zA-Z]/.test(password) || !/[0-9]/.test(password)) {
-      setError("Password must include at least one letter and one number");
-      setErrorTarget("password");
-      return;
-    }
-
     setLoading(true);
 
     try {
-      await signUp(email, password);
+      await signIn(email, password);
       router.push("/src/main_page");
     } catch (err) {
-      logErrorForDebug(err, 'Signup.handleSubmit');
-      // AuthContext already mapped the Firebase code to readable copy.
-      setError(err instanceof Error ? err.message : "Unable to create account. Please try again.");
-      setErrorTarget("form");
+      logErrorForDebug(err, 'Login.handleSubmit');
+      // AuthContext has already translated the Firebase error code into
+      // readable copy. Re-running the mapper here discarded it, because a
+      // plain Error carries no `code` and fell through to the generic message.
+      setError(err instanceof Error ? err.message : "Unable to sign in. Please try again.");
     } finally {
       setLoading(false);
     }
@@ -70,25 +44,18 @@ export default function SignupPage() {
 
   const handleGoogleSignIn = async () => {
     setError("");
-    setErrorTarget(null);
     setLoading(true);
 
     try {
       await signInWithGoogle();
       router.push("/src/main_page");
     } catch (err) {
-      logErrorForDebug(err, 'Signup.handleGoogleSignIn');
+      logErrorForDebug(err, 'Login.handleGoogleSignIn');
       setError(err instanceof Error ? err.message : "Unable to sign in with Google. Please try again.");
-      setErrorTarget("form");
     } finally {
       setLoading(false);
     }
   };
-
-  const emailInvalid = Boolean(error) && errorTarget === "form";
-  const passwordInvalid = Boolean(error) && errorTarget !== null;
-  const confirmPasswordInvalid =
-    Boolean(error) && (errorTarget === "confirmPassword" || errorTarget === "form");
 
   return (
     <div className={styles.page}>
@@ -101,8 +68,8 @@ export default function SignupPage() {
       <main id="main-content" tabIndex={-1} className={styles.main}>
         <div className={styles.left}>
         <div className={styles.card}>
-          <h1 className={styles.title}>Create Account</h1>
-          <p className={styles.subtitle}>Get started with Tuff</p>
+          <h1 className={styles.title}>Welcome Back</h1>
+          <p className={styles.subtitle}>Sign in to continue to Tuff</p>
 
           {error && (
             <div id={formErrorId} className={styles.error} role="alert" aria-live="assertive">
@@ -115,8 +82,8 @@ export default function SignupPage() {
               label="Email"
               className={styles.inputGroup}
               labelClassName={styles.label}
-              invalid={emailInvalid}
-              externalErrorId={emailInvalid ? formErrorId : undefined}
+              invalid={Boolean(error)}
+              externalErrorId={error ? formErrorId : undefined}
             >
               {(fieldProps) => (
                 <input
@@ -136,42 +103,18 @@ export default function SignupPage() {
               label="Password"
               className={styles.inputGroup}
               labelClassName={styles.label}
-              hint={`At least ${MIN_PASSWORD_LENGTH} characters, including a letter and a number.`}
-              hintClassName={styles.hintText}
-              invalid={passwordInvalid}
-              externalErrorId={passwordInvalid ? formErrorId : undefined}
+              invalid={Boolean(error)}
+              externalErrorId={error ? formErrorId : undefined}
             >
               {(fieldProps) => (
                 <input
                   {...fieldProps}
                   type="password"
+                  autoComplete="current-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   className={styles.input}
-                  placeholder="Create a password"
-                  autoComplete="new-password"
-                  minLength={MIN_PASSWORD_LENGTH}
-                  required
-                />
-              )}
-            </FormField>
-
-            <FormField
-              label="Confirm Password"
-              className={styles.inputGroup}
-              labelClassName={styles.label}
-              invalid={confirmPasswordInvalid}
-              externalErrorId={confirmPasswordInvalid ? formErrorId : undefined}
-            >
-              {(fieldProps) => (
-                <input
-                  {...fieldProps}
-                  type="password"
-                  value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
-                  className={styles.input}
-                  placeholder="Confirm your password"
-                  autoComplete="new-password"
+                  placeholder="Enter your password"
                   required
                 />
               )}
@@ -182,7 +125,7 @@ export default function SignupPage() {
               className={styles.submitButton}
               disabled={loading}
             >
-              {loading ? "Creating account..." : "Sign Up"}
+              {loading ? "Signing in..." : "Sign In"}
             </button>
           </form>
 
@@ -217,9 +160,9 @@ export default function SignupPage() {
           </button>
 
           <p className={styles.linkText}>
-            Already have an account?{" "}
-            <Link href="/src/login_page" className={styles.link}>
-              Sign in
+            Don&apos;t have an account?{" "}
+            <Link href="/src/signup_page" className={styles.link}>
+              Sign up
             </Link>
           </p>
         </div>

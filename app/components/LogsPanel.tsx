@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import AccessibleTabs, { type AccessibleTabItem } from "@/app/components/AccessibleTabs";
-import styles from "@/app/src/main_page/page.module.css";
+import styles from "@/app/src/(auth)/main_page/page.module.css";
 import DataTable from "@/app/components/DataTable";
 import { useAuth } from "@/app/context/AuthContext";
 import { useLiveAnnouncer } from "@/app/context/LiveAnnouncerContext";

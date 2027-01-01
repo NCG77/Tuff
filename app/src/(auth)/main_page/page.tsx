@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
-import { useAuth } from "../../context/AuthContext";
+import { useAuth } from "@/app/context/AuthContext";
 import StatsPanel from "@/app/components/StatsPanel";
 import FindingsPanel from "@/app/components/FindingsPanel";
 import ThemeToggle from "@/app/components/ThemeToggle";
@@ -735,7 +735,7 @@ export default function MainPage() {
 
     if (!alertWorkerRef.current) {
       try {
-        const worker = new Worker(new URL("../../workers/alertWorker.ts", import.meta.url));
+        const worker = new Worker(new URL("../../../workers/alertWorker.ts", import.meta.url));
         worker.onmessage = (event) => {
           const newAlerts: TriggeredAlert[] = event.data ?? [];
           setPendingAlerts(newAlerts);

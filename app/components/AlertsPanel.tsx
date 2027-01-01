@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useState } from "react";
-import styles from "@/app/src/main_page/page.module.css";
+import styles from "@/app/src/(auth)/main_page/page.module.css";
 import CheckboxGroup from "@/app/components/CheckboxGroup";
 import FormField from "@/app/components/FormField";
 import DataTable from "@/app/components/DataTable";
