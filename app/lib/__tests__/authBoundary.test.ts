@@ -16,7 +16,9 @@ describe("AuthProvider route group boundary", () => {
   it("keeps AuthProvider out of the root layout", () => {
     const rootLayout = fs.readFileSync(path.join(REPO_ROOT, "app/layout.tsx"), "utf8");
     expect(rootLayout).not.toMatch(/AuthProvider|AuthContext/);
-    expect(rootLayout).toMatch(/<ThemeProvider>\{children\}<\/ThemeProvider>/);
+    expect(rootLayout).toMatch(
+      /<ThemeProvider>\s*<LiveAnnouncerProvider>\{children\}<\/LiveAnnouncerProvider>\s*<\/ThemeProvider>/,
+    );
   });
 
   it("scopes AuthProvider to app/src/(auth)/layout.tsx", () => {

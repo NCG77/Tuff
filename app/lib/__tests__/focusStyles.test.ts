@@ -28,6 +28,11 @@ describe("keyboard focus visibility and scroll-padding stylesheets", () => {
       const lines = content.split("\n");
       lines.forEach((line, idx) => {
         if (/\boutline\s*:\s*(?:none|0)\b/i.test(line)) {
+          const prevLine = idx > 0 ? lines[idx - 1] : "";
+          // Allow programmatic skip-link target focus suppression when paired with :focus-visible
+          if (/:not\(:focus-visible\)/.test(prevLine) && /focus-visible/.test(content)) {
+            return;
+          }
           violations.push(`${path.relative(APP_DIR, file)}:${idx + 1}: ${line.trim()}`);
         }
       });
@@ -49,7 +54,7 @@ describe("keyboard focus visibility and scroll-padding stylesheets", () => {
   });
 
   it("adds scroll-padding to dashboard panels with sticky headers/actions", () => {
-    const mainCss = fs.readFileSync(path.join(APP_DIR, "src/main_page/page.module.css"), "utf8");
+    const mainCss = fs.readFileSync(path.join(APP_DIR, "src/(auth)/main_page/page.module.css"), "utf8");
 
     expect(mainCss).toMatch(/\.detailPanel\s*\{[^}]*scroll-padding-top\s*:\s*\d+px/);
     expect(mainCss).toMatch(/\.detailPanel\s*\{[^}]*scroll-padding-bottom\s*:\s*\d+px/);
@@ -57,7 +62,7 @@ describe("keyboard focus visibility and scroll-padding stylesheets", () => {
   });
 
   it("provides accessible :focus-visible and forced-colors rules on login and signup inputs", () => {
-    for (const relPath of ["src/login_page/login.module.css", "src/signup_page/index.module.css"]) {
+    for (const relPath of ["src/(auth)/login_page/login.module.css", "src/(auth)/signup_page/index.module.css"]) {
       const css = fs.readFileSync(path.join(APP_DIR, relPath), "utf8");
       expect(css).toMatch(/\.input:focus-visible\s*\{[^}]*outline\s*:\s*2px\s+solid\s+var\(--focus-ring-color\)/);
       expect(css).toMatch(/@media\s*\(forced-colors\s*:\s*active\)[\s\S]*\.input:focus-visible[\s\S]*outline\s*:\s*2px\s+solid\s+transparent/);

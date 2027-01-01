@@ -73,7 +73,7 @@ function extractTokens(block: string): Record<string, string> {
 }
 
 const repoRoot = path.resolve(process.cwd());
-const globalsCss = readFileSync(path.join(repoRoot, "app/globals.css"), "utf8");
+const globalsCss = readFileSync(path.join(repoRoot, "app/globals.css"), "utf8").replace(/\r\n/g, "\n");
 
 function getThemeBlock(marker: string): string {
   const start = globalsCss.indexOf(marker);

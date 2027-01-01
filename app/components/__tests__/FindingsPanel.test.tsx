@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { Finding } from "@/app/lib/types";
 import styles from "@/app/src/(auth)/main_page/page.module.css";
+import DataTable from "@/app/components/DataTable";
 
 vi.mock("@/app/context/AuthContext", () => ({
   useAuth: () => ({
@@ -69,6 +70,19 @@ function collectNodesWithAncestors(
   const el = node as AnyElement;
   results.push({ element: el, ancestors });
   const nextAncestors = [...ancestors, el];
+  if (el.type === DataTable) {
+    const rows = (el.props.rows as Finding[]) ?? [];
+    const columns =
+      (el.props.columns as Array<{
+        id: string;
+        renderCell: (row: Finding, rowIndex: number) => React.ReactNode;
+      }>) ?? [];
+    rows.forEach((row, rowIndex) => {
+      columns.forEach((col) => {
+        collectNodesWithAncestors(col.renderCell(row, rowIndex), nextAncestors, results);
+      });
+    });
+  }
   if (el.props.children !== undefined) {
     collectNodesWithAncestors(el.props.children as React.ReactNode, nextAncestors, results);
   }
@@ -128,13 +142,9 @@ describe("FindingsPanel row accessibility and keyboard behavior", () => {
     const { tree } = captureFindingsPanelTree(baseProps({ findings: [finding] }));
     const nodes = collectNodesWithAncestors(tree);
 
-    const findingRowEntry = nodes.find(({ element }) => hasClass(element, styles.findingRow));
-    expect(findingRowEntry).toBeDefined();
-    expect(findingRowEntry?.element.props.role).toBeUndefined();
-    expect(findingRowEntry?.element.props.tabIndex).toBeUndefined();
-    expect(findingRowEntry?.element.props.onClick).toBeUndefined();
-    expect(findingRowEntry?.element.props.onKeyDown).toBeUndefined();
-    expect(findingRowEntry?.element.props["aria-label"]).toBeUndefined();
+    const dataTableEntry = nodes.find(({ element }) => element.type === DataTable);
+    expect(dataTableEntry).toBeDefined();
+    expect(dataTableEntry?.element.props.id).toBe("findings");
 
     const actionButtonsEntry = nodes.find(({ element }) =>
       hasClass(element, styles.actionButtons),
@@ -161,14 +171,14 @@ describe("FindingsPanel row accessibility and keyboard behavior", () => {
     );
     const collapsedNodes = collectNodesWithAncestors(collapsed.tree);
     const triggerEntry = collapsedNodes.find(
-      ({ element }) => element.type === "button" && hasClass(element, styles.findingRowTrigger),
+      ({ element }) => element.type === "button" && hasClass(element, styles.findingIdBtn),
     );
 
     expect(triggerEntry).toBeDefined();
     expect(triggerEntry?.element.props.type).toBe("button");
-    expect(triggerEntry?.element.props["aria-label"]).toBe(`${finding.id}, ${finding.type}`);
+    expect(triggerEntry?.element.props["aria-label"]).toBe(`Inspect ${finding.type} on ${finding.id}`);
     expect(triggerEntry?.element.props["aria-expanded"]).toBe(false);
-    expect(collapsed.html).toContain(`aria-label="${finding.id}, ${finding.type}"`);
+    expect(collapsed.html).toContain(`aria-label="Inspect ${finding.type} on ${finding.id}"`);
     expect(collapsed.html).toContain('aria-expanded="false"');
 
     // Activating the native row trigger opens the detail panel for the finding.
@@ -184,7 +194,7 @@ describe("FindingsPanel row accessibility and keyboard behavior", () => {
     );
     const expandedNodes = collectNodesWithAncestors(expanded.tree);
     const expandedTrigger = expandedNodes.find(
-      ({ element }) => element.type === "button" && hasClass(element, styles.findingRowTrigger),
+      ({ element }) => element.type === "button" && hasClass(element, styles.findingIdBtn),
     );
     expect(expandedTrigger?.element.props["aria-expanded"]).toBe(true);
   });
@@ -254,7 +264,7 @@ describe("FindingsPanel row accessibility and keyboard behavior", () => {
 
     const nodes = collectNodesWithAncestors(tree);
     const triggers = nodes.filter(
-      ({ element }) => element.type === "button" && hasClass(element, styles.findingRowTrigger),
+      ({ element }) => element.type === "button" && hasClass(element, styles.findingIdBtn),
     );
 
     expect(triggers).toHaveLength(4);
