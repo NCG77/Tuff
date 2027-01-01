@@ -1254,7 +1254,14 @@ def tuff_get_scan_history(limit: int = 5) -> List[Dict[str, Any]]:
         try:
             bind_rls_user(db, tenant_id)
             logs = (
-                db.query(InfrastructureLog)
+                db.query(
+                    InfrastructureLog.scan_id,
+                    InfrastructureLog.region,
+                    InfrastructureLog.timestamp,
+                    InfrastructureLog.findings_count,
+                    InfrastructureLog.status,
+                    InfrastructureLog.error_message,
+                )
                 .filter(InfrastructureLog.user_id == tenant_id)
                 .order_by(InfrastructureLog.timestamp.desc())
                 .limit(bounded_limit)

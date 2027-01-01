@@ -2443,3 +2443,282 @@ class TestWave2LaunchFeatures:
         logs = tc.get("/api/action-logs").json()["logs"]
         assert logs[0]["reason"] == "Temporary migration"
         assert logs[0]["expires_at"] == "2027-01-01T00:00:00Z"
+
+    def test_infrastructure_logs_omits_findings_column_from_sql(self, isolated_api):
+        import re
+        from sqlalchemy import event
+
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+
+        with SessionCls() as db:
+            eng = db.get_bind()
+            db.add_all([
+                InfrastructureLog(
+                    scan_id="hist-old",
+                    user_id=uid,
+                    region="us-east-1",
+                    status="completed",
+                    findings=[{"id": "i-1", "explanation": "x" * 1000}],
+                    findings_count=1,
+                    timestamp=now - timedelta(hours=2),
+                    error_message=None,
+                ),
+                InfrastructureLog(
+                    scan_id="hist-new",
+                    user_id=uid,
+                    region="us-west-2",
+                    status="partial",
+                    findings=[{"id": "i-2", "explanation": "y" * 1000}],
+                    findings_count=2,
+                    timestamp=now - timedelta(hours=1),
+                    error_message="partial timeout",
+                ),
+                InfrastructureLog(
+                    scan_id="hist-other-user",
+                    user_id="someone-else",
+                    region="eu-west-1",
+                    status="completed",
+                    findings=[{"id": "i-3"}],
+                    findings_count=1,
+                    timestamp=now,
+                ),
+            ])
+            db.commit()
+
+        executed_sql = []
+
+        def _capture(conn, cursor, statement, parameters, context, executemany):
+            executed_sql.append(statement)
+
+        event.listen(eng, "before_cursor_execute", _capture)
+        try:
+            resp = tc.get("/api/logs/infrastructure", params={"limit": 50})
+        finally:
+            event.remove(eng, "before_cursor_execute", _capture)
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "success"
+        assert [row["scan_id"] for row in body["logs"]] == ["hist-new", "hist-old"]
+        assert body["logs"][0]["region"] == "us-west-2"
+        assert body["logs"][0]["findings_count"] == 2
+        assert body["logs"][0]["status"] == "partial"
+        assert body["logs"][0]["error"] == "partial timeout"
+        assert body["logs"][1]["error"] is None
+
+        infra_queries = [q for q in executed_sql if "infrastructure_logs" in q.lower()]
+        assert len(infra_queries) == 1
+        select_clause = infra_queries[0].lower().split("from")[0]
+        assert re.search(r"\bfindings\b", select_clause) is None
+
+    def test_portfolio_summary_batched_query_count_and_edge_cases(self, isolated_api):
+        from sqlalchemy import event
+
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+
+        roles = [f"arn:aws:iam::11111111110{i}:role/Role{i}" for i in range(1, 6)]
+        with SessionCls() as db:
+            eng = db.get_bind()
+            db.add(UserSubscription(user_id=uid, subscription_tier="agency"))
+            for idx, role in enumerate(roles):
+                db.add(
+                    AwsConnection(
+                        user_id=uid,
+                        role_arn=role,
+                        external_id=f"ext-{idx}",
+                        account_alias=f"acct-{idx + 1}",
+                        region="us-east-1",
+                        is_default=(idx == 0),
+                    )
+                )
+            # Account 1: older completed, newer partial with edge-case findings, newest failed (ignored)
+            db.add_all([
+                InfrastructureLog(
+                    scan_id="a1-old",
+                    user_id=uid,
+                    role_arn=roles[0],
+                    region="us-east-1",
+                    status="completed",
+                    findings=[{"id": "old", "severity": "critical", "cost": 999, "save": 999}],
+                    findings_count=1,
+                    timestamp=now - timedelta(hours=3),
+                ),
+                InfrastructureLog(
+                    scan_id="a1-win",
+                    user_id=uid,
+                    role_arn=roles[0],
+                    region="us-east-1",
+                    status="partial",
+                    findings=[
+                        {"id": "f1", "severity": "  CrItIcAl ", "cost": 10.556, "save": None},
+                        {"id": "f2", "severity": None, "cost": None, "save": "4.25"},
+                        "non-object-string",
+                        123,
+                        None,
+                    ],
+                    findings_count=5,
+                    timestamp=now - timedelta(hours=2),
+                ),
+                InfrastructureLog(
+                    scan_id="a1-failed",
+                    user_id=uid,
+                    role_arn=roles[0],
+                    region="us-east-1",
+                    status="failed",
+                    findings=[{"id": "bad", "severity": "critical", "cost": 500, "save": 500}],
+                    findings_count=1,
+                    timestamp=now - timedelta(hours=1),
+                ),
+                # Account 2: same timestamp tie-breaker should pick higher id
+                InfrastructureLog(
+                    scan_id="a2-first",
+                    user_id=uid,
+                    role_arn=roles[1],
+                    region="us-east-1",
+                    status="completed",
+                    findings=[{"id": "t1", "severity": "low", "cost": 1, "save": 1}],
+                    findings_count=1,
+                    timestamp=now - timedelta(hours=1),
+                ),
+                InfrastructureLog(
+                    scan_id="a2-second",
+                    user_id=uid,
+                    role_arn=roles[1],
+                    region="us-east-1",
+                    status="completed",
+                    findings=[{"id": "t2", "severity": "CRITICAL", "cost": 30, "save": 15}],
+                    findings_count=1,
+                    timestamp=now - timedelta(hours=1),
+                ),
+                # Account 3: empty findings array preserves scan metadata with zero totals
+                InfrastructureLog(
+                    scan_id="a3-empty",
+                    user_id=uid,
+                    role_arn=roles[2],
+                    region="us-east-1",
+                    status="completed",
+                    findings=[],
+                    findings_count=0,
+                    timestamp=now - timedelta(hours=1),
+                ),
+                # Account 4: only failed scan -> None metadata and zero totals
+                InfrastructureLog(
+                    scan_id="a4-failed",
+                    user_id=uid,
+                    role_arn=roles[3],
+                    region="us-east-1",
+                    status="failed",
+                    findings=[{"id": "x", "severity": "critical", "cost": 100, "save": 100}],
+                    findings_count=1,
+                    timestamp=now - timedelta(hours=1),
+                ),
+                # Account 5: no scans at all
+            ])
+            db.commit()
+
+        executed_sql = []
+
+        def _capture(conn, cursor, statement, parameters, context, executemany):
+            executed_sql.append(statement)
+
+        event.listen(eng, "before_cursor_execute", _capture)
+        try:
+            resp = tc.get("/api/portfolio/summary")
+        finally:
+            event.remove(eng, "before_cursor_execute", _capture)
+
+        assert resp.status_code == 200
+        summary = resp.json()
+        assert summary["total_accounts"] == 5
+        assert summary["total_findings"] == 3
+        assert summary["total_monthly_cost"] == 40.56
+        assert summary["total_monthly_savings"] == 19.25
+        assert summary["critical_findings"] == 2
+
+        by_alias = {acct["account_alias"]: acct for acct in summary["accounts"]}
+        assert by_alias["acct-1"]["latest_scan_id"] == "a1-win"
+        assert by_alias["acct-1"]["latest_status"] == "partial"
+        assert by_alias["acct-1"]["findings_count"] == 2
+        assert by_alias["acct-1"]["monthly_cost"] == 10.56
+        assert by_alias["acct-1"]["monthly_savings"] == 4.25
+        assert by_alias["acct-1"]["critical_count"] == 1
+
+        assert by_alias["acct-2"]["latest_scan_id"] == "a2-second"
+        assert by_alias["acct-2"]["findings_count"] == 1
+        assert by_alias["acct-2"]["monthly_cost"] == 30.0
+        assert by_alias["acct-2"]["monthly_savings"] == 15.0
+        assert by_alias["acct-2"]["critical_count"] == 1
+
+        assert by_alias["acct-3"]["latest_scan_id"] == "a3-empty"
+        assert by_alias["acct-3"]["latest_status"] == "completed"
+        assert by_alias["acct-3"]["findings_count"] == 0
+        assert by_alias["acct-3"]["monthly_cost"] == 0.0
+        assert by_alias["acct-3"]["monthly_savings"] == 0.0
+        assert by_alias["acct-3"]["critical_count"] == 0
+
+        for alias in ("acct-4", "acct-5"):
+            assert by_alias[alias]["latest_scan_id"] is None
+            assert by_alias[alias]["latest_scan_at"] is None
+            assert by_alias[alias]["latest_status"] is None
+            assert by_alias[alias]["findings_count"] == 0
+            assert by_alias[alias]["monthly_cost"] == 0.0
+            assert by_alias[alias]["monthly_savings"] == 0.0
+            assert by_alias[alias]["critical_count"] == 0
+
+        infra_queries = [q for q in executed_sql if "infrastructure_logs" in q.lower()]
+        assert len(infra_queries) == 1
+
+    def test_portfolio_summary_empty_connections_skips_infrastructure_logs_query(self, isolated_api):
+        from sqlalchemy import event
+
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+
+        with SessionCls() as db:
+            eng = db.get_bind()
+            db.add(UserSubscription(user_id=uid, subscription_tier="agency"))
+            db.commit()
+
+        executed_sql = []
+
+        def _capture(conn, cursor, statement, parameters, context, executemany):
+            executed_sql.append(statement)
+
+        event.listen(eng, "before_cursor_execute", _capture)
+        try:
+            resp = tc.get("/api/portfolio/summary")
+        finally:
+            event.remove(eng, "before_cursor_execute", _capture)
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["total_accounts"] == 0
+        assert body["total_findings"] == 0
+        assert body["total_monthly_cost"] == 0.0
+        assert body["total_monthly_savings"] == 0.0
+        assert body["critical_findings"] == 0
+        assert body["accounts"] == []
+        assert not any("infrastructure_logs" in q.lower() for q in executed_sql)
+
+    def test_postgres_portfolio_rollup_sql_compiles_without_returning_findings_blob(self):
+        import re
+        from sqlalchemy.dialects import postgresql
+        from app import _POSTGRES_PORTFOLIO_ROLLUP_SQL
+
+        compiled = str(
+            _POSTGRES_PORTFOLIO_ROLLUP_SQL.compile(dialect=postgresql.dialect())
+        )
+        lowered = compiled.lower()
+        assert "row_number()" in lowered
+        assert "json_array_elements" in lowered
+        assert "json_typeof" in lowered
+        outer_select = lowered.split("from latest l")[0].rsplit("select", 1)[-1]
+        assert re.search(r"\bl\.findings\b", outer_select) is None
+
