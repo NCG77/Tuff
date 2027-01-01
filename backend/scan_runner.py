@@ -14,6 +14,7 @@ import uuid
 from datetime import datetime
 from typing import Callable, Optional
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ai_insights import (
@@ -167,13 +168,12 @@ def monthly_ai_remaining(record: UserSubscription, month: str) -> int:
 
 
 def _lock_subscription(db: Session, uid: str) -> UserSubscription:
-    return (
-        db.query(UserSubscription)
+    return db.scalars(
+        select(UserSubscription)
         .filter_by(user_id=uid)
-        .populate_existing()
+        .execution_options(populate_existing=True)
         .with_for_update()
-        .one()
-    )
+    ).one()
 
 
 def reserve_ai_quota(
@@ -536,7 +536,7 @@ def execute_scan(
     if use_ai and not check_ai_cfg():
         raise AiUnavailableError("AI analysis is not configured on this deployment.", status_code=503)
 
-    user_record = db.query(UserSubscription).filter_by(user_id=uid).first()
+    user_record = db.scalars(select(UserSubscription).filter_by(user_id=uid)).first()
     if user_record is None:
         user_record = UserSubscription(user_id=uid, subscription_tier="free", credits=1000)
         db.add(user_record)
@@ -728,7 +728,7 @@ def execute_scan(
                 refund_ai_quota(db, uid, unused, reserved_month)
             credits_remaining = deduct_credits(db, uid, credits_used)
         else:
-            refreshed = db.query(UserSubscription).filter_by(user_id=uid).first()
+            refreshed = db.scalars(select(UserSubscription).filter_by(user_id=uid)).first()
             credits_remaining = (refreshed.credits or 0) if refreshed else 0
 
         db.add(

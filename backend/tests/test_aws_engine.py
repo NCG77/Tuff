@@ -1707,15 +1707,17 @@ class TestAWSPricingModule:
         assert price == 0.0104
 
     def test_db_cache_hit_and_stale_expiry(self):
+        from db import AwsPriceCache
+
         fresh_row = MagicMock()
         fresh_row.hourly_usd = 0.042
         fresh_row.monthly_usd = 30.66
         fresh_row.fetched_at = datetime.now(timezone.utc).replace(tzinfo=None)
 
         db_fresh = MagicMock()
-        db_fresh.query.return_value.filter.return_value.first.return_value = fresh_row
+        db_fresh.scalars.return_value.first.return_value = fresh_row
 
-        with patch("aws_pricing._load_price_cache_model", return_value=MagicMock()):
+        with patch("aws_pricing._load_price_cache_model", return_value=AwsPriceCache):
             val = aws_pricing.get_ec2_hourly_usd("m5.large", region="us-west-2", db=db_fresh)
             assert val == 0.042
 
@@ -1726,9 +1728,9 @@ class TestAWSPricingModule:
         stale_row.fetched_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=10)
 
         db_stale = MagicMock()
-        db_stale.query.return_value.filter.return_value.first.return_value = stale_row
+        db_stale.scalars.return_value.first.return_value = stale_row
 
-        with patch("aws_pricing._load_price_cache_model", return_value=MagicMock()):
+        with patch("aws_pricing._load_price_cache_model", return_value=AwsPriceCache):
             val_stale = aws_pricing.get_ec2_hourly_usd("m5.large", region="us-west-2", db=db_stale)
             assert val_stale == 0.096  # fell back to static us-west-2 estimate
 

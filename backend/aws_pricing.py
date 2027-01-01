@@ -19,6 +19,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
+from sqlalchemy import select
+
 logger = logging.getLogger(__name__)
 
 CACHE_TTL_DAYS = 7
@@ -226,15 +228,13 @@ def _get_cached_db(
     if model is None:
         return None
     try:
-        row = (
-            db.query(model)
-            .filter(
+        row = db.scalars(
+            select(model).where(
                 model.service == service,
                 model.region == region,
                 model.sku_key == sku_key,
             )
-            .first()
-        )
+        ).first()
         if row is None or row.fetched_at is None:
             return None
         fetched = row.fetched_at
@@ -263,15 +263,13 @@ def _set_cached_db(
         return
     try:
         now = _utcnow_naive()
-        row = (
-            db.query(model)
-            .filter(
+        row = db.scalars(
+            select(model).where(
                 model.service == service,
                 model.region == region,
                 model.sku_key == sku_key,
             )
-            .first()
-        )
+        ).first()
         if row is None:
             row = model(
                 service=service,

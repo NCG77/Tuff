@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, func, select, update
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -292,7 +292,7 @@ def isolated_api(request):
         poolclass=StaticPool,
     )
     Base.metadata.create_all(bind=eng)
-    SessionCls = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+    SessionCls = sessionmaker(autoflush=False, bind=eng)
 
     def _override_get_db():
         db = SessionCls()
@@ -376,8 +376,15 @@ def test_scan_budget_counts_only_ai_and_preserves_deferred_findings(isolated_api
         assert client.post("/api/analyze", json={**request, "use_ai": False}).status_code == 200
         explain.assert_called_once()
     with isolated_api["session_cls"]() as db:
-        assert db.query(UserSubscription).one().ai_used == 15
-        assert db.query(InfrastructureLog).filter_by(role_arn=role, findings_count=2).count() == 2
+        assert db.scalars(select(UserSubscription)).one().ai_used == 15
+        assert (
+            db.scalar(
+                select(func.count())
+                .select_from(InfrastructureLog)
+                .filter_by(role_arn=role, findings_count=2)
+            )
+            == 2
+        )
 
 
 def test_production_rejects_browser_keys_and_unsaved_roles(isolated_api):
@@ -674,7 +681,7 @@ class TestAwsOnboardingAndConnections:
                     is_default=True,
                 )
             )
-            sub = db.query(UserSubscription).filter_by(user_id=uid).first()
+            sub = db.scalars(select(UserSubscription).filter_by(user_id=uid)).first()
             sub.subscription_tier = "startup"
             db.commit()
 
@@ -723,7 +730,7 @@ class TestAwsOnboardingAndConnections:
 
         # Upgrading to indie (max_aws_accounts=3) permits adding the 2nd role
         with SessionCls() as db:
-            sub = db.query(UserSubscription).filter_by(user_id=uid).first()
+            sub = db.scalars(select(UserSubscription).filter_by(user_id=uid)).first()
             sub.subscription_tier = "indie"
             db.commit()
 
@@ -773,8 +780,8 @@ class TestAwsOnboardingAndConnections:
         assert body["connection"]["is_default"] is True
 
         with SessionCls() as db:
-            refreshed_c1 = db.query(AwsConnection).filter_by(id=c1_id).first()
-            refreshed_c2 = db.query(AwsConnection).filter_by(id=c2_id).first()
+            refreshed_c1 = db.scalars(select(AwsConnection).filter_by(id=c1_id)).first()
+            refreshed_c2 = db.scalars(select(AwsConnection).filter_by(id=c2_id)).first()
             assert refreshed_c1.is_default is False
             assert refreshed_c2.is_default is True
 
@@ -1151,8 +1158,12 @@ class TestAnalyzeExecuteAndIamRoutes:
         default_token = default_confirm.json()["confirmation_token"]
 
         with SessionCls() as db:
-            db.query(AwsConnection).filter_by(id=staging_id).update({"is_default": False})
-            db.query(AwsConnection).filter_by(id=prod_id).update({"is_default": True})
+            db.execute(
+                update(AwsConnection).where(AwsConnection.id == staging_id).values(is_default=False)
+            )
+            db.execute(
+                update(AwsConnection).where(AwsConnection.id == prod_id).values(is_default=True)
+            )
             db.commit()
 
         with patch("app.AWSEngine", return_value=mock_engine):
@@ -1448,8 +1459,8 @@ class TestPaymentWebhooksIdempotency:
             assert res2.json()["status"] == "duplicate"
 
         with SessionCls() as db:
-            sub = db.query(UserSubscription).filter_by(user_id=uid).first()
-            order = db.query(PaymentOrder).filter_by(order_id="order_rzp_123").first()
+            sub = db.scalars(select(UserSubscription).filter_by(user_id=uid)).first()
+            order = db.scalars(select(PaymentOrder).filter_by(order_id="order_rzp_123")).first()
             assert order.status == "paid"
             assert sub.subscription_tier == "indie"
             # Granted exactly once: 1000 + 25,000 indie monthly
@@ -1510,8 +1521,10 @@ class TestPaymentWebhooksIdempotency:
         assert res_low.json()["status"] == "ignored"
 
         with SessionCls() as db:
-            sub = db.query(UserSubscription).filter_by(user_id=uid).first()
-            order = db.query(PaymentOrder).filter_by(order_id="order_rzp_underpaid").first()
+            sub = db.scalars(select(UserSubscription).filter_by(user_id=uid)).first()
+            order = db.scalars(
+                select(PaymentOrder).filter_by(order_id="order_rzp_underpaid")
+            ).first()
             assert order.status == "created"
             assert sub.subscription_tier == "free"
             assert sub.credits == 1000
@@ -2093,7 +2106,9 @@ def test_scheduled_scan_requires_paid_role_and_uses_no_ai(isolated_api):
         mock_engine.scan_s3_hardening.return_value = []
         with patch("scan_runner.AWSEngine", return_value=mock_engine):
             scan_id = run_scheduled_scan(db, uid, send_digest=True)
-        assert db.query(InfrastructureLog).filter_by(scan_id=scan_id).one().role_arn == role
+        assert (
+            db.scalars(select(InfrastructureLog).filter_by(scan_id=scan_id)).one().role_arn == role
+        )
         assert not user.ai_used
 
 
@@ -2201,7 +2216,7 @@ class TestWave2LaunchFeatures:
             assert r_eip.json()["updated_logs"] == 1
 
         with SessionCls() as db:
-            log = db.query(InfrastructureLog).filter_by(scan_id="scan-wh-1").one()
+            log = db.scalars(select(InfrastructureLog).filter_by(scan_id="scan-wh-1")).one()
             assert log.findings_count == 0
 
     def test_webhook_1mib_body_cap_and_parse_order_plan_fail_closed(self, isolated_api):
@@ -2339,7 +2354,7 @@ class TestWave2LaunchFeatures:
         assert "webhook_url" not in ch
         assert "***@example.com" in ch["webhook_url_preview"]
         with startup_api["session_cls"]() as db:
-            row = db.query(NotificationChannel).filter_by(id=ch["id"]).one()
+            row = db.scalars(select(NotificationChannel).filter_by(id=ch["id"])).one()
             assert row.webhook_url is None
             assert row.webhook_url_encrypted.startswith("v3.")
 

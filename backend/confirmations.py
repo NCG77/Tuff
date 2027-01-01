@@ -7,7 +7,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Optional, Tuple
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 CONFIRMATION_TTL_SECONDS = 300
 
@@ -196,7 +196,7 @@ def consume_confirmation(
         )
 
     db.commit()
-    row = db.query(Model).filter(Model.token_hash == token_hash).first()
+    row = db.scalars(select(Model).where(Model.token_hash == token_hash)).first()
     return {
         "user_id": row.user_id,
         "connection_id": row.connection_id,
