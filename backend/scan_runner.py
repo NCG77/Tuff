@@ -182,26 +182,53 @@ def reserve_ai_quota(
     requested: int,
     *,
     month: Optional[str] = None,
+    partial: bool = True,
+    create_if_missing: bool = False,
 ) -> tuple[int, str]:
     """Atomically reserve up to ``requested`` monthly AI explanation units.
 
     Acquires ``FOR UPDATE`` only for the DB write and commits immediately so no
     row lock is ever held across external AWS or LLM network calls.
+
+    When ``partial`` is ``False``, reserves all ``requested`` units or none.
+    When ``create_if_missing`` is ``True``, creates a default ``free``
+    subscription row if none exists for ``uid``.
     """
     active_month = month or utcnow().strftime("%Y-%m")
     if requested <= 0:
         return 0, active_month
 
-    record = _lock_subscription(db, uid)
-    if record.ai_month != active_month:
-        record.ai_month = active_month
-        record.ai_used = 0
+    if create_if_missing:
+        record = (
+            db.query(UserSubscription)
+            .filter_by(user_id=uid)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        if record is None:
+            record = UserSubscription(
+                user_id=uid,
+                subscription_tier="free",
+                ai_month=active_month,
+                ai_used=0,
+            )
+            db.add(record)
+            db.flush()
+    else:
+        record = _lock_subscription(db, uid)
+
     limit = entitlements_for(record.effective_tier)["ai_explanations_per_month"]
-    used = record.ai_used or 0
+    used = int(record.ai_used or 0) if record.ai_month == active_month else 0
     remaining = max(0, limit - used)
-    reserved = min(int(requested), remaining)
-    if reserved > 0:
-        record.ai_used = used + reserved
+
+    if remaining <= 0 or (not partial and remaining < int(requested)):
+        db.rollback()
+        return 0, active_month
+
+    reserved = min(int(requested), remaining) if partial else int(requested)
+    record.ai_month = active_month
+    record.ai_used = used + reserved
     db.commit()
     return reserved, active_month
 
@@ -216,10 +243,16 @@ def refund_ai_quota(
     if amount <= 0:
         return
     try:
-        record = _lock_subscription(db, uid)
-        if record.ai_month == month:
-            record.ai_used = max(0, (record.ai_used or 0) - int(amount))
-        db.commit()
+        record = (
+            db.query(UserSubscription)
+            .filter_by(user_id=uid)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        if record is not None and record.ai_month == month:
+            record.ai_used = max(0, int(record.ai_used or 0) - int(amount))
+            db.commit()
     except Exception:
         logger.exception("Failed to refund %s AI quota unit(s) for user %s", amount, uid)
         try:
