@@ -78,6 +78,10 @@ interface FindingsPanelProps {
     reason?: string;
     expiresAt: string;
   }) => void;
+  isDemoMode?: boolean;
+  hasAwsConnection?: boolean;
+  onConnectAws?: () => void;
+  onExploreDemo?: () => void;
 }
 
 const COST_TYPE_MARKERS = [
@@ -247,6 +251,10 @@ export default function FindingsPanel({
   activeJobs,
   defaultActionForFinding,
   onDriftItemSnoozed,
+  isDemoMode = false,
+  hasAwsConnection = false,
+  onConnectAws,
+  onExploreDemo,
 }: FindingsPanelProps) {
   const { user } = useAuth();
   const { announce } = useLiveAnnouncer();
@@ -373,6 +381,12 @@ export default function FindingsPanel({
 
   const handleHumanize = async () => {
     if (!selectedFinding || !user) return;
+    if (isDemoMode) {
+      setHumanizedText(
+        "Demo Mode is read-only and does not consume AI credits. Connect a real AWS account to run live AI plain-English explanations.",
+      );
+      return;
+    }
     setIsHumanizing(true);
     announce("Generating plain-English summary.");
     try {
@@ -480,6 +494,10 @@ export default function FindingsPanel({
 
   const handleCreateGithubPr = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isDemoMode) {
+      setPrError("Demo Mode is read-only. Connect a real AWS account to open Fix-as-a-PR pull requests.");
+      return;
+    }
     if (!user || !selectedFinding) return;
 
     if (!prRepo.trim() || !prFilePath.trim() || !prToken.trim()) {
@@ -637,6 +655,10 @@ export default function FindingsPanel({
   const allCount = visibleFindings.length;
 
   const requestApproval = (finding: Finding, actionType?: string, targetType?: string) => {
+    if (isDemoMode) {
+      setToolbarError("Demo Mode is read-only. Connect a real AWS account to run remediations.");
+      return;
+    }
     if (!isActionable(finding) && !actionType) {
       return;
     }
@@ -683,7 +705,12 @@ export default function FindingsPanel({
             )}
             <button
               type="button"
+              disabled={isDemoMode}
               onClick={() => {
+                if (isDemoMode) {
+                  setToolbarError("Demo Mode is read-only. Connect a real AWS account to synthesize CloudTrail IAM policies.");
+                  return;
+                }
                 if (!canUseCloudTrailIam) {
                   onUpgradeClick?.();
                   return;
@@ -692,15 +719,34 @@ export default function FindingsPanel({
                 setShowIamModal(true);
               }}
               className={styles.secondaryActionBtn}
-              title={!canUseCloudTrailIam ? "Requires Startup or Agency plan" : undefined}
+              title={
+                isDemoMode
+                  ? "Disabled in read-only Demo Mode"
+                  : !canUseCloudTrailIam
+                    ? "Requires Startup or Agency plan"
+                    : undefined
+              }
             >
               CloudTrail Least-Privilege IAM{!canUseCloudTrailIam ? " (Startup+)" : ""}
             </button>
             <button
               type="button"
-              onClick={() => setShowReportModal(true)}
+              disabled={isDemoMode}
+              onClick={() => {
+                if (isDemoMode) {
+                  setToolbarError("Demo Mode is read-only. Connect a real AWS account to export audit reports.");
+                  return;
+                }
+                setShowReportModal(true);
+              }}
               className={styles.secondaryActionBtn}
-              title={!canExportAudit ? "Requires Startup or Agency plan" : undefined}
+              title={
+                isDemoMode
+                  ? "Disabled in read-only Demo Mode"
+                  : !canExportAudit
+                    ? "Requires Startup or Agency plan"
+                    : undefined
+              }
             >
               Export Audit Report{!canExportAudit ? " (Startup+)" : ""}
             </button>
@@ -806,9 +852,54 @@ export default function FindingsPanel({
         onRowClick={(f) => handleSelectFinding(f)}
         emptyState={
           findings.length === 0 ? (
-            <div className={styles.emptyState}>
-              No scan results yet. Connect an AWS account and run a scan to see findings here.
-            </div>
+            !hasAwsConnection ? (
+              <div className={styles.onboardingCard} role="region" aria-label="Get started with Tuff">
+                <span className={styles.onboardingEyebrow}>Zero-Custody AWS Onboarding</span>
+                <h3 className={styles.onboardingCardTitle}>
+                  Find cloud waste &amp; security exposure in minutes
+                </h3>
+                <p className={styles.onboardingCardDesc}>
+                  Connect a read-only cross-account IAM role (no static AWS keys stored) to audit 12
+                  AWS services, or explore a realistic sample account right away.
+                </p>
+                <div className={styles.onboardingCardActions}>
+                  {onConnectAws && (
+                    <button
+                      type="button"
+                      onClick={onConnectAws}
+                      className={styles.onboardingPrimaryBtn}
+                    >
+                      Connect AWS Account
+                    </button>
+                  )}
+                  {onExploreDemo && (
+                    <button
+                      type="button"
+                      onClick={onExploreDemo}
+                      className={styles.onboardingSecondaryBtn}
+                    >
+                      Explore Demo Account
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className={styles.emptyState}>
+                No scan results yet. Run a scan to inspect your connected AWS account, or{" "}
+                {onExploreDemo ? (
+                  <button
+                    type="button"
+                    onClick={onExploreDemo}
+                    className={styles.inlineLinkBtn}
+                  >
+                    explore the demo account
+                  </button>
+                ) : (
+                  "explore the demo account"
+                )}
+                .
+              </div>
+            )
           ) : (
             <div className={styles.emptyStateFiltered}>
               Nothing matches the current filter.
@@ -892,11 +983,14 @@ export default function FindingsPanel({
                       <button
                         type="button"
                         className={styles.approveBtn}
+                        disabled={isDemoMode}
                         onClick={() => requestApproval(f)}
                         title={
-                          isDestructive(f) && !canRunDestructive
-                            ? "Requires Startup or Agency plan"
-                            : `Tuff will ${actionSummary(f)}`
+                          isDemoMode
+                            ? "Demo Mode is read-only. Connect a real AWS account to run remediations."
+                            : isDestructive(f) && !canRunDestructive
+                              ? "Requires Startup or Agency plan"
+                              : `Tuff will ${actionSummary(f)}`
                         }
                       >
                         {approveButtonLabel(f)}
@@ -924,6 +1018,8 @@ export default function FindingsPanel({
                       <select
                         aria-label={`Choose another action for ${f.id}`}
                         className={styles.moreActionsSelect}
+                        disabled={isDemoMode}
+                        title={isDemoMode ? "Demo Mode is read-only." : undefined}
                         defaultValue=""
                         onChange={(e) => {
                           const val = e.target.value;
@@ -948,9 +1044,14 @@ export default function FindingsPanel({
                     <button
                       type="button"
                       className={styles.dismissBtn}
+                      disabled={isDemoMode}
                       onClick={() => onDismiss(f.uid, f)}
                       aria-label={`Dismiss finding for ${f.id}`}
-                      title="Dismiss this finding"
+                      title={
+                        isDemoMode
+                          ? "Demo Mode is read-only. Dismissals are not persisted."
+                          : "Dismiss this finding"
+                      }
                     >
                       ✕
                     </button>
@@ -988,6 +1089,16 @@ export default function FindingsPanel({
           </div>
 
           <div className={styles.detailContent}>
+            {isDemoMode && (
+              <div className={`${styles.insightBox} ${styles.insightBoxAccent}`} role="status">
+                <div className={styles.insightLabel}>Read-Only Demo Mode</div>
+                <p className={styles.insightText}>
+                  You are inspecting sample findings. Live remediation, GitHub Fix PRs, AI credit
+                  calls, and dismissal persistence are disabled until you connect a real AWS account.
+                </p>
+              </div>
+            )}
+
             {selectedFinding.requires_upgrade && (
               <div className={`${styles.insightBox} ${styles.insightBoxAccent}`}>
                 <div className={styles.insightLabel}>AI analysis not run</div>
@@ -1060,7 +1171,8 @@ export default function FindingsPanel({
                 <button
                   type="button"
                   onClick={handleHumanize}
-                  disabled={isHumanizing}
+                  disabled={isHumanizing || isDemoMode}
+                  title={isDemoMode ? "Disabled in read-only Demo Mode (0 AI credits used)" : undefined}
                   className={styles.explainBtn}
                 >
                   {isHumanizing ? "Explaining…" : "Explain simply"}
@@ -1141,7 +1253,10 @@ export default function FindingsPanel({
             <div className={styles.detailSection}>
               <button
                 type="button"
+                disabled={isDemoMode}
+                title={isDemoMode ? "Disabled in read-only Demo Mode" : undefined}
                 onClick={() => {
+                  if (isDemoMode) return;
                   if (!canUseGithubPr) {
                     onUpgradeClick?.();
                     return;
@@ -1155,7 +1270,15 @@ export default function FindingsPanel({
                 className={styles.prDrawerToggle}
               >
                 <span>Create GitHub Fix PR{!canUseGithubPr ? " (Startup+)" : ""}</span>
-                <span>{!canUseGithubPr ? "Upgrade ↗" : showPrDrawer ? "▲ Hide" : "▼ Open"}</span>
+                <span>
+                  {isDemoMode
+                    ? "Read-only in Demo"
+                    : !canUseGithubPr
+                      ? "Upgrade ↗"
+                      : showPrDrawer
+                        ? "▲ Hide"
+                        : "▼ Open"}
+                </span>
               </button>
 
               {showPrDrawer && canUseGithubPr && (
@@ -1297,16 +1420,26 @@ export default function FindingsPanel({
                       <button
                         type="button"
                         className={styles.detailDryRunBtn}
+                        disabled={isDemoMode}
                         onClick={() => onApprove(selectedFinding.uid, undefined, undefined, true)}
-                        title="Preview changes without modifying AWS resources"
+                        title={
+                          isDemoMode
+                            ? "Demo Mode is read-only. Connect a real AWS account to run dry-run checks."
+                            : "Preview changes without modifying AWS resources"
+                        }
                       >
                         Dry Run
                       </button>
                       <button
                         type="button"
                         className={styles.detailApproveBtn}
+                        disabled={isDemoMode}
                         onClick={() => requestApproval(selectedFinding)}
-                        title={`Tuff will ${actionSummary(selectedFinding)}`}
+                        title={
+                          isDemoMode
+                            ? "Demo Mode is read-only. Connect a real AWS account to run remediations."
+                            : `Tuff will ${actionSummary(selectedFinding)}`
+                        }
                       >
                         {selectedFinding.type.includes("Scaling")
                           ? `Resize (${selectedFinding.metrics?.suggested_type || "t3.micro"})`
@@ -1325,6 +1458,12 @@ export default function FindingsPanel({
                   <button
                     type="button"
                     className={styles.detailDismissBtn}
+                    disabled={isDemoMode}
+                    title={
+                      isDemoMode
+                        ? "Demo Mode is read-only. Dismissals are not persisted."
+                        : undefined
+                    }
                     onClick={() => onDismiss(selectedFinding.uid, selectedFinding)}
                   >
                     Dismiss
@@ -1473,6 +1612,7 @@ export default function FindingsPanel({
           onClose={() => setShowDriftDrawer(false)}
           driftSummary={driftSummary}
           onItemSnoozed={onDriftItemSnoozed}
+          isDemoMode={isDemoMode}
         />
       )}
 

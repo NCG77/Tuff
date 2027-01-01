@@ -40,6 +40,7 @@ interface AlertsPanelProps {
   onRemoveAlert: (alertId: string) => void;
   entitlements?: TierEntitlements | null;
   onUpgradeClick?: () => void;
+  isDemoMode?: boolean;
 }
 
 function maskWebhookUrl(url: string): string {
@@ -59,6 +60,7 @@ export default function AlertsPanel({
   onRemoveAlert,
   entitlements,
   onUpgradeClick,
+  isDemoMode = false,
 }: AlertsPanelProps) {
   const { user } = useAuth();
   const digestErrorId = useId();
@@ -261,6 +263,10 @@ export default function AlertsPanel({
   };
 
   const handleSendDigestNow = async () => {
+    if (isDemoMode) {
+      setDigestError("Demo Mode is read-only. Connect a real AWS account to send digests.");
+      return;
+    }
     if (!user) return;
     setSendingDigest(true);
     setDigestError(null);
@@ -303,6 +309,10 @@ export default function AlertsPanel({
 
   const handleCreateSchedule = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isDemoMode) {
+      setScheduleError("Demo Mode is read-only. Connect a real AWS account to create scan schedules.");
+      return;
+    }
     if (!user || schedulesLocked) return;
     if (scheduleRegions.length === 0) {
       setScheduleError("Select at least one AWS region.");
@@ -345,6 +355,10 @@ export default function AlertsPanel({
   };
 
   const handleDeleteSchedule = async (scheduleId: string | number) => {
+    if (isDemoMode) {
+      setScheduleError("Demo Mode is read-only. Connect a real AWS account to modify scan schedules.");
+      return;
+    }
     if (!user) return;
     const prev = schedules;
     setSchedules((curr) => curr.filter((s) => s.id !== scheduleId));
@@ -368,6 +382,10 @@ export default function AlertsPanel({
   };
 
   const handleCreateAlert = () => {
+    if (isDemoMode) {
+      setFormError("Demo Mode is read-only. Connect a real AWS account to create alert rules.");
+      return;
+    }
     if (!Number.isFinite(newAlert.threshold)) {
       setFormError("Enter a numeric threshold value.");
       return;
@@ -397,6 +415,13 @@ export default function AlertsPanel({
 
   return (
     <>
+      {isDemoMode && (
+        <div className={`${styles.largeCard} ${styles.demoReadOnlyCard}`} role="status">
+          <strong>Demo Mode (Read-Only):</strong> Sample alert rules and triggered alerts are shown
+          for preview. Creating, removing, or dispatching alerts and schedules is disabled until you
+          connect a real AWS account.
+        </div>
+      )}
       <div className={`${styles.largeCard} ${styles.digestCard}`}>
         <div className={styles.cardHeader}>
           <div>
@@ -699,6 +724,8 @@ export default function AlertsPanel({
           {!alertsLocked && (
             <button
               type="button"
+              disabled={isDemoMode}
+              title={isDemoMode ? "Demo Mode is read-only." : undefined}
               className={styles.addAlertBtn}
               onClick={() => setShowAlertForm(!showAlertForm)}
             >
@@ -889,6 +916,8 @@ export default function AlertsPanel({
                   <button
                     type="button"
                     className={styles.removeAlertBtn}
+                    disabled={isDemoMode}
+                    title={isDemoMode ? "Demo Mode is read-only." : undefined}
                     onClick={() => onRemoveAlert(config.id)}
                     aria-label={`Remove ${config.resourceType} ${config.metric} alert`}
                   >

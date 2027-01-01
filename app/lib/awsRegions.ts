@@ -1,0 +1,57 @@
+export interface AwsRegionOption {
+  value: string;
+  label: string;
+  optIn?: boolean;
+}
+
+export const ALL_REGIONS_OPTION: AwsRegionOption = {
+  value: "all",
+  label: "All Regions",
+};
+
+/**
+ * Standard commercial AWS regions enabled by default for all AWS accounts.
+ */
+export const STANDARD_COMMERCIAL_AWS_REGIONS: readonly AwsRegionOption[] = [
+  { value: "us-east-1", label: "US East (N. Virginia) — us-east-1" },
+  { value: "us-east-2", label: "US East (Ohio) — us-east-2" },
+  { value: "us-west-1", label: "US West (N. California) — us-west-1" },
+  { value: "us-west-2", label: "US West (Oregon) — us-west-2" },
+  { value: "ca-central-1", label: "Canada (Central) — ca-central-1" },
+  { value: "eu-west-1", label: "Europe (Ireland) — eu-west-1" },
+  { value: "eu-west-2", label: "Europe (London) — eu-west-2" },
+  { value: "eu-west-3", label: "Europe (Paris) — eu-west-3" },
+  { value: "eu-central-1", label: "Europe (Frankfurt) — eu-central-1" },
+  { value: "eu-north-1", label: "Europe (Stockholm) — eu-north-1" },
+  { value: "ap-northeast-1", label: "Asia Pacific (Tokyo) — ap-northeast-1" },
+  { value: "ap-northeast-2", label: "Asia Pacific (Seoul) — ap-northeast-2" },
+  { value: "ap-northeast-3", label: "Asia Pacific (Osaka) — ap-northeast-3" },
+  { value: "ap-southeast-1", label: "Asia Pacific (Singapore) — ap-southeast-1" },
+  { value: "ap-southeast-2", label: "Asia Pacific (Sydney) — ap-southeast-2" },
+  { value: "ap-south-1", label: "Asia Pacific (Mumbai) — ap-south-1" },
+  { value: "sa-east-1", label: "South America (São Paulo) — sa-east-1" },
+];
+
+/**
+ * Opt-in commercial AWS regions that require explicit enablement in AWS Account Settings.
+ */
+export const OPT_IN_COMMERCIAL_AWS_REGIONS: readonly AwsRegionOption[] = [
+  { value: "af-south-1", label: "Africa (Cape Town) — af-south-1 (Opt-in)", optIn: true },
+  { value: "ap-east-1", label: "Asia Pacific (Hong Kong) — ap-east-1 (Opt-in)", optIn: true },
+  { value: "ap-south-2", label: "Asia Pacific (Hyderabad) — ap-south-2 (Opt-in)", optIn: true },
+  { value: "ap-southeast-3", label: "Asia Pacific (Jakarta) — ap-southeast-3 (Opt-in)", optIn: true },
+  { value: "ap-southeast-4", label: "Asia Pacific (Melbourne) — ap-southeast-4 (Opt-in)", optIn: true },
+  { value: "ca-west-1", label: "Canada West (Calgary) — ca-west-1 (Opt-in)", optIn: true },
+  { value: "eu-central-2", label: "Europe (Zurich) — eu-central-2 (Opt-in)", optIn: true },
+  { value: "eu-south-1", label: "Europe (Milan) — eu-south-1 (Opt-in)", optIn: true },
+  { value: "eu-south-2", label: "Europe (Spain) — eu-south-2 (Opt-in)", optIn: true },
+  { value: "il-central-1", label: "Israel (Tel Aviv) — il-central-1 (Opt-in)", optIn: true },
+  { value: "me-central-1", label: "Middle East (UAE) — me-central-1 (Opt-in)", optIn: true },
+  { value: "me-south-1", label: "Middle East (Bahrain) — me-south-1 (Opt-in)", optIn: true },
+  { value: "mx-central-1", label: "Mexico (Central) — mx-central-1 (Opt-in)", optIn: true },
+];
+
+export const ALL_COMMERCIAL_AWS_REGIONS: readonly AwsRegionOption[] = [
+  ...STANDARD_COMMERCIAL_AWS_REGIONS,
+  ...OPT_IN_COMMERCIAL_AWS_REGIONS,
+];

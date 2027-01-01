@@ -3004,6 +3004,314 @@
   box-shadow: var(--shadow-md);
 }
 
+/* Guided Onboarding Empty State Card */
+.onboardingCard {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+  padding: 40px 28px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-elevated);
+  box-shadow: var(--shadow-sm);
+}
+
+.onboardingEyebrow {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 9999px;
+  background: var(--bg-subtle-strong);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.onboardingCardTitle {
+  margin: 0;
+  font-family: "Jost", sans-serif;
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.3;
+}
+
+.onboardingCardDesc {
+  margin: 0;
+  max-width: 540px;
+  font-size: 14px;
+  color: var(--text-secondary);
+  line-height: 1.6;
+}
+
+.onboardingCardActions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.onboardingPrimaryBtn {
+  min-height: 44px;
+  padding: 10px 22px;
+  border-radius: 8px;
+  border: none;
+  background: var(--accent-gradient);
+  color: var(--accent-contrast);
+  font-family: "Jost", sans-serif;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  cursor: pointer;
+  box-shadow: var(--shadow-sm);
+  transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+
+.onboardingPrimaryBtn:hover {
+  background: var(--accent-gradient-hover);
+  transform: translateY(-1px);
+  box-shadow: var(--shadow-md);
+}
+
+.onboardingSecondaryBtn {
+  min-height: 44px;
+  padding: 10px 20px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: "Jost", sans-serif;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.onboardingSecondaryBtn:hover {
+  background: var(--bg-surface-hover);
+  border-color: var(--accent);
+}
+
+.inlineLinkBtn {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--accent);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+/* Demo Mode Banner & Read-Only Indicators */
+.demoBanner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 18px;
+  border-radius: 10px;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--accent);
+  box-shadow: var(--shadow-sm);
+}
+
+.demoBannerCopy {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  flex: 1 1 280px;
+}
+
+.demoBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 9999px;
+  background: var(--accent-gradient);
+  color: var(--accent-contrast);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.demoBannerText {
+  font-size: 13.5px;
+  color: var(--text-primary);
+  line-height: 1.45;
+}
+
+.demoBannerActions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.demoConnectBtn {
+  min-height: 36px;
+  padding: 7px 14px;
+  border-radius: 6px;
+  border: none;
+  background: var(--accent-gradient);
+  color: var(--accent-contrast);
+  font-family: "Jost", sans-serif;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.demoConnectBtn:hover {
+  background: var(--accent-gradient-hover);
+}
+
+.demoExitBtn {
+  min-height: 36px;
+  padding: 7px 14px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: "Jost", sans-serif;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.demoExitBtn:hover {
+  background: var(--bg-surface-hover);
+}
+
+.demoDismissBtn {
+  background: none;
+  border: none;
+  cursor: pointer;
+  color: var(--text-muted);
+  font-size: 15px;
+  padding: 6px 8px;
+  border-radius: 6px;
+}
+
+.demoDismissBtn:hover {
+  color: var(--text-primary);
+  background: var(--bg-subtle);
+}
+
+.demoBannerPill {
+  min-height: 34px;
+  padding: 6px 12px;
+  border-radius: 9999px;
+  border: 1px solid var(--accent);
+  background: var(--bg-surface-elevated);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.demoReadOnlyCard {
+  font-size: 13.5px;
+  color: var(--text-primary);
+  border-color: var(--accent);
+  line-height: 1.5;
+}
+
+/* Decoupled AWS Verification Controls */
+.awsFormActions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+}
+
+.awsVerifyBtn {
+  background: var(--info);
+  color: var(--info-contrast);
+  padding: 12px 16px;
+  min-height: 44px;
+  border: none;
+  border-radius: 6px;
+  cursor: pointer;
+  text-transform: uppercase;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  font-size: 12px;
+  transition: opacity 0.2s ease;
+}
+
+.awsVerifyBtn:disabled {
+  background: var(--bg-subtle-strong);
+  color: var(--text-muted);
+  cursor: not-allowed;
+}
+
+.verifyStatusCard {
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--success-bg);
+  border: 1px solid var(--success-border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.verifyStatusHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.verifyStatusTitle {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--success);
+}
+
+.verifyChecksRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.verifyCheckBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  background: var(--bg-surface);
+  border: 1px solid var(--success-border);
+  color: var(--success);
+  font-size: 11px;
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.verifyStatusDesc {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
 /* Mobile-only navigation controls (hidden on desktop > 768px) */
 .mobileMenuBtn,
 .sidebarCloseBtn,

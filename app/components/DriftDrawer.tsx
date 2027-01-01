@@ -17,6 +17,7 @@ interface DriftDrawerProps {
     reason?: string;
     expiresAt: string;
   }) => void;
+  isDemoMode?: boolean;
 }
 
 type SnoozeDuration = "7d" | "30d" | "90d";
@@ -55,6 +56,7 @@ export default function DriftDrawer({
   onClose,
   driftSummary,
   onItemSnoozed,
+  isDemoMode = false,
 }: DriftDrawerProps) {
   const { user } = useAuth();
   const [duration, setDuration] = useState<SnoozeDuration>("30d");
@@ -83,6 +85,10 @@ export default function DriftDrawer({
     key: string,
     mode: "Snoozed" | "Dismissed",
   ) => {
+    if (isDemoMode) {
+      setError("Demo Mode is read-only. Connect a real AWS account to snooze or dismiss drift items.");
+      return;
+    }
     if (!user) {
       setError("Your session expired. Please sign in again.");
       return;
@@ -185,6 +191,8 @@ export default function DriftDrawer({
                     ) : (
                       <button
                         type="button"
+                        disabled={isDemoMode}
+                        title={isDemoMode ? "Demo Mode is read-only." : undefined}
                         onClick={() => {
                           setActiveKey(isEditing ? null : key);
                           setError(null);

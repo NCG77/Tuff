@@ -2625,6 +2625,7 @@ def save_aws_connection(
             conn.is_default = True
             conn.updated_at = utcnow()
 
+        verification = None
         if request.verify:
             try:
                 engine = AWSEngine(
@@ -2632,7 +2633,7 @@ def save_aws_connection(
                     role_arn=role_arn,
                     external_id=conn.external_id,
                 )
-                engine.client("sts").get_caller_identity()
+                identity = engine.client("sts").get_caller_identity()
             except (NoCredentialsError, PartialCredentialsError) as exc:
                 _safe_rollback(db)
                 raise HTTPException(503, "The Tuff backend needs an AWS identity to assume this role.") from exc
@@ -2643,6 +2644,48 @@ def save_aws_connection(
                     status_code=400,
                     detail=_humanize_aws_error(exc, action="verify"),
                 )
+
+            try:
+                engine.client("ec2").describe_regions(AllRegions=False)
+            except (NoCredentialsError, PartialCredentialsError) as exc:
+                _safe_rollback(db)
+                raise HTTPException(503, "The Tuff backend needs an AWS identity to assume this role.") from exc
+            except Exception as exc:
+                logger.warning(
+                    "IAM role assumed but read-only EC2 probe failed for %s: %s",
+                    uid,
+                    _redact_secrets_in_text(str(exc)),
+                )
+                _safe_rollback(db)
+                code = _aws_error_code(exc)
+                lowered = str(exc).lower()
+                if (
+                    code in {"AccessDenied", "AccessDeniedException", "UnauthorizedOperation"}
+                    or "accessdenied" in lowered
+                    or "unauthorizedoperation" in lowered
+                    or "not authorized to perform" in lowered
+                ):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            "Tuff assumed the IAM role, but it is missing required read-only permissions "
+                            "(ec2:DescribeRegions). Attach the TuffReadOnlyAuditPolicy from the "
+                            "CloudFormation or Terraform template and try verifying again."
+                        ),
+                    )
+                raise HTTPException(
+                    status_code=400,
+                    detail=_humanize_aws_error(exc, action="verify"),
+                )
+
+            verification = {
+                "verified": True,
+                "account_id": identity.get("Account") if isinstance(identity, dict) else None,
+                "checks": [
+                    {"name": "sts:GetCallerIdentity", "status": "passed"},
+                    {"name": "ec2:DescribeRegions", "status": "passed"},
+                ],
+            }
 
         if is_new:
             db.add(conn)
@@ -2655,10 +2698,13 @@ def save_aws_connection(
 
         db.commit()
         db.refresh(conn)
-        return JSONResponse(content={
+        payload = {
             "status": "success",
             "connection": _serialize_aws_connection(conn),
-        })
+        }
+        if verification is not None:
+            payload["verification"] = verification
+        return JSONResponse(content=payload)
     except HTTPException:
         raise
     except Exception as exc:

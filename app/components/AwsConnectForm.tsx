@@ -26,6 +26,11 @@ import {
   validateRoleArn,
 } from "@/app/lib/credentials";
 import { formatCurrency } from "@/app/lib/format";
+import {
+  ALL_REGIONS_OPTION,
+  OPT_IN_COMMERCIAL_AWS_REGIONS,
+  STANDARD_COMMERCIAL_AWS_REGIONS,
+} from "@/app/lib/awsRegions";
 import type {
   AwsConnectionItem,
   AwsOnboardingData,
@@ -49,20 +54,16 @@ interface AwsConnectFormProps {
   onToggleUseAi?: (next: boolean) => void;
 }
 
-const REGIONS = [
-  { value: "all", label: "All Regions (slower)" },
-  { value: "us-east-1", label: "US East (N. Virginia)" },
-  { value: "us-east-2", label: "US East (Ohio)" },
-  { value: "us-west-2", label: "US West (Oregon)" },
-  { value: "eu-west-1", label: "Europe (Ireland)" },
-  { value: "eu-central-1", label: "Europe (Frankfurt)" },
-  { value: "ap-southeast-1", label: "Asia Pacific (Singapore)" },
-  { value: "ap-south-1", label: "Asia Pacific (Mumbai)" },
-];
-
 // A full multi-region scan legitimately takes a while; only warn once it is
 // clearly longer than normal.
 const SLOW_SCAN_NOTICE_MS = 90_000;
+
+interface RoleVerificationState {
+  roleArn: string;
+  region: string;
+  accountId?: string | null;
+  checks: Array<{ name: string; status: string }>;
+}
 
 export default function AwsConnectForm({
   onScanComplete,
@@ -110,6 +111,8 @@ export default function AwsConnectForm({
   );
 
   const [scanning, setScanning] = useState(false);
+  const [verifying, setVerifying] = useState(false);
+  const [verifiedConnection, setVerifiedConnection] = useState<RoleVerificationState | null>(null);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
   const [copiedField, setCopiedField] = useState<string | null>(null);
@@ -315,8 +318,140 @@ export default function AwsConnectForm({
     onScanComplete(findings, meta);
   };
 
-  const runRoleScan = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const verifyAndSaveRoleRequest = async (
+    trimmedArn: string,
+    trimmedAlias: string,
+    targetRegion: string,
+    signal: AbortSignal,
+  ): Promise<{ headers: Record<string, string>; verification: RoleVerificationState } | null> => {
+    if (!user) {
+      setError("Please sign in again before connecting an AWS account.");
+      return null;
+    }
+
+    const token = await user.getIdToken();
+    const headers = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    };
+
+    const connRes = await fetch(api.endpoints.awsConnection, {
+      method: "POST",
+      signal,
+      headers,
+      body: JSON.stringify({
+        role_arn: trimmedArn,
+        region: targetRegion,
+        account_alias: trimmedAlias || undefined,
+        verify: true,
+      }),
+    });
+
+    if (!connRes.ok) {
+      const bodyText = await connRes.text();
+      const detail = parseErrorDetail(bodyText);
+      if (isTuffAccountLimitReached(connRes.status, detail)) {
+        setError(
+          extractSafeErrorMessageFromBody(
+            connRes.status,
+            bodyText,
+            "You've reached the AWS account limit for your current plan. Upgrade to connect more accounts.",
+          ),
+        );
+        onTokenLimit?.();
+        return null;
+      }
+      setError(
+        extractSafeErrorMessageFromBody(
+          connRes.status,
+          bodyText,
+          "We couldn't save your AWS connection right now. Please check your details and try again.",
+        ),
+      );
+      return null;
+    }
+
+    const connJson = (await connRes.json().catch(() => null)) as {
+      verification?: {
+        account_id?: string | null;
+        checks?: Array<{ name: string; status: string }>;
+      };
+    } | null;
+
+    saveAwsConnection(user.uid, {
+      roleArn: trimmedArn,
+      region: targetRegion,
+      accountAlias: trimmedAlias || undefined,
+    });
+    setPreferredRegion(targetRegion);
+    setHasStoredConnection(true);
+    onConnectionChange?.();
+    void fetchOnboarding();
+
+    const verification: RoleVerificationState = {
+      roleArn: trimmedArn,
+      region: targetRegion,
+      accountId: connJson?.verification?.account_id ?? null,
+      checks:
+        Array.isArray(connJson?.verification?.checks) && connJson.verification.checks.length > 0
+          ? connJson.verification.checks
+          : [
+              { name: "sts:GetCallerIdentity", status: "passed" },
+              { name: "ec2:DescribeRegions", status: "passed" },
+            ],
+    };
+    setVerifiedConnection(verification);
+    return { headers, verification };
+  };
+
+  const handleVerifyAndSaveRole = async () => {
+    if (!user) {
+      setError("Please sign in again before connecting an AWS account.");
+      return;
+    }
+
+    const roleError = validateRoleArn(roleArn);
+    if (roleError) {
+      setError(roleError);
+      return;
+    }
+
+    const trimmedArn = roleArn.trim();
+    const trimmedAlias = accountAlias.trim();
+
+    setVerifying(true);
+    setError("");
+    setSuccess("");
+    setVerifiedConnection(null);
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    try {
+      const result = await verifyAndSaveRoleRequest(
+        trimmedArn,
+        trimmedAlias,
+        region,
+        controller.signal,
+      );
+      if (result) {
+        setSuccess(
+          "IAM role verified and saved. STS assumption and read-only access succeeded — run your first scan when ready.",
+        );
+        announce("IAM role verified and saved.");
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      devLog("AWS role verification failed", err);
+      setError(networkErrorMessage());
+    } finally {
+      setVerifying(false);
+      abortRef.current = null;
+    }
+  };
+
+  const runRoleScan = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     if (!user) {
       setError("Please sign in again before connecting an AWS account.");
       return;
@@ -331,6 +466,8 @@ export default function AwsConnectForm({
     const trimmedArn = roleArn.trim();
     const trimmedAlias = accountAlias.trim();
     const useAi = !zeroAiMode;
+    const isAlreadyVerified =
+      verifiedConnection?.roleArn === trimmedArn && verifiedConnection?.region === region;
 
     setShowSlowNotice(false);
     setScanning(true);
@@ -341,57 +478,23 @@ export default function AwsConnectForm({
     abortRef.current = controller;
 
     try {
-      const token = await user.getIdToken();
-      const headers = {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      };
-
-      const connRes = await fetch(api.endpoints.awsConnection, {
-        method: "POST",
-        signal: controller.signal,
-        headers,
-        body: JSON.stringify({
-          role_arn: trimmedArn,
+      let headers: Record<string, string>;
+      if (isAlreadyVerified) {
+        const token = await user.getIdToken();
+        headers = {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        };
+      } else {
+        const verified = await verifyAndSaveRoleRequest(
+          trimmedArn,
+          trimmedAlias,
           region,
-          account_alias: trimmedAlias || undefined,
-          verify: true,
-        }),
-      });
-
-      if (!connRes.ok) {
-        const bodyText = await connRes.text();
-        const detail = parseErrorDetail(bodyText);
-        if (isTuffAccountLimitReached(connRes.status, detail)) {
-          setError(
-            extractSafeErrorMessageFromBody(
-              connRes.status,
-              bodyText,
-              "You've reached the AWS account limit for your current plan. Upgrade to connect more accounts.",
-            ),
-          );
-          onTokenLimit?.();
-          return;
-        }
-        setError(
-          extractSafeErrorMessageFromBody(
-            connRes.status,
-            bodyText,
-            "We couldn't save your AWS connection right now. Please check your details and try again.",
-          ),
+          controller.signal,
         );
-        return;
+        if (!verified) return;
+        headers = verified.headers;
       }
-
-      saveAwsConnection(user.uid, {
-        roleArn: trimmedArn,
-        region,
-        accountAlias: trimmedAlias || undefined,
-      });
-      setPreferredRegion(region);
-      setHasStoredConnection(true);
-      onConnectionChange?.();
-      void fetchOnboarding();
 
       const analyzeRes = await fetch(api.endpoints.analyze, {
         method: "POST",
@@ -653,9 +756,11 @@ export default function AwsConnectForm({
     }
   };
 
-  const canRoleScan = !scanning && roleArn.trim().length > 0;
+  const canRoleAction = !scanning && !verifying && roleArn.trim().length > 0;
+  const isCurrentRoleVerified =
+    verifiedConnection?.roleArn === roleArn.trim() && verifiedConnection?.region === region;
   const canDevScan =
-    !scanning && devAccessKey.trim().length > 0 && devSecretKey.trim().length > 0;
+    !scanning && !verifying && devAccessKey.trim().length > 0 && devSecretKey.trim().length > 0;
 
   return (
     <div className={styles.awsCard}>
@@ -940,39 +1045,50 @@ export default function AwsConnectForm({
                 id: "cfn",
                 label: "CloudFormation YAML",
                 panel: (
-                  <div className={styles.onboardingLinksRow}>
-                    {onboarding?.quick_create_url ? (
-                      <a
-                        href={onboarding.quick_create_url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className={styles.cfLinkBtn}
-                      >
-                        Launch CloudFormation Stack ↗
-                      </a>
-                    ) : (
+                  <div style={{ marginTop: "0.75rem" }}>
+                    <div className={styles.onboardingLinksRow}>
+                      {onboarding?.quick_create_url ? (
+                        <a
+                          href={onboarding.quick_create_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className={styles.cfLinkBtn}
+                        >
+                          Launch CloudFormation Stack ↗
+                        </a>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void handleReloadOnboarding()}
+                          disabled={loadingOnboarding}
+                          className={styles.copyChipBtn}
+                        >
+                          {loadingOnboarding ? "Loading…" : "Reload Onboarding Stack"}
+                        </button>
+                      )}
+
                       <button
                         type="button"
-                        onClick={() => void handleReloadOnboarding()}
-                        disabled={loadingOnboarding}
-                        className={styles.copyChipBtn}
+                        disabled={!onboarding?.cloudformation_template}
+                        onClick={() =>
+                          handleCopy("cf_yaml", onboarding?.cloudformation_template || "")
+                        }
+                        className={styles.awsPolicyBtn}
                       >
-                        {loadingOnboarding ? "Loading…" : "Reload Onboarding Stack"}
+                        {copiedField === "cf_yaml"
+                          ? "CloudFormation YAML Copied ✓"
+                          : "Copy CloudFormation YAML"}
                       </button>
+                    </div>
+                    {onboarding?.cloudformation_template && (
+                      <pre
+                        aria-label="CloudFormation YAML template preview"
+                        className={styles.codePre}
+                        style={{ maxHeight: "260px", overflowY: "auto", marginTop: "0.75rem" }}
+                      >
+                        {onboarding.cloudformation_template}
+                      </pre>
                     )}
-
-                    <button
-                      type="button"
-                      disabled={!onboarding?.cloudformation_template}
-                      onClick={() =>
-                        handleCopy("cf_yaml", onboarding?.cloudformation_template || "")
-                      }
-                      className={styles.awsPolicyBtn}
-                    >
-                      {copiedField === "cf_yaml"
-                        ? "CloudFormation YAML Copied ✓"
-                        : "Copy CloudFormation YAML"}
-                    </button>
                   </div>
                 ),
               },
@@ -1057,9 +1173,12 @@ export default function AwsConnectForm({
               type="text"
               autoComplete="off"
               spellCheck={false}
-              placeholder="arn:aws:iam::123456789012:role/TuffAuditRole"
+              placeholder="arn:aws:iam::123456789012:role/TuffReadOnlyAuditRole"
               value={roleArn}
-              onChange={(e) => setRoleArn(e.target.value)}
+              onChange={(e) => {
+                setRoleArn(e.target.value);
+                setVerifiedConnection(null);
+              }}
               required
               className={styles.awsInput}
             />
@@ -1092,14 +1211,25 @@ export default function AwsConnectForm({
               onChange={(e) => {
                 setRegion(e.target.value);
                 setPreferredRegion(e.target.value);
+                setVerifiedConnection(null);
               }}
               className={styles.awsInput}
             >
-              {REGIONS.map((r) => (
-                <option key={r.value} value={r.value}>
-                  {r.label}
-                </option>
-              ))}
+              <option value={ALL_REGIONS_OPTION.value}>All Regions (slower)</option>
+              <optgroup label="Standard Commercial Regions">
+                {STANDARD_COMMERCIAL_AWS_REGIONS.map((r) => (
+                  <option key={r.value} value={r.value}>
+                    {r.label}
+                  </option>
+                ))}
+              </optgroup>
+              <optgroup label="Opt-in Regions (enable in AWS Account Settings)">
+                {OPT_IN_COMMERCIAL_AWS_REGIONS.map((r) => (
+                  <option key={r.value} value={r.value}>
+                    {r.label}
+                  </option>
+                ))}
+              </optgroup>
             </select>
           </div>
         </div>
@@ -1117,13 +1247,49 @@ export default function AwsConnectForm({
           </span>
         </label>
 
-        <button
-          type="submit"
-          disabled={!canRoleScan}
-          className={styles.awsSubmitBtn}
-        >
-          {scanning ? "SCANNING..." : "Save Role & Run Scan →"}
-        </button>
+        {isCurrentRoleVerified && verifiedConnection && (
+          <div className={styles.verifyStatusCard} role="status" aria-live="polite">
+            <div className={styles.verifyStatusHeader}>
+              <span className={styles.verifyStatusTitle}>
+                ✓ Role Verified &amp; Saved
+                {verifiedConnection.accountId ? ` (Account ${verifiedConnection.accountId})` : ""}
+              </span>
+              <div className={styles.verifyChecksRow}>
+                {verifiedConnection.checks.map((check) => (
+                  <span key={check.name} className={styles.verifyCheckBadge}>
+                    ✓ {check.name}
+                  </span>
+                ))}
+              </div>
+            </div>
+            <p className={styles.verifyStatusDesc}>
+              Permissions confirmed without launching a scan. Start your scan whenever you&apos;re
+              ready.
+            </p>
+          </div>
+        )}
+
+        <div className={styles.awsFormActions}>
+          <button
+            type="button"
+            disabled={!canRoleAction}
+            onClick={() => void handleVerifyAndSaveRole()}
+            className={styles.awsVerifyBtn}
+          >
+            {verifying ? "VERIFYING..." : "Verify & Save Role"}
+          </button>
+          <button
+            type="submit"
+            disabled={!canRoleAction}
+            className={styles.awsSubmitBtn}
+          >
+            {scanning
+              ? "SCANNING..."
+              : isCurrentRoleVerified
+                ? "Run First Scan →"
+                : "Save Role & Run Scan →"}
+          </button>
+        </div>
 
         {hasStoredConnection && (
           <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}>

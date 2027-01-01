@@ -2,6 +2,11 @@ import { useEffect, useRef, useState } from "react";
 import { useLiveAnnouncer } from "@/app/context/LiveAnnouncerContext";
 import styles from "@/app/src/(auth)/main_page/page.module.css";
 import { getPreferredRegion, setPreferredRegion } from "@/app/lib/credentials";
+import {
+  ALL_REGIONS_OPTION,
+  OPT_IN_COMMERCIAL_AWS_REGIONS,
+  STANDARD_COMMERCIAL_AWS_REGIONS,
+} from "@/app/lib/awsRegions";
 
 interface ResourceScannerProps {
   scanningResource: string | null;
@@ -95,14 +100,21 @@ export default function ResourceScanner({
           disabled={scanningResource !== null}
           className={styles.regionSelect}
         >
-          <option value="all">All Regions</option>
-          <option value="us-east-1">US East (N. Virginia)</option>
-          <option value="us-east-2">US East (Ohio)</option>
-          <option value="us-west-2">US West (Oregon)</option>
-          <option value="eu-west-1">Europe (Ireland)</option>
-          <option value="eu-central-1">Europe (Frankfurt)</option>
-          <option value="ap-southeast-1">Asia Pacific (Singapore)</option>
-          <option value="ap-south-1">Asia Pacific (Mumbai)</option>
+          <option value={ALL_REGIONS_OPTION.value}>{ALL_REGIONS_OPTION.label}</option>
+          <optgroup label="Standard Commercial Regions">
+            {STANDARD_COMMERCIAL_AWS_REGIONS.map((r) => (
+              <option key={r.value} value={r.value}>
+                {r.label}
+              </option>
+            ))}
+          </optgroup>
+          <optgroup label="Opt-in Regions (enable in AWS Account Settings)">
+            {OPT_IN_COMMERCIAL_AWS_REGIONS.map((r) => (
+              <option key={r.value} value={r.value}>
+                {r.label}
+              </option>
+            ))}
+          </optgroup>
         </select>
       </div>
       <div className={styles.resourceCardsGrid}>
