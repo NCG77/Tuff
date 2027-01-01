@@ -1,9 +1,17 @@
 'use client';
 
-import React, { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Check, Globe, IndianRupee, ShieldCheck, Sparkles, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api, devError, extractErrorMessage, extractSafeErrorMessageFromBody, networkErrorMessage, parseErrorDetail } from '../lib/config';
+import {
+  PRICING_TIERS,
+  useDefaultCurrency,
+  type BillingCycle,
+  type Currency,
+  type PaidTierId,
+  type TierId,
+} from '../lib/pricing';
 import AccessibleDialog from './AccessibleDialog';
 
 interface PricingModalProps {
@@ -11,11 +19,6 @@ interface PricingModalProps {
   onClose: () => void;
   onSuccess: (credits: number, tier: string) => void;
 }
-
-type BillingCycle = 'monthly' | 'yearly';
-type Currency = 'USD' | 'INR';
-type TierId = 'free' | 'indie' | 'startup' | 'agency';
-type PaidTierId = Exclude<TierId, 'free'>;
 
 interface RazorpayPaymentResponse {
   razorpay_subscription_id: string;
@@ -70,19 +73,6 @@ interface BillingInfo {
   currency: Currency;
 }
 
-interface TierConfig {
-  id: TierId;
-  name: string;
-  tagline: string;
-  recommended?: boolean;
-  prices: {
-    USD: Record<BillingCycle, string>;
-    INR: Record<BillingCycle, string>;
-  };
-  features: string[];
-  ctaLabel: string;
-}
-
 declare global {
   interface Window {
     Razorpay: new (options: RazorpayCheckoutOptions) => { open: () => void };
@@ -97,21 +87,6 @@ const TIER_RANK: Record<TierId, number> = {
   startup: 2,
   agency: 3,
 };
-
-const NOOP_SUBSCRIBE = () => () => {};
-
-function detectDefaultCurrency(): Currency {
-  try {
-    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    if (tz === 'Asia/Kolkata' || tz === 'Asia/Calcutta') return 'INR';
-    if (typeof navigator !== 'undefined' && /^en-IN\b|\bIN\b/i.test(navigator.language)) {
-      return 'INR';
-    }
-  } catch {
-    // Fall back to USD when Intl APIs are unavailable.
-  }
-  return 'USD';
-}
 
 function isSafePayPalApprovalUrl(rawUrl: string | undefined): URL | null {
   if (!rawUrl) return null;
@@ -130,80 +105,6 @@ function isSafePayPalApprovalUrl(rawUrl: string | undefined): URL | null {
     return null;
   }
 }
-
-const TIERS: TierConfig[] = [
-  {
-    id: 'free',
-    name: 'Free / Local MCP',
-    tagline: 'Solo builders & local IDE audits',
-    prices: {
-      USD: { monthly: '$0', yearly: '$0' },
-      INR: { monthly: '₹0', yearly: '₹0' },
-    },
-    features: [
-      '1 AWS account',
-      '15 AI explanations / mo',
-      'No-AI scans & dry-run diffs',
-      '13+ checks across 12+ AWS services',
-      'Local tuff-mcp (from repo; PyPI soon)',
-    ],
-    ctaLabel: 'Continue on Free',
-  },
-  {
-    id: 'indie',
-    name: 'Indie / Builder',
-    tagline: 'Automated savings for solo founders',
-    recommended: true,
-    prices: {
-      USD: { monthly: '$19', yearly: '$190' },
-      INR: { monthly: '₹999', yearly: '₹9,999' },
-    },
-    features: [
-      '3 AWS accounts',
-      '10,000 AI explanations / mo',
-      'Drift history & waste alerts',
-      'Scheduled scans',
-      'Slack, Discord & Email digests',
-      'Non-destructive live remediation',
-    ],
-    ctaLabel: 'Choose Indie',
-  },
-  {
-    id: 'startup',
-    name: 'Startup / Team',
-    tagline: 'Collaboration, PRs & IAM hardening',
-    prices: {
-      USD: { monthly: '$49', yearly: '$490' },
-      INR: { monthly: '₹2,999', yearly: '₹29,999' },
-    },
-    features: [
-      '10 AWS accounts',
-      '50,000 AI explanations / mo',
-      'Confirmed destructive remediation',
-      'GitHub PR proposals',
-      'CloudTrail least-privilege IAM',
-      'Standard audit reports',
-    ],
-    ctaLabel: 'Choose Startup',
-  },
-  {
-    id: 'agency',
-    name: 'Agency / Consultant',
-    tagline: 'Multi-client FinOps & white-label audits',
-    prices: {
-      USD: { monthly: '$129', yearly: '$1,290' },
-      INR: { monthly: '₹7,999', yearly: '₹79,999' },
-    },
-    features: [
-      '25 AWS accounts',
-      '200,000 AI explanations / mo',
-      'White-label branding & logo reports',
-      'All-accounts portfolio rollup',
-      'Everything in Startup / Team',
-    ],
-    ctaLabel: 'Choose Agency',
-  },
-];
 
 function loadScript(src: string): Promise<boolean> {
   return new Promise((resolve) => {
@@ -225,11 +126,7 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [billingCycle, setBillingCycle] = useState<BillingCycle>('monthly');
-  const defaultCurrency = useSyncExternalStore(
-    NOOP_SUBSCRIBE,
-    detectDefaultCurrency,
-    (): Currency => 'USD',
-  );
+  const defaultCurrency = useDefaultCurrency();
   const [currencyOverride, setCurrencyOverride] = useState<Currency | null>(null);
   const currency = currencyOverride ?? defaultCurrency;
   const [unsupportedCurrency, setUnsupportedCurrency] = useState<Currency | null>(null);
@@ -349,7 +246,7 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
       setLoadingTier(null);
       return;
     }
-    const tierMeta = TIERS.find((t) => t.id === tierId);
+    const tierMeta = PRICING_TIERS.find((t) => t.id === tierId);
 
     const paymentObject = new window.Razorpay({
       key: subscription.key,
@@ -631,7 +528,7 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
         )}
 
         <div className="tuff-pricing-grid">
-          {TIERS.map((tier) => {
+          {PRICING_TIERS.map((tier) => {
             const isPaid = tier.id !== 'free';
             const isCurrentTier = Boolean(subscribed && tier.id === currentTier);
             const isHigherPaidTier = Boolean(
