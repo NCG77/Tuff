@@ -5,6 +5,7 @@ import {
   TERMINAL_LINES,
   createCompletedTerminalProgress,
   createInitialTerminalProgress,
+  createMountedTerminalProgress,
   getReducedMotionMatches,
   isTerminalComplete,
   shouldAnimateSavingsCounter,
@@ -83,6 +84,24 @@ describe("terminal motion helpers", () => {
 
   it("can drive all 20 default TERMINAL_LINES to completion", () => {
     let progress = createInitialTerminalProgress();
+    let steps = 0;
+    while (!isTerminalComplete(progress, TERMINAL_LINES.length) && steps < 5000) {
+      progress = stepTerminalProgress(progress, TERMINAL_LINES).next;
+      steps++;
+    }
+    expect(isTerminalComplete(progress, TERMINAL_LINES.length)).toBe(true);
+    expect(progress.done).toEqual(TERMINAL_LINES);
+  });
+
+  it("mounts with the first status line immediately visible and completes remaining lines", () => {
+    const mounted = createMountedTerminalProgress(sampleLines);
+    expect(mounted).toEqual({ li: 1, ci: 0, done: [sampleLines[0]] });
+    expect(createMountedTerminalProgress([])).toEqual({ li: 0, ci: 0, done: [] });
+
+    let progress = createMountedTerminalProgress(TERMINAL_LINES);
+    expect(progress.done).toEqual([TERMINAL_LINES[0]]);
+    expect(progress.li).toBe(1);
+
     let steps = 0;
     while (!isTerminalComplete(progress, TERMINAL_LINES.length) && steps < 5000) {
       progress = stepTerminalProgress(progress, TERMINAL_LINES).next;

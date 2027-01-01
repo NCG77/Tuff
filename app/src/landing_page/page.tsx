@@ -10,7 +10,7 @@ import {
   TERMINAL_INITIAL_DELAY_MS,
   TERMINAL_LINES,
   createCompletedTerminalProgress,
-  createInitialTerminalProgress,
+  createMountedTerminalProgress,
   getReducedMotionMatches,
   isTerminalComplete,
   shouldAnimateSavingsCounter,
@@ -162,6 +162,7 @@ const MCP_VS_CLOUD_COLUMNS: DataTableColumn<(typeof MCP_VS_CLOUD)[number]>[] = [
   {
     id: 'capability',
     header: 'Capability',
+    dataLabel: 'Capability',
     isRowHeader: true,
     className: 'px-5 py-3.5 text-left font-semibold align-top text-[color:var(--text-primary)]',
     renderCell: (row) => row.capability,
@@ -169,12 +170,14 @@ const MCP_VS_CLOUD_COLUMNS: DataTableColumn<(typeof MCP_VS_CLOUD)[number]>[] = [
   {
     id: 'local',
     header: 'Local MCP',
+    dataLabel: 'Local MCP',
     className: 'px-5 py-3.5 text-left align-top text-[color:var(--text-secondary)]',
     renderCell: (row) => row.local,
   },
   {
     id: 'cloud',
     header: 'Paid Cloud',
+    dataLabel: 'Paid Cloud',
     className: 'px-5 py-3.5 text-left align-top text-[color:var(--accent-strong)]',
     renderCell: (row) => row.cloud,
   },
@@ -309,7 +312,9 @@ export default function LandingPage() {
   const [isTerminalPaused, setIsTerminalPaused] = useState(false);
   const [terminalCompleted, setTerminalCompleted] = useState(false);
   const [terminalRunId, setTerminalRunId] = useState(0);
-  const terminalProgressRef = useRef<TerminalProgress>(createInitialTerminalProgress());
+  const terminalProgressRef = useRef<TerminalProgress>(
+    createMountedTerminalProgress(TERMINAL_LINES),
+  );
 
   useEffect(() => {
     const canvas = grainCanvasRef.current;
@@ -463,9 +468,12 @@ export default function LandingPage() {
 
     const isFreshInitialRun =
       terminalRunId === 0 &&
-      terminalProgressRef.current.li === 0 &&
+      terminalProgressRef.current.li === 1 &&
       terminalProgressRef.current.ci === 0 &&
-      terminalProgressRef.current.done.length === 0;
+      terminalProgressRef.current.done.length === 1;
+    if (isFreshInitialRun) {
+      renderTerminalLines(term, terminalProgressRef.current.done, null);
+    }
     timeoutId = setTimeout(tick, isFreshInitialRun ? TERMINAL_INITIAL_DELAY_MS : 13);
 
     // The timer chain used to keep firing after unmount, writing into a
@@ -535,7 +543,10 @@ export default function LandingPage() {
   };
 
   const handleReplayTerminal = () => {
-    terminalProgressRef.current = createInitialTerminalProgress();
+    terminalProgressRef.current = createMountedTerminalProgress(TERMINAL_LINES);
+    if (terminalRef.current) {
+      renderTerminalLines(terminalRef.current, terminalProgressRef.current.done, null);
+    }
     setIsTerminalPaused(false);
     setTerminalCompleted(false);
     setTerminalRunId((prev) => prev + 1);
@@ -612,6 +623,14 @@ export default function LandingPage() {
               Zero-custody FinOps via sts:AssumeRole + ExternalId, a lean 7-tool local MCP
               (tuff-mcp, run from repo · PyPI coming soon), and Fix-as-a-PR Terraform &amp; CLI diffs.
             </p>
+            <div className="hero-actions fade-up d4">
+              <Link href="/src/signup_page" prefetch={false} className="hero-cta-primary">
+                Start Free →
+              </Link>
+              <a href="#demo" className="hero-cta-secondary">
+                View Live Demo
+              </a>
+            </div>
           </div>
 
           <div className="hero-bottom fade-up d5">
@@ -768,6 +787,7 @@ export default function LandingPage() {
           <DataTable
             id="findings"
             caption="Example agent findings awaiting approval"
+            responsiveMode="stacked"
             rows={visibleFindings}
             getRowKey={(f) => f.id}
             getRowId={(f) => `row-${f.id}`}
@@ -785,6 +805,7 @@ export default function LandingPage() {
               {
                 id: 'resource',
                 header: 'Resource',
+                dataLabel: 'Resource',
                 isRowHeader: true,
                 renderCell: (f) => (
                   <>
@@ -796,35 +817,43 @@ export default function LandingPage() {
               {
                 id: 'type',
                 header: 'Type',
+                dataLabel: 'Type',
+                className: 'finding-type',
                 renderCell: (f) => <span className="badge">{f.type}</span>,
               },
               {
                 id: 'region',
                 header: 'Region',
+                dataLabel: 'Region',
                 className: 'finding-region',
                 renderCell: (f) => f.region,
               },
               {
                 id: 'current',
                 header: 'Current',
+                dataLabel: 'Current',
                 className: 'finding-cost',
                 renderCell: (f) => f.cur,
               },
               {
                 id: 'savings',
                 header: 'Savings',
+                dataLabel: 'Savings',
                 className: 'finding-save',
                 renderCell: (f) => `↓ ${f.save}`,
               },
               {
                 id: 'cpu',
                 header: 'CPU avg',
+                dataLabel: 'CPU avg',
                 cellClassName: (f) => `finding-cpu ${f.cpuWarn ? 'finding-cpu--warn' : ''}`,
                 renderCell: (f) => f.cpu,
               },
               {
                 id: 'action',
                 header: 'Action',
+                dataLabel: 'Action',
+                className: 'finding-action-cell',
                 headerClassName: 'col-label--action',
                 renderCell: (f) => (
                   <div className="finding-actions">
@@ -1107,16 +1136,19 @@ export default function LandingPage() {
             </div>
             <DataTable
               caption="Free Local MCP vs Paid Cloud comparison"
+              responsiveMode="stacked"
               rows={MCP_VS_CLOUD}
               getRowKey={(row) => row.capability}
               columns={MCP_VS_CLOUD_COLUMNS}
               classNames={{
-                region: 'focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]',
-                table: 'w-full min-w-[580px] border-collapse text-xs leading-relaxed',
-                thead: 'border-b border-[color:var(--border-default)] bg-[color:var(--bg-subtle)]',
+                region: 'comparison-table-region focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]',
+                table: 'comparison-table w-full md:min-w-[580px] border-collapse text-xs leading-relaxed',
+                thead: 'comparison-thead border-b border-[color:var(--border-default)] bg-[color:var(--bg-subtle)]',
                 th: 'px-5 py-3 text-left text-[10px] font-bold uppercase tracking-[0.14em] text-[color:var(--text-secondary)]',
-                tbody: 'divide-y divide-[color:var(--border-subtle)]',
-                row: 'transition-colors hover:bg-[color:var(--bg-surface-hover)]',
+                tbody: 'comparison-tbody divide-y divide-[color:var(--border-subtle)]',
+                row: 'comparison-row transition-colors hover:bg-[color:var(--bg-surface-hover)]',
+                cell: 'comparison-cell',
+                rowHeader: 'comparison-primary',
               }}
             />
           </div>

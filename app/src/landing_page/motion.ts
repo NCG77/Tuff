@@ -63,6 +63,19 @@ export function createInitialTerminalProgress(): TerminalProgress {
   return { li: 0, ci: 0, done: [] };
 }
 
+export function createMountedTerminalProgress(
+  lines: readonly TerminalLine[] = TERMINAL_LINES,
+): TerminalProgress {
+  if (lines.length === 0) {
+    return createInitialTerminalProgress();
+  }
+  return {
+    li: 1,
+    ci: 0,
+    done: [lines[0]],
+  };
+}
+
 export function createCompletedTerminalProgress(
   lines: readonly TerminalLine[] = TERMINAL_LINES,
 ): TerminalProgress {
