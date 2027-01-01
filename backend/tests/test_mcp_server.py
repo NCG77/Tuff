@@ -4,6 +4,9 @@ import asyncio
 import json
 import os
 import sys
+import threading
+import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -701,6 +704,86 @@ class TestMCPToolsInvocation:
         history = tuff_get_scan_history()
         assert history == []
 
+    @patch("mcp_server.bind_rls_user")
+    def test_tuff_get_scan_history_omits_findings_column_from_sql(self, mock_bind_rls):
+        from datetime import datetime, timedelta, timezone
+        import re
+        from sqlalchemy import create_engine, event
+        from sqlalchemy.orm import sessionmaker
+        from sqlalchemy.pool import StaticPool
+        from db import Base, InfrastructureLog
+
+        eng = create_engine(
+            "sqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(bind=eng)
+        SessionCls = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+
+        with SessionCls() as db:
+            db.add_all([
+                InfrastructureLog(
+                    scan_id="mcp-old",
+                    user_id="tenant-sql",
+                    region="us-east-1",
+                    status="completed",
+                    findings=[{"id": "i-1", "explanation": "x" * 1000}],
+                    findings_count=3,
+                    timestamp=now - timedelta(hours=2),
+                    error_message=None,
+                ),
+                InfrastructureLog(
+                    scan_id="mcp-new",
+                    user_id="tenant-sql",
+                    region="us-west-2",
+                    status="partial",
+                    findings=[{"id": "i-2", "explanation": "y" * 1000}],
+                    findings_count=4,
+                    timestamp=now - timedelta(hours=1),
+                    error_message="failed with key AKIAIOSFODNN7EXAMPLE",
+                ),
+                InfrastructureLog(
+                    scan_id="mcp-other",
+                    user_id="other-tenant",
+                    region="eu-west-1",
+                    status="completed",
+                    findings=[{"id": "i-3"}],
+                    findings_count=1,
+                    timestamp=now,
+                ),
+            ])
+            db.commit()
+
+        executed_sql = []
+
+        def _capture(conn, cursor, statement, parameters, context, executemany):
+            executed_sql.append(statement)
+
+        event.listen(eng, "before_cursor_execute", _capture)
+        token = _current_tenant_id.set("tenant-sql")
+        try:
+            with patch("mcp_server.SessionLocal", SessionCls):
+                history = tuff_get_scan_history(limit=10)
+        finally:
+            _current_tenant_id.reset(token)
+            event.remove(eng, "before_cursor_execute", _capture)
+            eng.dispose()
+
+        assert [row["scan_id"] for row in history] == ["mcp-new", "mcp-old"]
+        assert history[0]["region"] == "us-west-2"
+        assert history[0]["findings_count"] == 4
+        assert history[0]["status"] == "partial"
+        assert "AKIAIOSFODNN7EXAMPLE" not in (history[0]["error_message"] or "")
+        assert history[1]["error_message"] is None
+        mock_bind_rls.assert_called_once()
+
+        infra_queries = [q for q in executed_sql if "infrastructure_logs" in q.lower()]
+        assert len(infra_queries) == 1
+        select_clause = infra_queries[0].lower().split("from")[0]
+        assert re.search(r"\bfindings\b", select_clause) is None
+
 
 class TestMCPRemediateResource:
     """Test safety checks, read-only gate, dry-run validations, and live execution."""
@@ -1061,6 +1144,208 @@ class TestMCPStreamableHttpAuth:
         assert seen == ["firebase-user-99"]
         assert _current_tenant_id.get() == "local_stdio_user"
 
+    def test_bearer_auth_middleware_offloads_blocking_verification(self):
+        main_thread_id = threading.get_ident()
+        worker_thread_ids = []
+        observed = []
+        responses = []
+
+        def slow_verify(auth_header):
+            worker_thread_ids.append(threading.get_ident())
+            time.sleep(0.15)
+            assert auth_header == "Bearer slow-token"
+            return {"uid": "firebase-user-slow"}
+
+        async def downstream_app(scope, receive, send):
+            observed.append((
+                _current_tenant_id.get(),
+                _transport_mode.get(),
+                scope["state"].get("tuff_uid"),
+            ))
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        async def run_test():
+            done = asyncio.Event()
+            ticks = 0
+
+            async def heartbeat():
+                nonlocal ticks
+                while not done.is_set():
+                    ticks += 1
+                    await asyncio.sleep(0.01)
+
+            middleware = BearerAuthMiddleware(downstream_app)
+            scope = {
+                "type": "http",
+                "headers": [(b"authorization", b"Bearer slow-token")],
+            }
+
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(message):
+                responses.append(message)
+
+            hb_task = asyncio.create_task(heartbeat())
+            try:
+                await middleware(scope, receive, send)
+            finally:
+                done.set()
+                await hb_task
+            return ticks
+
+        with patch("mcp_server.verify_mcp_bearer_token", side_effect=slow_verify):
+            ticks = asyncio.run(run_test())
+
+        assert worker_thread_ids and worker_thread_ids[0] != main_thread_id
+        assert ticks >= 3
+        assert responses[0]["status"] == 200
+        assert observed == [("firebase-user-slow", "streamable-http", "firebase-user-slow")]
+        assert _current_tenant_id.get() == "local_stdio_user"
+        assert _transport_mode.get() == "stdio"
+
+    def test_tenant_context_middleware_offloads_fallback_verification(self):
+        main_thread_id = threading.get_ident()
+        worker_thread_ids = []
+        seen = []
+
+        def slow_verify(auth_header):
+            worker_thread_ids.append(threading.get_ident())
+            time.sleep(0.15)
+            assert auth_header == "Bearer fallback-token"
+            return {"uid": "firebase-fallback-user"}
+
+        async def _call_next(_ctx):
+            seen.append((_current_tenant_id.get(), _transport_mode.get()))
+            return "ok"
+
+        ctx = SimpleNamespace(
+            request=SimpleNamespace(
+                state=SimpleNamespace(),
+                headers={"authorization": "Bearer fallback-token"},
+            )
+        )
+
+        async def run_test():
+            done = asyncio.Event()
+            ticks = 0
+
+            async def heartbeat():
+                nonlocal ticks
+                while not done.is_set():
+                    ticks += 1
+                    await asyncio.sleep(0.01)
+
+            hb_task = asyncio.create_task(heartbeat())
+            try:
+                result = await _tenant_context_middleware(ctx, _call_next)
+            finally:
+                done.set()
+                await hb_task
+            return result, ticks
+
+        with patch("mcp_server.verify_mcp_bearer_token", side_effect=slow_verify):
+            result, ticks = asyncio.run(run_test())
+
+        assert result == "ok"
+        assert worker_thread_ids and worker_thread_ids[0] != main_thread_id
+        assert ticks >= 3
+        assert seen == [("firebase-fallback-user", "streamable-http")]
+        assert ctx.request.state.tuff_uid == "firebase-fallback-user"
+        assert _current_tenant_id.get() == "local_stdio_user"
+        assert _transport_mode.get() == "stdio"
+
+    def test_bearer_and_tenant_middleware_verify_once_and_fail_closed(self):
+        seen_tenants = []
+
+        async def downstream_with_state(scope, receive, send):
+            ctx = SimpleNamespace(
+                request=SimpleNamespace(
+                    state=SimpleNamespace(**scope.get("state", {})),
+                    headers={"authorization": "Bearer valid-token"},
+                )
+            )
+
+            async def _call_next(_ctx):
+                seen_tenants.append(("with_state", _current_tenant_id.get()))
+                return "ok"
+
+            await _tenant_context_middleware(ctx, _call_next)
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        async def downstream_without_state(scope, receive, send):
+            ctx = SimpleNamespace(
+                request=SimpleNamespace(
+                    state=SimpleNamespace(),
+                    headers={"authorization": "Bearer valid-token"},
+                )
+            )
+
+            async def _call_next(_ctx):
+                seen_tenants.append(("without_state", _current_tenant_id.get()))
+                return "ok"
+
+            await _tenant_context_middleware(ctx, _call_next)
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        with patch(
+            "mcp_server.verify_mcp_bearer_token",
+            return_value={"uid": "tenant-dedup"},
+        ) as mock_verify:
+            resp_a = TestClient(BearerAuthMiddleware(downstream_with_state)).get(
+                "/mcp", headers={"Authorization": "Bearer valid-token"}
+            )
+            assert resp_a.status_code == 200
+            assert mock_verify.call_count == 1
+
+            mock_verify.reset_mock()
+            resp_b = TestClient(BearerAuthMiddleware(downstream_without_state)).get(
+                "/mcp", headers={"Authorization": "Bearer valid-token"}
+            )
+            assert resp_b.status_code == 200
+            assert mock_verify.call_count == 1
+
+        assert seen_tenants == [
+            ("with_state", "tenant-dedup"),
+            ("without_state", "tenant-dedup"),
+        ]
+
+        # Fail closed on missing or invalid tokens in both middlewares
+        with patch(
+            "mcp_server.verify_mcp_bearer_token",
+            side_effect=ValueError("Invalid token"),
+        ):
+            bad_resp = TestClient(BearerAuthMiddleware(downstream_with_state)).get(
+                "/mcp", headers={"Authorization": "Bearer bad-token"}
+            )
+            assert bad_resp.status_code == 401
+            assert bad_resp.json()["detail"] == "Invalid or missing bearer token"
+
+            missing_resp = TestClient(BearerAuthMiddleware(downstream_with_state)).get("/mcp")
+            assert missing_resp.status_code == 401
+            assert missing_resp.json()["detail"] == "Invalid or missing bearer token"
+
+            ctx_invalid = SimpleNamespace(
+                request=SimpleNamespace(
+                    state=SimpleNamespace(),
+                    headers={"authorization": "Bearer bad-token"},
+                )
+            )
+            with pytest.raises(ValueError, match="Invalid token"):
+                asyncio.run(_tenant_context_middleware(ctx_invalid, lambda _c: None))
+
+            ctx_missing = SimpleNamespace(
+                request=SimpleNamespace(
+                    state=SimpleNamespace(),
+                    headers={},
+                )
+            )
+            with pytest.raises(ValueError, match="Invalid token"):
+                asyncio.run(_tenant_context_middleware(ctx_missing, lambda _c: None))
+
 
 class TestMCPMainEntrypoint:
     """Test CLI arguments handling for running MCP server."""
@@ -1381,6 +1666,102 @@ class TestMCPHttpMultiTenantHardening:
             )
             assert replay["status"] == "blocked_invalid_confirmation"
             assert mock_ec2.delete_volume.call_count == 1
+
+    @patch("mcp_server.AWSEngine")
+    def test_http_remediate_rejects_cross_connection_and_switched_default_token_replay(
+        self, mock_engine_cls, http_db
+    ):
+        from db import AwsConnection, ExecutionLog
+
+        staging_id = self._seed_connection(
+            http_db,
+            user_id="tenant-multi",
+            role_arn="arn:aws:iam::111111111111:role/StagingRole",
+            external_id="ext-staging",
+            is_default=True,
+        )
+        prod_id = self._seed_connection(
+            http_db,
+            user_id="tenant-multi",
+            role_arn="arn:aws:iam::222222222222:role/ProdRole",
+            external_id="ext-prod",
+            is_default=False,
+        )
+        self._seed_subscription(http_db, "tenant-multi", tier="startup")
+
+        mock_engine = MagicMock(spec=AWSEngine)
+        mock_engine.set_log_group_retention.return_value = "Updated log retention to 30 days."
+        mock_engine_cls.return_value = mock_engine
+
+        with patch.object(mcp_server, "ALLOW_WRITE", True), \
+             self._http_context("tenant-multi"):
+            # 1. Prepare on staging, attempt replay on prod -> blocked_invalid_confirmation.
+            prep = tuff_prepare_remediation(
+                resource_id="/aws/lambda/shared-fn",
+                action_type="set_log_retention",
+                region="us-east-1",
+                connection_id=staging_id,
+            )
+            assert prep["status"] == "prepared"
+            token = prep["confirmation_token"]
+
+            cross = tuff_remediate_resource(
+                resource_id="/aws/lambda/shared-fn",
+                action_type="set_log_retention",
+                region="us-east-1",
+                dry_run=False,
+                confirmation_token=token,
+                connection_id=prod_id,
+            )
+            assert cross["status"] == "blocked_invalid_confirmation"
+            mock_engine.set_log_group_retention.assert_not_called()
+
+            # Token remains unconsumed and succeeds against staging.
+            ok = tuff_remediate_resource(
+                resource_id="/aws/lambda/shared-fn",
+                action_type="set_log_retention",
+                region="us-east-1",
+                dry_run=False,
+                confirmation_token=token,
+                connection_id=staging_id,
+            )
+            assert ok["status"] == "executed"
+            assert mock_engine.set_log_group_retention.call_count == 1
+
+            # 2. Prepare with default connection (staging), switch default to prod, replay with connection_id=None.
+            prep_default = tuff_prepare_remediation(
+                resource_id="/aws/lambda/default-fn",
+                action_type="set_log_retention",
+                region="us-east-1",
+            )
+            assert prep_default["status"] == "prepared"
+
+            db = http_db()
+            try:
+                db.query(AwsConnection).filter_by(id=staging_id).update({"is_default": False})
+                db.query(AwsConnection).filter_by(id=prod_id).update({"is_default": True})
+                db.commit()
+            finally:
+                db.close()
+
+            switched = tuff_remediate_resource(
+                resource_id="/aws/lambda/default-fn",
+                action_type="set_log_retention",
+                region="us-east-1",
+                dry_run=False,
+                confirmation_token=prep_default["confirmation_token"],
+            )
+            assert switched["status"] == "blocked_invalid_confirmation"
+            assert mock_engine.set_log_group_retention.call_count == 1
+
+        # Verify ExecutionLog recorded the resolved staging connection_id.
+        db = http_db()
+        try:
+            logs = db.query(ExecutionLog).filter_by(user_id="tenant-multi").all()
+            assert len(logs) == 1
+            assert logs[0].connection_id == staging_id
+        finally:
+            db.close()
 
     @patch("mcp_server.AWSEngine")
     def test_prepare_release_eip_warns_no_snapshot_rollback(self, mock_engine_cls, http_db):

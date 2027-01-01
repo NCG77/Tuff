@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useLiveAnnouncer } from "@/app/context/LiveAnnouncerContext";
 import styles from "@/app/src/(auth)/main_page/page.module.css";
 import { getPreferredRegion, setPreferredRegion } from "@/app/lib/credentials";
 
@@ -36,9 +37,26 @@ export default function ResourceScanner({
   onToggleUseAi,
   onScanResourceType,
 }: ResourceScannerProps) {
+  const { announce } = useLiveAnnouncer();
   const [selectedRegion, setSelectedRegion] = useState(getPreferredRegion);
   const [localUseAi, setLocalUseAi] = useState(useAi);
+  const prevScanningRef = useRef<string | null>(scanningResource);
   const effectiveUseAi = onToggleUseAi ? useAi : localUseAi;
+
+  useEffect(() => {
+    const prev = prevScanningRef.current;
+    prevScanningRef.current = scanningResource;
+
+    if (scanningResource && scanningResource !== prev) {
+      const target = RESOURCE_TYPES.find((r) => r.id === scanningResource);
+      const label = target ? target.title : scanningResource;
+      announce(`Scanning ${label}.`);
+    } else if (!scanningResource && prev) {
+      const target = RESOURCE_TYPES.find((r) => r.id === prev);
+      const label = target ? target.title : prev;
+      announce(`Finished scanning ${label}.`);
+    }
+  }, [scanningResource, announce]);
 
   const handleToggleDeterministic = (deterministic: boolean) => {
     const nextUseAi = !deterministic;
@@ -53,7 +71,7 @@ export default function ResourceScanner({
     <div className={styles.resourceCardsPanel}>
       <div className={styles.scannerHeaderRow}>
         <div>
-          <h3 className={styles.scannerTitle}>Select Resource Type to Analyze</h3>
+          <h2 className={styles.scannerTitle}>Select Resource Type to Analyze</h2>
           <label className={styles.checkboxRow} style={{ marginTop: "0.35rem" }}>
             <input
               type="checkbox"

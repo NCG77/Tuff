@@ -550,6 +550,12 @@ def execute_scan(
             "Monthly AI limit reached. Run a scan with AI off or wait for the next UTC month."
         )
 
+    # End the read-only preflight transaction so no DB session remains idle in
+    # transaction while multi-region AWS or LLM network calls execute.
+    in_tx = getattr(db, "in_transaction", None)
+    if callable(in_tx) and in_tx():
+        db.rollback()
+
     logger.info(
         "Starting cloud audit region=%s scan=%s tier=%s use_ai=%s services=%s",
         region, resolved_scan_id, user_tier, use_ai, service_list or "all",

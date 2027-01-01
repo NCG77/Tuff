@@ -1,8 +1,9 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
+import FormField from "@/app/components/FormField";
 import ThemeToggle from "@/app/components/ThemeToggle";
 import { useAuth } from "@/app/context/AuthContext";
 import { logErrorForDebug } from "@/app/lib/errorHandler";
@@ -15,7 +16,11 @@ export default function SignupPage() {
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [error, setError] = useState("");
+  const [errorTarget, setErrorTarget] = useState<"password" | "confirmPassword" | "form" | null>(
+    null,
+  );
   const [loading, setLoading] = useState(false);
+  const formErrorId = useId();
   const { signUp, signInWithGoogle, user, loading: authLoading } = useAuth();
   const router = useRouter();
 
@@ -26,9 +31,11 @@ export default function SignupPage() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
+    setErrorTarget(null);
 
     if (password !== confirmPassword) {
       setError("Passwords do not match");
+      setErrorTarget("confirmPassword");
       return;
     }
 
@@ -36,11 +43,13 @@ export default function SignupPage() {
     // the 6-character Firebase floor is too low for this account.
     if (password.length < MIN_PASSWORD_LENGTH) {
       setError(`Password must be at least ${MIN_PASSWORD_LENGTH} characters`);
+      setErrorTarget("password");
       return;
     }
 
     if (!/[a-zA-Z]/.test(password) || !/[0-9]/.test(password)) {
       setError("Password must include at least one letter and one number");
+      setErrorTarget("password");
       return;
     }
 
@@ -53,6 +62,7 @@ export default function SignupPage() {
       logErrorForDebug(err, 'Signup.handleSubmit');
       // AuthContext already mapped the Firebase code to readable copy.
       setError(err instanceof Error ? err.message : "Unable to create account. Please try again.");
+      setErrorTarget("form");
     } finally {
       setLoading(false);
     }
@@ -60,6 +70,7 @@ export default function SignupPage() {
 
   const handleGoogleSignIn = async () => {
     setError("");
+    setErrorTarget(null);
     setLoading(true);
 
     try {
@@ -68,80 +79,103 @@ export default function SignupPage() {
     } catch (err) {
       logErrorForDebug(err, 'Signup.handleGoogleSignIn');
       setError(err instanceof Error ? err.message : "Unable to sign in with Google. Please try again.");
+      setErrorTarget("form");
     } finally {
       setLoading(false);
     }
   };
 
+  const emailInvalid = Boolean(error) && errorTarget === "form";
+  const passwordInvalid = Boolean(error) && errorTarget !== null;
+  const confirmPasswordInvalid =
+    Boolean(error) && (errorTarget === "confirmPassword" || errorTarget === "form");
+
   return (
     <div className={styles.page}>
-      <div className={styles.topBar}>
+      <header className={styles.topBar}>
         <Link href="/src/landing_page" className={styles.logoLink} aria-label="Back to Tuff">
           ← Back
         </Link>
         <ThemeToggle />
-      </div>
-      <div className={styles.left}>
+      </header>
+      <main id="main-content" tabIndex={-1} className={styles.main}>
+        <div className={styles.left}>
         <div className={styles.card}>
           <h1 className={styles.title}>Create Account</h1>
           <p className={styles.subtitle}>Get started with Tuff</p>
 
           {error && (
-            <div className={styles.error} role="alert" aria-live="assertive">
+            <div id={formErrorId} className={styles.error} role="alert" aria-live="assertive">
               {error}
             </div>
           )}
 
           <form onSubmit={handleSubmit} className={styles.form}>
-            <div className={styles.inputGroup}>
-              <label htmlFor="email" className={styles.label}>
-                Email
-              </label>
-              <input
-                id="email"
-                type="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className={styles.input}
-                placeholder="Enter your email"
-                required
-              />
-            </div>
+            <FormField
+              label="Email"
+              className={styles.inputGroup}
+              labelClassName={styles.label}
+              invalid={emailInvalid}
+              externalErrorId={emailInvalid ? formErrorId : undefined}
+            >
+              {(fieldProps) => (
+                <input
+                  {...fieldProps}
+                  type="email"
+                  autoComplete="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  className={styles.input}
+                  placeholder="Enter your email"
+                  required
+                />
+              )}
+            </FormField>
 
-            <div className={styles.inputGroup}>
-              <label htmlFor="password" className={styles.label}>
-                Password
-              </label>
-              <input
-                id="password"
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className={styles.input}
-                placeholder="Create a password"
-                autoComplete="new-password"
-                minLength={MIN_PASSWORD_LENGTH}
-                required
-              />
-              <p className={styles.hintText}>
-                At least {MIN_PASSWORD_LENGTH} characters, including a letter and a number.
-              </p>
-            </div>
+            <FormField
+              label="Password"
+              className={styles.inputGroup}
+              labelClassName={styles.label}
+              hint={`At least ${MIN_PASSWORD_LENGTH} characters, including a letter and a number.`}
+              hintClassName={styles.hintText}
+              invalid={passwordInvalid}
+              externalErrorId={passwordInvalid ? formErrorId : undefined}
+            >
+              {(fieldProps) => (
+                <input
+                  {...fieldProps}
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className={styles.input}
+                  placeholder="Create a password"
+                  autoComplete="new-password"
+                  minLength={MIN_PASSWORD_LENGTH}
+                  required
+                />
+              )}
+            </FormField>
 
-            <div className={styles.inputGroup}>
-              <label htmlFor="confirmPassword" className={styles.label}>
-                Confirm Password
-              </label>
-              <input
-                id="confirmPassword"
-                type="password"
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-                className={styles.input}
-                placeholder="Confirm your password"
-                required
-              />
-            </div>
+            <FormField
+              label="Confirm Password"
+              className={styles.inputGroup}
+              labelClassName={styles.label}
+              invalid={confirmPasswordInvalid}
+              externalErrorId={confirmPasswordInvalid ? formErrorId : undefined}
+            >
+              {(fieldProps) => (
+                <input
+                  {...fieldProps}
+                  type="password"
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  className={styles.input}
+                  placeholder="Confirm your password"
+                  autoComplete="new-password"
+                  required
+                />
+              )}
+            </FormField>
 
             <button
               type="submit"
@@ -191,16 +225,17 @@ export default function SignupPage() {
         </div>
       </div>
 
-      <div className={styles.right}>
-        <div className={styles.brand}>
-          <span>KNOW ABOUT WHERE YOU SPEND</span>
-          <h1>Tuff: Your AI-Powered Cloud Cost Optimizer</h1>
-          <p>
-            Tuff analyzes and provides insights into your cloud spending, helping you optimize
-            costs and improve efficiency.
-          </p>
+        <div className={styles.right}>
+          <div className={styles.brand}>
+            <span>KNOW ABOUT WHERE YOU SPEND</span>
+            <h2>Tuff: Your AI-Powered Cloud Cost Optimizer</h2>
+            <p>
+              Tuff analyzes and provides insights into your cloud spending, helping you optimize
+              costs and improve efficiency.
+            </p>
+          </div>
         </div>
-      </div>
+      </main>
     </div>
   );
 }

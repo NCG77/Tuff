@@ -150,6 +150,7 @@ def consume_confirmation(
     region: str,
     action_type: str,
     target_type: Optional[str] = None,
+    connection_id: Optional[int] = None,
     *,
     model=None,
 ) -> dict:
@@ -166,6 +167,11 @@ def consume_confirmation(
         if target_type is not None
         else Model.target_type.is_(None)
     )
+    connection_filter = (
+        Model.connection_id == connection_id
+        if connection_id is not None
+        else Model.connection_id.is_(None)
+    )
 
     stmt = (
         update(Model)
@@ -176,6 +182,7 @@ def consume_confirmation(
             Model.region == region,
             Model.action_type == action_type,
             target_filter,
+            connection_filter,
             Model.consumed_at.is_(None),
             Model.expires_at > now,
         )

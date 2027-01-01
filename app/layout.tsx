@@ -1,6 +1,8 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
+import { LiveAnnouncerProvider } from "./context/LiveAnnouncerContext";
 import { ThemeProvider } from "./context/ThemeContext";
+import SkipLink from "./components/SkipLink";
 import "./globals.css";
 
 const geistSans = Geist({
@@ -28,7 +30,10 @@ const THEME_INIT_SCRIPT = `
 
 export const metadata: Metadata = {
   metadataBase: new URL("https://tuff-phi.vercel.app"),
-  title: "Tuff — Zero-Custody AWS Cost & Security Scanner",
+  title: {
+    default: "Tuff — Zero-Custody AWS Cost & Security Scanner",
+    template: "%s | Tuff",
+  },
   description:
     "Audit 12 AWS services via read-only cross-account IAM, generate Fix-as-a-PR Terraform diffs, and run the free local tuff-mcp server — with zero static AWS keys.",
   openGraph: {
@@ -63,7 +68,10 @@ export default function RootLayout({
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
       </head>
       <body className="min-h-full flex flex-col">
-        <ThemeProvider>{children}</ThemeProvider>
+        <SkipLink />
+        <ThemeProvider>
+          <LiveAnnouncerProvider>{children}</LiveAnnouncerProvider>
+        </ThemeProvider>
       </body>
     </html>
   );

@@ -45,8 +45,8 @@ export default function StatsPanel({
   return (
     <div className={styles.statsGrid}>
       <div className={styles.card}>
-        <p className={styles.statLabel}>Open Findings</p>
-        <h2 className={styles.statValue}>{openFindings.length}</h2>
+        <span className={styles.statLabel}>Open Findings</span>
+        <span className={styles.statValue}>{openFindings.length}</span>
         <span className={styles.positive}>
           {criticalCount > 0 ? `${criticalCount} high priority` : "none high priority"}
           {hasDrift && driftSummary
@@ -56,10 +56,10 @@ export default function StatsPanel({
       </div>
 
       <div className={styles.card}>
-        <p className={styles.statLabel}>Total Potential Savings</p>
+        <span className={styles.statLabel}>Total Potential Savings</span>
         {/* Formatted adaptively: the previous fixed "/1000 + K" rendered $450
             as "$0.5K" and $40 as "$0.0K", which read as no savings at all. */}
-        <h2 className={styles.statValue}>{formatCurrency(totalSavings)}</h2>
+        <span className={styles.statValue}>{formatCurrency(totalSavings)}</span>
         <span className={styles.positive}>
           {hasDrift && wasteDelta !== 0
             ? `${wasteDeltaSign}${formatCurrency(wasteDelta)}/mo vs prev scan`
@@ -68,8 +68,8 @@ export default function StatsPanel({
       </div>
 
       <div className={styles.card}>
-        <p className={styles.statLabel}>Actions Approved</p>
-        <h2 className={styles.statValue}>{approved.size}</h2>
+        <span className={styles.statLabel}>Actions Approved</span>
+        <span className={styles.statValue}>{approved.size}</span>
         <span className={styles.statMuted}>
           {typeof awsAccountsCount === "number" && entitlements?.max_aws_accounts
             ? `${awsAccountsCount} / ${entitlements.max_aws_accounts} AWS accounts`
@@ -82,8 +82,8 @@ export default function StatsPanel({
         className={`${styles.card} ${styles.alertStatCard}`}
         onClick={onAlertTabClick}
       >
-        <p className={styles.statLabel}>Alerts</p>
-        <h2 className={styles.statValue}>{alertConfigs.length}</h2>
+        <span className={styles.statLabel}>Alerts</span>
+        <span className={styles.statValue}>{alertConfigs.length}</span>
         <span className={styles.positive}>{triggeredAlerts.length} triggered</span>
       </button>
     </div>

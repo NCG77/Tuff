@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import styles from "@/app/src/(auth)/main_page/page.module.css";
 import { useAuth } from "@/app/context/AuthContext";
 import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
 import { formatCurrency, formatTimestamp } from "@/app/lib/format";
 import type { ScanDriftFindingItem, ScanDriftSummary } from "@/app/lib/types";
+import AccessibleDialog from "./AccessibleDialog";
 
 interface DriftDrawerProps {
   isOpen: boolean;
@@ -63,15 +64,6 @@ export default function DriftDrawer({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isOpen, onClose]);
 
   const securityDriftItems = useMemo(() => {
     if (!driftSummary) return [];
@@ -272,25 +264,21 @@ export default function DriftDrawer({
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="drift-drawer-title"
-      className={styles.confirmOverlay}
-      style={{ justifyContent: "flex-end", padding: 0 }}
-      onClick={onClose}
+    <AccessibleDialog
+      isOpen={isOpen}
+      onClose={onClose}
+      ariaLabelledBy="drift-drawer-title"
+      backdropClassName={styles.confirmOverlay}
+      backdropStyle={{ justifyContent: "flex-end", padding: 0 }}
+      dialogClassName={styles.detailPanel}
+      dialogStyle={{
+        position: "relative",
+        width: "min(560px, 100vw)",
+        height: "100vh",
+        maxHeight: "100vh",
+        overflowY: "auto",
+      }}
     >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className={styles.detailPanel}
-        style={{
-          position: "relative",
-          width: "min(560px, 100vw)",
-          height: "100vh",
-          maxHeight: "100vh",
-          overflowY: "auto",
-        }}
-      >
         <div className={styles.detailHeader}>
           <div>
             <h2 id="drift-drawer-title" className={styles.detailTitle}>
@@ -361,7 +349,6 @@ export default function DriftDrawer({
             {renderItemList(resolvedItems, "resolved")}
           </div>
         </div>
-      </div>
-    </div>
+    </AccessibleDialog>
   );
 }

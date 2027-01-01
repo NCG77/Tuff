@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import AccessibleTabs, { type AccessibleTabItem } from "@/app/components/AccessibleTabs";
 import styles from "@/app/src/(auth)/main_page/page.module.css";
+import FormField from "@/app/components/FormField";
 import {
   api,
   devLog,
@@ -11,6 +13,7 @@ import {
   parseErrorDetail,
 } from "@/app/lib/config";
 import { useAuth } from "@/app/context/AuthContext";
+import { useLiveAnnouncer } from "@/app/context/LiveAnnouncerContext";
 import {
   clearCredentials,
   getDevSessionKeys,
@@ -73,6 +76,8 @@ export default function AwsConnectForm({
   onToggleUseAi,
 }: AwsConnectFormProps) {
   const { user } = useAuth();
+  const formErrorId = useId();
+  const { announce } = useLiveAnnouncer();
 
   const initial = useMemo(() => {
     const stored = user ? loadAwsConnection(user.uid) : null;
@@ -244,11 +249,28 @@ export default function AwsConnectForm({
     try {
       await navigator.clipboard.writeText(text);
       setCopiedField(label);
+      const announcementByLabel: Record<string, string> = {
+        webhook_token: "Webhook token copied to clipboard",
+        external_id: "ExternalId copied to clipboard",
+        cf_yaml: "CloudFormation YAML copied to clipboard",
+        tf_module: "Terraform HCL module copied to clipboard",
+      };
+      announce(announcementByLabel[label] ?? "Copied to clipboard");
       setTimeout(() => {
         setCopiedField((curr) => (curr === label ? null : curr));
       }, 2200);
     } catch {
       setError("Clipboard permission denied. Copy the value manually.");
+    }
+  };
+
+  const handleReloadOnboarding = async () => {
+    setError("");
+    setLoadingOnboarding(true);
+    announce("Reloading onboarding stack details.");
+    const data = await fetchOnboarding();
+    if (data) {
+      announce("Onboarding stack details reloaded.");
     }
   };
 
@@ -667,7 +689,7 @@ export default function AwsConnectForm({
       </h3>
 
       {error && (
-        <p role="alert" className={styles.awsError}>
+        <p id={formErrorId} role="alert" className={styles.awsError}>
           {error}
         </p>
       )}
@@ -719,38 +741,47 @@ export default function AwsConnectForm({
       )}
 
       {generatedWebhookToken && (
-        <div className={`${styles.insightBox} ${styles.insightBoxAccent}`} style={{ marginBottom: "1rem" }}>
-          <div className={styles.insightLabel}>
-            One-Time EventBridge / SNS Token — {generatedWebhookToken.connectionLabel}
-          </div>
-          <p className={styles.insightText}>
-            Copy this token now and pass it in the <code>X-Tuff-Webhook-Token</code> header. For
-            security, Tuff stores only a hash and will not show this value again.
-          </p>
-          <div className={styles.externalIdRow}>
-            <input
-              type="text"
-              readOnly
-              value={generatedWebhookToken.token}
-              onFocus={(e) => e.currentTarget.select()}
-              className={`${styles.awsInput} ${styles.externalIdInput}`}
-            />
-            <button
-              type="button"
-              onClick={() => handleCopy("webhook_token", generatedWebhookToken.token)}
-              className={styles.copyChipBtn}
-            >
-              {copiedField === "webhook_token" ? "Copied ✓" : "Copy Token"}
-            </button>
-            <button
-              type="button"
-              onClick={() => setGeneratedWebhookToken(null)}
-              className={styles.secondaryActionBtn}
-            >
-              Dismiss
-            </button>
-          </div>
-        </div>
+        <FormField
+          label={`One-Time EventBridge / SNS Token — ${generatedWebhookToken.connectionLabel}`}
+          labelClassName={styles.insightLabel}
+          hint={
+            <>
+              Copy this token now and pass it in the <code>X-Tuff-Webhook-Token</code> header. For
+              security, Tuff stores only a hash and will not show this value again.
+            </>
+          }
+          hintClassName={styles.insightText}
+          hintPosition="before"
+          className={`${styles.insightBox} ${styles.insightBoxAccent}`}
+          style={{ marginBottom: "1rem" }}
+        >
+          {(fieldProps) => (
+            <div className={styles.externalIdRow}>
+              <input
+                {...fieldProps}
+                type="text"
+                readOnly
+                value={generatedWebhookToken.token}
+                onFocus={(e) => e.currentTarget.select()}
+                className={`${styles.awsInput} ${styles.externalIdInput}`}
+              />
+              <button
+                type="button"
+                onClick={() => handleCopy("webhook_token", generatedWebhookToken.token)}
+                className={styles.copyChipBtn}
+              >
+                {copiedField === "webhook_token" ? "Copied ✓" : "Copy Token"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setGeneratedWebhookToken(null)}
+                className={styles.secondaryActionBtn}
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+        </FormField>
       )}
 
       {(savedConnections.length > 0 || typeof maxAccounts === "number") && (
@@ -902,117 +933,138 @@ export default function AwsConnectForm({
             Copy the YAML below and upload it in AWS CloudFormation to create the stack.
           </p>
         )}
-        <div className={styles.codeTabsRow} role="tablist" aria-label="Onboarding IaC template" style={{ marginTop: "0.75rem" }}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={iacTab === "cfn"}
-            className={`${styles.codeTabBtn} ${iacTab === "cfn" ? styles.codeTabBtnActive : ""}`}
-            onClick={() => setIacTab("cfn")}
-          >
-            CloudFormation YAML
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={iacTab === "terraform"}
-            className={`${styles.codeTabBtn} ${iacTab === "terraform" ? styles.codeTabBtnActive : ""}`}
-            onClick={() => setIacTab("terraform")}
-          >
-            Terraform HCL Module
-          </button>
-        </div>
+        <AccessibleTabs
+          tabs={
+            [
+              {
+                id: "cfn",
+                label: "CloudFormation YAML",
+                panel: (
+                  <div className={styles.onboardingLinksRow}>
+                    {onboarding?.quick_create_url ? (
+                      <a
+                        href={onboarding.quick_create_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className={styles.cfLinkBtn}
+                      >
+                        Launch CloudFormation Stack ↗
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void handleReloadOnboarding()}
+                        disabled={loadingOnboarding}
+                        className={styles.copyChipBtn}
+                      >
+                        {loadingOnboarding ? "Loading…" : "Reload Onboarding Stack"}
+                      </button>
+                    )}
 
-        {iacTab === "cfn" ? (
-          <div className={styles.onboardingLinksRow}>
-            {onboarding?.quick_create_url ? (
-              <a
-                href={onboarding.quick_create_url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className={styles.cfLinkBtn}
-              >
-                Launch CloudFormation Stack ↗
-              </a>
-            ) : (
-              <button
-                type="button"
-                onClick={() => { setError(""); setLoadingOnboarding(true); void fetchOnboarding(); }}
-                disabled={loadingOnboarding}
-                className={styles.copyChipBtn}
-              >
-                {loadingOnboarding ? "Loading…" : "Reload Onboarding Stack"}
-              </button>
-            )}
-
-            <button
-              type="button"
-              disabled={!onboarding?.cloudformation_template}
-              onClick={() =>
-                handleCopy("cf_yaml", onboarding?.cloudformation_template || "")
-              }
-              className={styles.awsPolicyBtn}
-            >
-              {copiedField === "cf_yaml"
-                ? "CloudFormation YAML Copied ✓"
-                : "Copy CloudFormation YAML"}
-            </button>
-          </div>
-        ) : onboarding?.terraform_module ? (
-          <div style={{ marginTop: "0.75rem" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.5rem" }}>
-              <span className={styles.onboardingStepDesc}>
-                Apply this Terraform module to provision <code>TuffReadOnlyAuditRole</code> with
-                your ExternalId.
-              </span>
-              <button
-                type="button"
-                onClick={() => handleCopy("tf_module", onboarding?.terraform_module || "")}
-                className={styles.copyChipBtn}
-              >
-                {copiedField === "tf_module" ? "Terraform Copied ✓" : "Copy Terraform HCL"}
-              </button>
-            </div>
-            <pre className={styles.codePre} style={{ maxHeight: "260px", overflowY: "auto" }}>
-              {onboarding.terraform_module}
-            </pre>
-          </div>
-        ) : (
-          <div style={{ marginTop: "0.75rem" }}>
-            <p className={styles.onboardingStepDesc}>
-              The copy-ready Terraform HCL module becomes available as soon as cross-account AWS
-              onboarding finishes setup on this server.
-            </p>
-            <button
-              type="button"
-              disabled
-              className={styles.copyChipBtn}
-            >
-              Copy Terraform HCL
-            </button>
-          </div>
-        )}
+                    <button
+                      type="button"
+                      disabled={!onboarding?.cloudformation_template}
+                      onClick={() =>
+                        handleCopy("cf_yaml", onboarding?.cloudformation_template || "")
+                      }
+                      className={styles.awsPolicyBtn}
+                    >
+                      {copiedField === "cf_yaml"
+                        ? "CloudFormation YAML Copied ✓"
+                        : "Copy CloudFormation YAML"}
+                    </button>
+                  </div>
+                ),
+              },
+              {
+                id: "terraform",
+                label: "Terraform HCL Module",
+                panel: onboarding?.terraform_module ? (
+                  <div style={{ marginTop: "0.75rem" }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        marginBottom: "0.5rem",
+                      }}
+                    >
+                      <span className={styles.onboardingStepDesc}>
+                        Apply this Terraform module to provision <code>TuffReadOnlyAuditRole</code>{" "}
+                        with your ExternalId.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleCopy("tf_module", onboarding?.terraform_module || "")
+                        }
+                        className={styles.copyChipBtn}
+                      >
+                        {copiedField === "tf_module" ? "Terraform Copied ✓" : "Copy Terraform HCL"}
+                      </button>
+                    </div>
+                    <pre
+                      className={styles.codePre}
+                      style={{ maxHeight: "260px", overflowY: "auto" }}
+                    >
+                      {onboarding.terraform_module}
+                    </pre>
+                  </div>
+                ) : (
+                  <div style={{ marginTop: "0.75rem" }}>
+                    <p className={styles.onboardingStepDesc}>
+                      The copy-ready Terraform HCL module becomes available as soon as cross-account
+                      AWS onboarding finishes setup on this server.
+                    </p>
+                    <button type="button" disabled className={styles.copyChipBtn}>
+                      Copy Terraform HCL
+                    </button>
+                  </div>
+                ),
+              },
+            ] satisfies AccessibleTabItem<"cfn" | "terraform">[]
+          }
+          activeTab={iacTab}
+          onChange={setIacTab}
+          ariaLabel="Onboarding IaC template"
+          tabListClassName={styles.codeTabsRow}
+          tabListStyle={{ marginTop: "0.75rem" }}
+          tabClassName={styles.codeTabBtn}
+          activeTabClassName={styles.codeTabBtnActive}
+        />
       </div>
 
       <form onSubmit={runRoleScan} className={styles.awsForm}>
-        <label htmlFor="aws-role-arn" className={styles.awsLabel}>
-          2. IAM Role ARN
-        </label>
-        <p className={styles.onboardingStepDesc} style={{ margin: "-0.25rem 0 0.25rem" }}>
-          After your stack finishes in AWS, open <strong>CloudFormation → Outputs</strong> (or your
-          Terraform output) and paste the <code>RoleArn</code> value below.
-        </p>
-        <input
-          id="aws-role-arn"
-          type="text"
-          autoComplete="off"
-          spellCheck={false}
-          placeholder="arn:aws:iam::123456789012:role/TuffAuditRole"
-          value={roleArn}
-          onChange={(e) => setRoleArn(e.target.value)}
-          required
-          className={styles.awsInput}
-        />
+        <FormField
+          label="2. IAM Role ARN"
+          labelClassName={styles.awsLabel}
+          hint={
+            <>
+              After your stack finishes in AWS, open <strong>CloudFormation → Outputs</strong> (or
+              your Terraform output) and paste the <code>RoleArn</code> value below.
+            </>
+          }
+          hintClassName={styles.onboardingStepDesc}
+          hintStyle={{ margin: "-0.25rem 0 0.25rem" }}
+          hintPosition="before"
+          className={styles.awsForm}
+          invalid={Boolean(error)}
+          externalErrorId={error ? formErrorId : undefined}
+        >
+          {(fieldProps) => (
+            <input
+              {...fieldProps}
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="arn:aws:iam::123456789012:role/TuffAuditRole"
+              value={roleArn}
+              onChange={(e) => setRoleArn(e.target.value)}
+              required
+              className={styles.awsInput}
+            />
+          )}
+        </FormField>
 
         <div className={styles.awsInlineFields}>
           <div className={styles.awsFieldCol}>

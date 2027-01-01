@@ -203,18 +203,31 @@ class TestConfirmations:
         with pytest.raises(confirmations.ConfirmationError):
             confirmations.consume_confirmation(
                 db_session, token, "user-2", "eipalloc-0abc123", "us-east-1",
-                "release_eip", "elastic_ip", model=DummyConfirmation,
+                "release_eip", "elastic_ip", connection_id=7, model=DummyConfirmation,
             )
         with pytest.raises(confirmations.ConfirmationError):
             confirmations.consume_confirmation(
                 db_session, token, "user-1", "eipalloc-OTHER", "us-east-1",
-                "release_eip", "elastic_ip", model=DummyConfirmation,
+                "release_eip", "elastic_ip", connection_id=7, model=DummyConfirmation,
             )
+        with pytest.raises(confirmations.ConfirmationError):
+            confirmations.consume_confirmation(
+                db_session, token, "user-1", "eipalloc-0abc123", "us-east-1",
+                "release_eip", "elastic_ip", connection_id=8, model=DummyConfirmation,
+            )
+        with pytest.raises(confirmations.ConfirmationError):
+            confirmations.consume_confirmation(
+                db_session, token, "user-1", "eipalloc-0abc123", "us-east-1",
+                "release_eip", "elastic_ip", connection_id=None, model=DummyConfirmation,
+            )
+
+        db_session.refresh(stored)
+        assert stored.consumed_at is None
 
         # Correct consumption succeeds exactly once.
         consumed = confirmations.consume_confirmation(
             db_session, token, "user-1", "eipalloc-0abc123", "us-east-1",
-            "release_eip", "elastic_ip", model=DummyConfirmation,
+            "release_eip", "elastic_ip", connection_id=7, model=DummyConfirmation,
         )
         assert consumed["connection_id"] == 7
         assert consumed["scan_id"] == "scan-xyz"
@@ -224,8 +237,38 @@ class TestConfirmations:
         with pytest.raises(confirmations.ConfirmationError):
             confirmations.consume_confirmation(
                 db_session, token, "user-1", "eipalloc-0abc123", "us-east-1",
-                "release_eip", "elastic_ip", model=DummyConfirmation,
+                "release_eip", "elastic_ip", connection_id=7, model=DummyConfirmation,
             )
+
+    def test_connection_id_none_binding(self, db_session):
+        issued = confirmations.issue_confirmation(
+            db_session,
+            user_id="user-1",
+            resource_id="sg-0abc123",
+            region="us-east-1",
+            action_type="revoke_sg_ingress",
+            connection_id=None,
+            model=DummyConfirmation,
+        )
+        token = issued["confirmation_token"]
+        stored = db_session.query(DummyConfirmation).one()
+
+        # Non-None connection_id must not match a None-bound token and must leave it unconsumed.
+        with pytest.raises(confirmations.ConfirmationError):
+            confirmations.consume_confirmation(
+                db_session, token, "user-1", "sg-0abc123", "us-east-1",
+                "revoke_sg_ingress", connection_id=1, model=DummyConfirmation,
+            )
+        db_session.refresh(stored)
+        assert stored.consumed_at is None
+
+        # Matching None connection_id succeeds.
+        consumed = confirmations.consume_confirmation(
+            db_session, token, "user-1", "sg-0abc123", "us-east-1",
+            "revoke_sg_ingress", connection_id=None, model=DummyConfirmation,
+        )
+        assert consumed["connection_id"] is None
+        assert consumed["consumed_at"] is not None
 
     def test_expired_token_rejected(self, db_session):
         past = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=310)

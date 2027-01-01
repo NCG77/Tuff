@@ -1,9 +1,11 @@
+import concurrent.futures
 import json
 import logging
 import re
 import shlex
+import threading
 from datetime import datetime, timedelta, timezone
-from typing import Iterable, Optional
+from typing import Any, Iterable, Optional
 
 import boto3
 from botocore.config import Config
@@ -34,11 +36,26 @@ MIN_INSTANCE_METRICS_AGE_HOURS = 24
 # Stopped instances still bill for attached EBS; ignore very recent stops.
 MIN_STOPPED_AGE_DAYS = 1
 
+# Bounded worker pool for per-bucket S3 API fan-out. Kept at or below the
+# botocore connection pool size so workers do not contend on pooled sockets.
+MAX_PARALLEL_S3_BUCKETS = 8
+
+# CloudWatch GetMetricData accepts at most 500 MetricDataQueries per request.
+_CLOUDWATCH_GET_METRIC_DATA_MAX_QUERIES = 500
+# Bounded worker pool used when falling back to get_metric_statistics.
+_CLOUDWATCH_FALLBACK_MAX_WORKERS = 8
+_CLOUDWATCH_ACCESS_DENIED_CODES = frozenset({
+    "AccessDenied",
+    "AccessDeniedException",
+    "UnauthorizedOperation",
+})
+
 # Bounded timeouts and retries keep a single unreachable region from
 # hanging the whole scan request.
 _BOTO_CONFIG = Config(
     connect_timeout=10,
     read_timeout=30,
+    max_pool_connections=max(10, MAX_PARALLEL_S3_BUCKETS),
     retries={"max_attempts": 3, "mode": "standard"},
 )
 
@@ -283,6 +300,7 @@ data "aws_iam_policy_document" "tuff_readonly_audit" {{
       "s3:GetEncryptionConfiguration",
       "s3:GetBucketVersioning",
       "s3:GetLifecycleConfiguration",
+      "cloudwatch:GetMetricData",
       "cloudwatch:GetMetricStatistics",
       "cloudwatch:ListMetrics",
       "logs:DescribeLogGroups",
@@ -689,6 +707,11 @@ class AWSEngine:
 
         self._client_config = _BOTO_CONFIG
         self._db = db
+        self._s3_lock = threading.Lock()
+        self._s3_client = None
+        self._s3_buckets_cache: Optional[list[dict]] = None
+        self._s3_bucket_regions: dict[str, str] = {}
+        self._scan_cache: Optional[dict[str, Any]] = None
         self.region = resolved_region
         self.role_arn = role_arn_clean
         self.external_id = external_id_clean
@@ -721,7 +744,77 @@ class AWSEngine:
             self.session = boto3.Session(**session_kwargs)
 
     def client(self, service: str):
+        if self._scan_cache is not None:
+            clients = self._scan_cache["clients"]
+            cached = clients.get(service)
+            if cached is not None:
+                return cached
+            created = self.session.client(service, config=self._client_config)
+            clients[service] = created
+            return created
         return self.session.client(service, config=self._client_config)
+
+    def _get_s3_client(self):
+        """Return a shared S3 client for this engine instance.
+
+        Must be called on the calling thread before worker fan-out because
+        ``boto3.Session.client`` is not thread-safe.
+        """
+        with self._s3_lock:
+            if self._s3_client is None:
+                self._s3_client = self.client("s3")
+            return self._s3_client
+
+    def _get_s3_buckets(self, s3_client) -> list[dict]:
+        """Return the cached ``list_buckets`` inventory, caching only successes."""
+        with self._s3_lock:
+            if self._s3_buckets_cache is not None:
+                return list(self._s3_buckets_cache)
+
+        buckets_response = s3_client.list_buckets()
+        buckets = list(buckets_response.get("Buckets", []) or [])
+        with self._s3_lock:
+            if self._s3_buckets_cache is None:
+                self._s3_buckets_cache = buckets
+            return list(self._s3_buckets_cache)
+
+    def _get_s3_bucket_region(self, s3_client, bucket_name: str) -> str:
+        """Resolve and cache a bucket's AWS region, caching only successful lookups."""
+        with self._s3_lock:
+            cached_region = self._s3_bucket_regions.get(bucket_name)
+        if cached_region is not None:
+            return cached_region
+
+        try:
+            loc = s3_client.get_bucket_location(Bucket=bucket_name)
+            # us-east-1 returns LocationConstraint null.
+            bucket_region = loc.get("LocationConstraint") or "us-east-1"
+        except ClientError as exc:
+            logger.info("Could not resolve region for bucket %s: %s", bucket_name, exc)
+            return "global"
+
+        with self._s3_lock:
+            self._s3_bucket_regions[bucket_name] = bucket_region
+        return bucket_region
+
+    @staticmethod
+    def _run_s3_bucket_checks(buckets: list[dict], check_fn) -> list:
+        """Execute per-bucket checks concurrently while preserving bucket order."""
+        if not buckets:
+            return []
+        if len(buckets) == 1:
+            return list(check_fn(buckets[0]) or [])
+
+        findings: list = []
+        worker_count = min(MAX_PARALLEL_S3_BUCKETS, len(buckets))
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=worker_count,
+            thread_name_prefix="tuff-s3-scan",
+        ) as executor:
+            futures = [executor.submit(check_fn, bucket) for bucket in buckets]
+            for future in futures:
+                findings.extend(future.result() or [])
+        return findings
 
     def _metric_averages(self, cw_client, namespace: str, metric_name: str, dimensions: list, statistic: str = "Average") -> list:
         stats = cw_client.get_metric_statistics(
@@ -735,6 +828,136 @@ class AWSEngine:
         )
         return [point[statistic] for point in stats.get("Datapoints", [])]
 
+    def _fallback_metric_statistics_batch(self, cw_client, queries: list[dict[str, Any]]) -> dict[Any, list]:
+        """Fetch metrics concurrently via get_metric_statistics with bounded workers."""
+        results: dict[Any, list] = {q["key"]: [] for q in queries}
+        if not queries:
+            return results
+        if len(queries) == 1:
+            q = queries[0]
+            results[q["key"]] = self._metric_averages(
+                cw_client,
+                q["namespace"],
+                q["metric_name"],
+                q["dimensions"],
+                statistic=q["statistic"],
+            )
+            return results
+
+        max_workers = min(_CLOUDWATCH_FALLBACK_MAX_WORKERS, len(queries))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_key = {
+                executor.submit(
+                    self._metric_averages,
+                    cw_client,
+                    q["namespace"],
+                    q["metric_name"],
+                    q["dimensions"],
+                    q["statistic"],
+                ): q["key"]
+                for q in queries
+            }
+            for future in concurrent.futures.as_completed(future_to_key):
+                key = future_to_key[future]
+                results[key] = future.result()
+        return results
+
+    def _batch_metric_values(
+        self,
+        cw_client,
+        queries: list[dict[str, Any]],
+        *,
+        period: int = 86400,
+        lookback_days: int = LOOKBACK_DAYS,
+    ) -> dict[Any, list]:
+        """Fetch CloudWatch metrics in batches via GetMetricData with automatic fallback.
+
+        Each entry in ``queries`` must contain:
+        ``key``, ``namespace``, ``metric_name``, ``dimensions``, and ``statistic``.
+        Query IDs are deterministic lowercase ``m_<index>`` strings to satisfy
+        CloudWatch's ID format rules without embedding raw resource IDs.
+        """
+        results: dict[Any, list] = {q["key"]: [] for q in queries}
+        if not queries:
+            return results
+
+        if self._scan_cache is not None and self._scan_cache.get("get_metric_data_unavailable"):
+            return self._fallback_metric_statistics_batch(cw_client, queries)
+
+        get_metric_data = getattr(cw_client, "get_metric_data", None)
+        if not callable(get_metric_data):
+            if self._scan_cache is not None:
+                self._scan_cache["get_metric_data_unavailable"] = True
+            return self._fallback_metric_statistics_batch(cw_client, queries)
+
+        end_time = datetime.now(timezone.utc)
+        start_time = end_time - timedelta(days=lookback_days)
+
+        for chunk_start in range(0, len(queries), _CLOUDWATCH_GET_METRIC_DATA_MAX_QUERIES):
+            chunk = queries[chunk_start : chunk_start + _CLOUDWATCH_GET_METRIC_DATA_MAX_QUERIES]
+            id_to_key: dict[str, Any] = {}
+            metric_data_queries: list[dict[str, Any]] = []
+            for idx, q in enumerate(chunk):
+                qid = f"m_{idx}"
+                id_to_key[qid] = q["key"]
+                metric_data_queries.append({
+                    "Id": qid,
+                    "MetricStat": {
+                        "Metric": {
+                            "Namespace": q["namespace"],
+                            "MetricName": q["metric_name"],
+                            "Dimensions": q["dimensions"],
+                        },
+                        "Period": period,
+                        "Stat": q["statistic"],
+                    },
+                    "ReturnData": True,
+                })
+
+            next_token = None
+            while True:
+                req_kwargs: dict[str, Any] = {
+                    "MetricDataQueries": metric_data_queries,
+                    "StartTime": start_time,
+                    "EndTime": end_time,
+                }
+                if next_token:
+                    req_kwargs["NextToken"] = next_token
+
+                try:
+                    resp = get_metric_data(**req_kwargs)
+                except ClientError as exc:
+                    error_code = (exc.response or {}).get("Error", {}).get("Code", "")
+                    if error_code in _CLOUDWATCH_ACCESS_DENIED_CODES:
+                        logger.info(
+                            "cloudwatch:GetMetricData denied in %s (%s); falling back to get_metric_statistics",
+                            self.region,
+                            error_code,
+                        )
+                        if self._scan_cache is not None:
+                            self._scan_cache["get_metric_data_unavailable"] = True
+                        return self._fallback_metric_statistics_batch(cw_client, queries)
+                    raise
+
+                if not isinstance(resp, dict):
+                    if self._scan_cache is not None:
+                        self._scan_cache["get_metric_data_unavailable"] = True
+                    return self._fallback_metric_statistics_batch(cw_client, queries)
+
+                for item in resp.get("MetricDataResults", []):
+                    if not isinstance(item, dict):
+                        continue
+                    qid = item.get("Id")
+                    if qid in id_to_key:
+                        values = item.get("Values") or []
+                        results[id_to_key[qid]].extend(values)
+
+                next_token = resp.get("NextToken")
+                if not isinstance(next_token, str) or not next_token:
+                    break
+
+        return results
+
     def _instances_in_states(self, ec2_client, states: list) -> list:
         instances = []
         # Paginated: describe_instances truncates at 1000 reservations, so an
@@ -747,7 +970,12 @@ class AWSEngine:
         return instances
 
     def _running_instances(self, ec2_client) -> list:
-        return self._instances_in_states(ec2_client, ["running"])
+        if self._scan_cache is not None and "running_instances" in self._scan_cache:
+            return self._scan_cache["running_instances"]
+        instances = self._instances_in_states(ec2_client, ["running"])
+        if self._scan_cache is not None:
+            self._scan_cache["running_instances"] = instances
+        return instances
 
     def _attached_volume_monthly_cost(self, ec2_client, instances: list) -> dict:
         """Map instance_id -> estimated monthly EBS cost for attached volumes."""
@@ -800,6 +1028,8 @@ class AWSEngine:
         Gracefully returns ``{}`` when ``autoscaling:DescribeAutoScalingInstances``
         is denied or unavailable so minimal read-only roles keep working.
         """
+        if self._scan_cache is not None and "asg_instance_ids" in self._scan_cache:
+            return self._scan_cache["asg_instance_ids"]
         asg_map: dict[str, str] = {}
         try:
             asg_client = self.client("autoscaling")
@@ -816,7 +1046,11 @@ class AWSEngine:
                             asg_map[iid] = asg_name
         except (ClientError, BotoCoreError, Exception) as exc:
             logger.info("ASG instance lookup skipped in %s: %s", self.region, exc)
+            if self._scan_cache is not None:
+                self._scan_cache["asg_instance_ids"] = {}
             return {}
+        if self._scan_cache is not None:
+            self._scan_cache["asg_instance_ids"] = asg_map
         return asg_map
 
     def scan_zombie_ec2(self) -> list:
@@ -825,13 +1059,41 @@ class AWSEngine:
         findings = []
 
         running = self._running_instances(ec2_client)
-        if running:
-            logger.info(
-                "EC2 idle scan in %s: evaluating %s running instance(s)",
-                self.region,
-                len(running),
-            )
-        asg_map = self._asg_instance_ids() if running else {}
+        if not running:
+            return findings
+
+        logger.info(
+            "EC2 idle scan in %s: evaluating %s running instance(s)",
+            self.region,
+            len(running),
+        )
+        asg_map = self._asg_instance_ids()
+
+        metric_queries: list[dict[str, Any]] = []
+        for instance in running:
+            instance_id = instance['InstanceId']
+            dims = [{'Name': 'InstanceId', 'Value': instance_id}]
+            metric_queries.append({
+                "key": (instance_id, "CPUUtilization"),
+                "namespace": "AWS/EC2",
+                "metric_name": "CPUUtilization",
+                "dimensions": dims,
+                "statistic": "Average",
+            })
+            metric_queries.append({
+                "key": (instance_id, "NetworkIn"),
+                "namespace": "AWS/EC2",
+                "metric_name": "NetworkIn",
+                "dimensions": dims,
+                "statistic": "Average",
+            })
+
+        metric_results = self._batch_metric_values(cw_client, metric_queries)
+        if self._scan_cache is not None:
+            cpu_cache = self._scan_cache["ec2_cpu_metrics"]
+            for instance in running:
+                iid = instance['InstanceId']
+                cpu_cache[iid] = list(metric_results.get((iid, "CPUUtilization"), []))
 
         for instance in running:
             instance_id = instance['InstanceId']
@@ -839,9 +1101,7 @@ class AWSEngine:
             age_hours = self._instance_age_hours(instance)
             asg_name = asg_map.get(instance_id)
 
-            averages = self._metric_averages(
-                cw_client, 'AWS/EC2', 'CPUUtilization', [{'Name': 'InstanceId', 'Value': instance_id}]
-            )
+            averages = metric_results.get((instance_id, "CPUUtilization"), [])
             if not averages:
                 # Brand-new hosts often have no datapoints yet — skip briefly.
                 # After the grace window, still surface them for manual review,
@@ -898,9 +1158,7 @@ class AWSEngine:
                 })
                 continue
 
-            net_in_avgs = self._metric_averages(
-                cw_client, 'AWS/EC2', 'NetworkIn', [{'Name': 'InstanceId', 'Value': instance_id}]
-            )
+            net_in_avgs = metric_results.get((instance_id, "NetworkIn"), [])
             max_avg_cpu = max(averages)
 
             if not net_in_avgs:
@@ -1147,11 +1405,10 @@ class AWSEngine:
         so a Mumbai-only scan still surfaces exposed buckets without
         duplicating findings on an all-regions run.
         """
-        s3_client = self.client('s3')
-        findings = []
+        s3_client = self._get_s3_client()
+        buckets = self._get_s3_buckets(s3_client)
 
-        buckets_response = s3_client.list_buckets()
-        for bucket in buckets_response.get('Buckets', []):
+        def _check_bucket(bucket: dict) -> list:
             bucket_name = bucket['Name']
 
             try:
@@ -1172,34 +1429,29 @@ class AWSEngine:
                     # AccessDenied and friends are logged rather than silently
                     # dropped, so a too-narrow IAM policy is diagnosable.
                     logger.info("Skipping bucket %s: %s", bucket_name, code or e)
-                    continue
+                    return []
 
-            if is_exposed:
-                bucket_region = "global"
-                try:
-                    loc = s3_client.get_bucket_location(Bucket=bucket_name)
-                    # us-east-1 returns LocationConstraint null.
-                    bucket_region = loc.get("LocationConstraint") or "us-east-1"
-                except ClientError as e:
-                    logger.info("Could not resolve region for bucket %s: %s", bucket_name, e)
+            if not is_exposed:
+                return []
 
-                findings.append({
-                    "resource_type": "S3_Bucket",
-                    "resource_id": bucket_name,
-                    "issue": "Public Access Block Disabled",
-                    "severity": "critical",
-                    "metrics": {
-                        "public_sharing_risk": "High",
-                        "actionable": True,
-                        "blocking_dependencies": [],
-                    },
-                    "region": bucket_region,
-                    "estimated_monthly_cost": 0,
-                    "recommendation": "Enable Public Access Block configuration to secure bucket contents.",
+            bucket_region = self._get_s3_bucket_region(s3_client, bucket_name)
+            return [{
+                "resource_type": "S3_Bucket",
+                "resource_id": bucket_name,
+                "issue": "Public Access Block Disabled",
+                "severity": "critical",
+                "metrics": {
+                    "public_sharing_risk": "High",
                     "actionable": True,
-                })
+                    "blocking_dependencies": [],
+                },
+                "region": bucket_region,
+                "estimated_monthly_cost": 0,
+                "recommendation": "Enable Public Access Block configuration to secure bucket contents.",
+                "actionable": True,
+            }]
 
-        return findings
+        return self._run_s3_bucket_checks(buckets, _check_bucket)
 
     @staticmethod
     def _policy_has_wildcard_allow(policy_doc: dict) -> tuple[bool, bool]:
@@ -1241,18 +1493,13 @@ class AWSEngine:
         ``scan_public_s3``). Every sub-check tolerates ``AccessDenied`` so
         existing minimal read-only roles keep working.
         """
-        s3_client = self.client("s3")
-        findings = []
+        s3_client = self._get_s3_client()
+        buckets = self._get_s3_buckets(s3_client)
 
-        buckets_response = s3_client.list_buckets()
-        for bucket in buckets_response.get("Buckets", []):
+        def _check_bucket(bucket: dict) -> list:
+            bucket_findings: list = []
             bucket_name = bucket["Name"]
-            bucket_region = "global"
-            try:
-                loc = s3_client.get_bucket_location(Bucket=bucket_name)
-                bucket_region = loc.get("LocationConstraint") or "us-east-1"
-            except ClientError as exc:
-                logger.info("Could not resolve region for bucket %s: %s", bucket_name, exc)
+            bucket_region = self._get_s3_bucket_region(s3_client, bucket_name)
 
             # 1. Bucket policy Principal: "*"
             try:
@@ -1262,7 +1509,7 @@ class AWSEngine:
                 if isinstance(policy_doc, dict):
                     has_public, conditional_only = self._policy_has_wildcard_allow(policy_doc)
                     if has_public:
-                        findings.append({
+                        bucket_findings.append({
                             "resource_type": "S3_Bucket",
                             "resource_id": bucket_name,
                             "issue": "Public Bucket Policy",
@@ -1303,7 +1550,7 @@ class AWSEngine:
             except ClientError as exc:
                 code = exc.response.get("Error", {}).get("Code", "")
                 if code == "ServerSideEncryptionConfigurationNotFoundError":
-                    findings.append({
+                    bucket_findings.append({
                         "resource_type": "S3_Bucket",
                         "resource_id": bucket_name,
                         "issue": "Missing Default Bucket Encryption",
@@ -1331,7 +1578,7 @@ class AWSEngine:
                 ver_resp = s3_client.get_bucket_versioning(Bucket=bucket_name)
                 status = ver_resp.get("Status") if isinstance(ver_resp, dict) else None
                 if status != "Enabled":
-                    findings.append({
+                    bucket_findings.append({
                         "resource_type": "S3_Bucket",
                         "resource_id": bucket_name,
                         "issue": "Bucket Versioning Disabled",
@@ -1367,7 +1614,7 @@ class AWSEngine:
                     for r in rules
                 )
                 if not has_abort_mpu:
-                    findings.append({
+                    bucket_findings.append({
                         "resource_type": "S3_Bucket",
                         "resource_id": bucket_name,
                         "issue": "Missing Incomplete Multipart Upload Lifecycle Rule",
@@ -1393,7 +1640,7 @@ class AWSEngine:
             except ClientError as exc:
                 code = exc.response.get("Error", {}).get("Code", "")
                 if code == "NoSuchLifecycleConfiguration":
-                    findings.append({
+                    bucket_findings.append({
                         "resource_type": "S3_Bucket",
                         "resource_id": bucket_name,
                         "issue": "Missing Incomplete Multipart Upload Lifecycle Rule",
@@ -1419,9 +1666,13 @@ class AWSEngine:
                 elif code != "AccessDenied":
                     logger.info("Skipping lifecycle check for bucket %s: %s", bucket_name, code or exc)
 
-        return findings
+            return bucket_findings
 
-    def _vpc_dependency_inventory(self, ec2_client, vpc_id: str) -> dict:
+        return self._run_s3_bucket_checks(buckets, _check_bucket)
+
+    def _vpc_dependency_inventory(
+        self, ec2_client, vpc_id: str, stop_if_active: bool = False
+    ) -> dict:
         """Collect what would block or need cleanup before DeleteVpc."""
 
         def _ids(items, key):
@@ -1434,12 +1685,40 @@ class AWSEngine:
                 logger.info("VPC %s: could not list %s: %s", vpc_id, label, e)
                 return []
 
+        def _early_inventory(eni_list, nat_list):
+            hard_blockers = []
+            if eni_list:
+                hard_blockers.append(f"{len(eni_list)} network interface(s)")
+            if nat_list:
+                hard_blockers.append(f"{len(nat_list)} NAT gateway(s)")
+            return {
+                "eni_count": len(eni_list),
+                "nat_gateway_count": len(nat_list),
+                "subnet_count": 0,
+                "internet_gateway_count": 0,
+                "endpoint_count": 0,
+                "peering_count": 0,
+                "vpn_gateway_count": 0,
+                "hard_blockers": hard_blockers,
+                "cleanup_items": [],
+                "subnet_ids": [],
+                "internet_gateway_ids": [],
+                "egress_only_igw_ids": [],
+                "custom_route_table_ids": [],
+                "non_default_sg_ids": [],
+                "non_default_acl_ids": [],
+                "route_tables": [],
+            }
+
         enis = _safe(
             "network interfaces",
             lambda: ec2_client.describe_network_interfaces(
                 Filters=[{"Name": "vpc-id", "Values": [vpc_id]}]
             ).get("NetworkInterfaces", []),
         )
+        if stop_if_active and enis:
+            return _early_inventory(enis, [])
+
         nat_gateways = _safe(
             "NAT gateways",
             lambda: [
@@ -1450,6 +1729,8 @@ class AWSEngine:
                 if g.get("State") not in ("deleted", "deleting")
             ],
         )
+        if stop_if_active and nat_gateways:
+            return _early_inventory(enis, nat_gateways)
         subnets = _safe(
             "subnets",
             lambda: ec2_client.describe_subnets(
@@ -1581,7 +1862,9 @@ class AWSEngine:
             for v in page.get("Vpcs", []):
                 vpc_id = v["VpcId"]
                 is_default = bool(v.get("IsDefault", False))
-                inventory = self._vpc_dependency_inventory(ec2_client, vpc_id)
+                inventory = self._vpc_dependency_inventory(
+                    ec2_client, vpc_id, stop_if_active=True
+                )
 
                 # Only surface VPCs with no live network attachments / NATs —
                 # those with ENIs are in active use.
@@ -1771,88 +2054,125 @@ class AWSEngine:
         cw_client = self.client('cloudwatch')
         rds_findings = []
 
+        available_dbs = []
         for page in rds_client.get_paginator('describe_db_instances').paginate():
             for db in page.get('DBInstances', []):
-                db_id = db['DBInstanceIdentifier']
-
                 if db['DBInstanceStatus'] != 'available':
                     continue
+                available_dbs.append(db)
 
-                connection_peaks = self._metric_averages(
-                    cw_client, 'AWS/RDS', 'DatabaseConnections',
-                    [{'Name': 'DBInstanceIdentifier', 'Value': db_id}], statistic='Maximum'
+        if not available_dbs:
+            return rds_findings
+
+        metric_queries = [
+            {
+                "key": db['DBInstanceIdentifier'],
+                "namespace": "AWS/RDS",
+                "metric_name": "DatabaseConnections",
+                "dimensions": [{'Name': 'DBInstanceIdentifier', 'Value': db['DBInstanceIdentifier']}],
+                "statistic": "Maximum",
+            }
+            for db in available_dbs
+        ]
+        metric_results = self._batch_metric_values(cw_client, metric_queries)
+
+        for db in available_dbs:
+            db_id = db['DBInstanceIdentifier']
+            connection_peaks = metric_results.get(db_id, [])
+            # Without datapoints there is no evidence the database is idle.
+            # Treating "no metrics" as "zero connections" flagged healthy
+            # databases whose metrics had not been published yet.
+            if not connection_peaks:
+                continue
+
+            if max(connection_peaks) == 0:
+                instance_class = db['DBInstanceClass']
+                engine = db.get("Engine") or ""
+                is_aurora = "aurora" in engine.lower()
+                deletion_protection = bool(db.get("DeletionProtection"))
+                blockers = []
+                if is_aurora:
+                    blockers.append("Aurora engines must be stopped via the cluster in AWS")
+                actionable = not is_aurora
+                recommendation = (
+                    "Snapshot the database, then stop or delete it if the workload is genuinely retired."
                 )
-                # Without datapoints there is no evidence the database is idle.
-                # Treating "no metrics" as "zero connections" flagged healthy
-                # databases whose metrics had not been published yet.
-                if not connection_peaks:
-                    continue
-
-                if max(connection_peaks) == 0:
-                    instance_class = db['DBInstanceClass']
-                    engine = db.get("Engine") or ""
-                    is_aurora = "aurora" in engine.lower()
-                    deletion_protection = bool(db.get("DeletionProtection"))
-                    blockers = []
-                    if is_aurora:
-                        blockers.append("Aurora engines must be stopped via the cluster in AWS")
-                    actionable = not is_aurora
+                if is_aurora:
                     recommendation = (
-                        "Snapshot the database, then stop or delete it if the workload is genuinely retired."
+                        "This Aurora database looks idle, but Tuff will not stop it directly. "
+                        "Stop or delete the Aurora cluster in the AWS console."
                     )
-                    if is_aurora:
-                        recommendation = (
-                            "This Aurora database looks idle, but Tuff will not stop it directly. "
-                            "Stop or delete the Aurora cluster in the AWS console."
-                        )
-                    elif deletion_protection:
-                        recommendation += (
-                            " Deletion protection is enabled — Tuff can still stop it, but "
-                            "termination from AWS requires disabling protection first."
-                        )
-                    rds_findings.append({
-                        "resource_type": "RDS",
-                        "resource_id": db_id,
-                        "issue": "Idle Database Instance",
-                        "severity": "high",
-                        "metrics": {
-                            "engine": engine,
-                            "instance_class": instance_class,
-                            "max_connections_observed": max(connection_peaks),
-                            "observation_days": LOOKBACK_DAYS,
-                            "multi_az": db.get('MultiAZ', False),
-                            "deletion_protection": deletion_protection,
-                            "actionable": actionable,
-                            "blocking_dependencies": blockers,
-                        },
-                        "region": self.region,
-                        "recommendation": recommendation,
-                        "estimated_monthly_cost": _monthly_rds_cost(
-                            instance_class,
-                            region=self.region,
-                            multi_az=bool(db.get("MultiAZ", False)),
-                            db=self._db,
-                        ),
+                elif deletion_protection:
+                    recommendation += (
+                        " Deletion protection is enabled — Tuff can still stop it, but "
+                        "termination from AWS requires disabling protection first."
+                    )
+                rds_findings.append({
+                    "resource_type": "RDS",
+                    "resource_id": db_id,
+                    "issue": "Idle Database Instance",
+                    "severity": "high",
+                    "metrics": {
+                        "engine": engine,
+                        "instance_class": instance_class,
+                        "max_connections_observed": max(connection_peaks),
+                        "observation_days": LOOKBACK_DAYS,
+                        "multi_az": db.get('MultiAZ', False),
+                        "deletion_protection": deletion_protection,
                         "actionable": actionable,
-                    })
+                        "blocking_dependencies": blockers,
+                    },
+                    "region": self.region,
+                    "recommendation": recommendation,
+                    "estimated_monthly_cost": _monthly_rds_cost(
+                        instance_class,
+                        region=self.region,
+                        multi_az=bool(db.get("MultiAZ", False)),
+                        db=self._db,
+                    ),
+                    "actionable": actionable,
+                })
         return rds_findings
 
     def scan_scaling_candidates(self) -> list:
         ec2_client = self.client('ec2')
-        cw_client = self.client('cloudwatch')
         findings = []
 
         running = self._running_instances(ec2_client)
-        asg_map = self._asg_instance_ids() if running else {}
+        if not running:
+            return findings
+        asg_map = self._asg_instance_ids()
+
+        cpu_cache = self._scan_cache["ec2_cpu_metrics"] if self._scan_cache is not None else None
+        cpu_by_instance: dict[str, list] = {}
+        missing_queries: list[dict[str, Any]] = []
+        for instance in running:
+            instance_id = instance['InstanceId']
+            if cpu_cache is not None and instance_id in cpu_cache:
+                cpu_by_instance[instance_id] = cpu_cache[instance_id]
+            else:
+                missing_queries.append({
+                    "key": instance_id,
+                    "namespace": "AWS/EC2",
+                    "metric_name": "CPUUtilization",
+                    "dimensions": [{'Name': 'InstanceId', 'Value': instance_id}],
+                    "statistic": "Average",
+                })
+
+        if missing_queries:
+            cw_client = self.client('cloudwatch')
+            fetched = self._batch_metric_values(cw_client, missing_queries)
+            for iid, vals in fetched.items():
+                cpu_by_instance[iid] = vals
+                if cpu_cache is not None:
+                    cpu_cache[iid] = list(vals)
 
         for instance in running:
             instance_id = instance['InstanceId']
             current_type = instance['InstanceType']
             asg_name = asg_map.get(instance_id)
 
-            averages = self._metric_averages(
-                cw_client, 'AWS/EC2', 'CPUUtilization', [{'Name': 'InstanceId', 'Value': instance_id}]
-            )
+            averages = cpu_by_instance.get(instance_id, [])
             if not averages:
                 continue
 
@@ -1923,17 +2243,35 @@ class AWSEngine:
             if not isinstance(next_token, str) or not next_token:
                 break
 
-        for gw in nat_gateways:
-            if gw.get("State") != "available":
-                continue
+        available_gws = [gw for gw in nat_gateways if gw.get("State") == "available"]
+        if not available_gws:
+            return findings
+
+        metric_queries: list[dict[str, Any]] = []
+        for gw in available_gws:
             nat_id = gw["NatGatewayId"]
             dims = [{"Name": "NatGatewayId", "Value": nat_id}]
-            out_pts = self._metric_averages(
-                cw_client, "AWS/NATGateway", "BytesOutToDestination", dims, statistic="Sum"
-            )
-            in_pts = self._metric_averages(
-                cw_client, "AWS/NATGateway", "BytesInFromSource", dims, statistic="Sum"
-            )
+            metric_queries.append({
+                "key": (nat_id, "BytesOutToDestination"),
+                "namespace": "AWS/NATGateway",
+                "metric_name": "BytesOutToDestination",
+                "dimensions": dims,
+                "statistic": "Sum",
+            })
+            metric_queries.append({
+                "key": (nat_id, "BytesInFromSource"),
+                "namespace": "AWS/NATGateway",
+                "metric_name": "BytesInFromSource",
+                "dimensions": dims,
+                "statistic": "Sum",
+            })
+
+        metric_results = self._batch_metric_values(cw_client, metric_queries)
+
+        for gw in available_gws:
+            nat_id = gw["NatGatewayId"]
+            out_pts = metric_results.get((nat_id, "BytesOutToDestination"), [])
+            in_pts = metric_results.get((nat_id, "BytesInFromSource"), [])
 
             if not out_pts and not in_pts:
                 age_hours = self._resource_age_hours(gw.get("CreateTime"))
@@ -2118,6 +2456,8 @@ class AWSEngine:
             if not isinstance(marker, str) or not marker:
                 break
 
+        eligible_lbs = []
+        metric_queries: list[dict[str, Any]] = []
         for lb in load_balancers:
             lb_type = (lb.get("Type") or "").lower()
             if lb_type not in ("application", "network"):
@@ -2131,14 +2471,23 @@ class AWSEngine:
             dim_value = lb_arn.split(":loadbalancer/", 1)[-1] if ":loadbalancer/" in lb_arn else lb_name
             namespace = "AWS/ApplicationELB" if lb_type == "application" else "AWS/NetworkELB"
             metric_name = "RequestCount" if lb_type == "application" else "ActiveFlowCount"
+            idx = len(eligible_lbs)
+            eligible_lbs.append((idx, lb, lb_type, lb_arn, lb_name, metric_name))
+            metric_queries.append({
+                "key": idx,
+                "namespace": namespace,
+                "metric_name": metric_name,
+                "dimensions": [{"Name": "LoadBalancer", "Value": dim_value}],
+                "statistic": "Sum",
+            })
 
-            pts = self._metric_averages(
-                cw_client,
-                namespace,
-                metric_name,
-                [{"Name": "LoadBalancer", "Value": dim_value}],
-                statistic="Sum",
-            )
+        if not eligible_lbs:
+            return findings
+
+        metric_results = self._batch_metric_values(cw_client, metric_queries)
+
+        for idx, lb, lb_type, lb_arn, lb_name, metric_name in eligible_lbs:
+            pts = metric_results.get(idx, [])
             if not pts:
                 age_hours = self._resource_age_hours(lb.get("CreatedTime"))
                 if age_hours is not None and age_hours < MIN_INSTANCE_METRICS_AGE_HOURS:
@@ -2503,6 +2852,8 @@ class AWSEngine:
             if not isinstance(next_token, str) or not next_token:
                 break
 
+        eligible_sm_endpoints = []
+        sm_metric_queries: list[dict[str, Any]] = []
         for ep in endpoints:
             endpoint_name = ep.get("EndpointName")
             if not endpoint_name:
@@ -2517,13 +2868,20 @@ class AWSEngine:
             if age_hours is not None and age_hours < MIN_INSTANCE_METRICS_AGE_HOURS:
                 continue
 
-            inv_pts = self._metric_averages(
-                cw,
-                "AWS/SageMaker",
-                "Invocations",
-                [{"Name": "EndpointName", "Value": endpoint_name}],
-                statistic="Sum",
-            )
+            idx = len(eligible_sm_endpoints)
+            eligible_sm_endpoints.append((idx, ep, ep_desc, endpoint_name))
+            sm_metric_queries.append({
+                "key": idx,
+                "namespace": "AWS/SageMaker",
+                "metric_name": "Invocations",
+                "dimensions": [{"Name": "EndpointName", "Value": endpoint_name}],
+                "statistic": "Sum",
+            })
+
+        sm_metric_results = self._batch_metric_values(cw, sm_metric_queries) if sm_metric_queries else {}
+
+        for idx, ep, ep_desc, endpoint_name in eligible_sm_endpoints:
+            inv_pts = sm_metric_results.get(idx, [])
             missing_metrics = not inv_pts
             total_invocations = None if missing_metrics else float(sum(inv_pts))
             if total_invocations is not None and total_invocations > 0.0:
@@ -2626,6 +2984,8 @@ class AWSEngine:
                 if not isinstance(next_token, str) or not next_token:
                     break
 
+            eligible_bedrock = []
+            bedrock_queries: list[dict[str, Any]] = []
             for item in summaries:
                 if item.get("status") != "InService":
                     continue
@@ -2633,22 +2993,30 @@ class AWSEngine:
                 if not model_name:
                     continue
                 model_metric_id = item.get("provisionedModelArn") or model_name
+                idx = len(eligible_bedrock)
+                eligible_bedrock.append((idx, item, model_name))
+                bedrock_queries.append({
+                    "key": idx,
+                    "namespace": "AWS/Bedrock",
+                    "metric_name": "Invocations",
+                    "dimensions": [{"Name": "ModelId", "Value": model_metric_id}],
+                    "statistic": "Sum",
+                })
+
+            bedrock_results: dict[Any, list] = {}
+            if bedrock_queries:
                 try:
-                    bedrock_pts = self._metric_averages(
-                        cw,
-                        "AWS/Bedrock",
-                        "Invocations",
-                        [{"Name": "ModelId", "Value": model_metric_id}],
-                        statistic="Sum",
-                    )
+                    bedrock_results = self._batch_metric_values(cw, bedrock_queries)
                 except (ClientError, BotoCoreError, Exception) as exc:
                     logger.info(
-                        "Bedrock CloudWatch check skipped for %s in %s: %s",
-                        model_name,
+                        "Bedrock CloudWatch check skipped in %s: %s",
                         self.region,
                         exc,
                     )
-                    continue
+                    eligible_bedrock = []
+
+            for idx, item, model_name in eligible_bedrock:
+                bedrock_pts = bedrock_results.get(idx, [])
 
                 # Skip when CloudWatch has no datapoints or shows active invocations.
                 if not bedrock_pts:
@@ -2881,15 +3249,23 @@ class AWSEngine:
 
         all_findings = []
         failures = []
-        for _group, label, scanner in scanners:
-            try:
-                all_findings.extend(scanner())
-            except (ClientError, BotoCoreError) as e:
-                logger.warning("%s scan failed in %s: %s", label, self.region, e)
-                failures.append(label)
-            except Exception as e:
-                logger.exception("%s scan raised unexpectedly in %s: %s", label, self.region, e)
-                failures.append(label)
+        self._scan_cache = {
+            "clients": {},
+            "ec2_cpu_metrics": {},
+            "get_metric_data_unavailable": False,
+        }
+        try:
+            for _group, label, scanner in scanners:
+                try:
+                    all_findings.extend(scanner())
+                except (ClientError, BotoCoreError) as e:
+                    logger.warning("%s scan failed in %s: %s", label, self.region, e)
+                    failures.append(label)
+                except Exception as e:
+                    logger.exception("%s scan raised unexpectedly in %s: %s", label, self.region, e)
+                    failures.append(label)
+        finally:
+            self._scan_cache = None
 
         if failures and len(failures) == len(scanners):
             raise RuntimeError(
