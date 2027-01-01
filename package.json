@@ -10,7 +10,8 @@
     "type-check": "tsc --noEmit",
     "test:unit": "vitest run",
     "validate": "npm run type-check && npm run lint",
-    "test": "npm run validate && npm run test:unit"
+    "test": "npm run validate && npm run test:unit",
+    "check:public-bundles": "node scripts/check-public-bundles.mjs"
   },
   "dependencies": {
     "@firebase/app": "^0.14.12",

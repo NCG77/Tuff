@@ -28,12 +28,12 @@ vi.mock("@/app/context/AuthContext", () => ({
   }),
 }));
 
-vi.mock("@/app/src/login_page/login.module.css", () => ({ default: {} }));
-vi.mock("@/app/src/signup_page/index.module.css", () => ({ default: {} }));
-vi.mock("@/app/src/main_page/page.module.css", () => ({ default: {} }));
+vi.mock("@/app/src/(auth)/login_page/login.module.css", () => ({ default: {} }));
+vi.mock("@/app/src/(auth)/signup_page/index.module.css", () => ({ default: {} }));
+vi.mock("@/app/src/(auth)/main_page/page.module.css", () => ({ default: {} }));
 
-import Login from "@/app/src/login_page/page";
-import SignupPage from "@/app/src/signup_page/page";
+import Login from "@/app/src/(auth)/login_page/page";
+import SignupPage from "@/app/src/(auth)/signup_page/page";
 import ReportBuilderModal from "@/app/components/ReportBuilderModal";
 import AlertsPanel from "@/app/components/AlertsPanel";
 import AwsConnectForm from "@/app/components/AwsConnectForm";
