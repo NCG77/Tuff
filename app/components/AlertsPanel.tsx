@@ -394,7 +394,7 @@ export default function AlertsPanel({
       <div className={`${styles.largeCard} ${styles.digestCard}`}>
         <div className={styles.cardHeader}>
           <div>
-            <h3>Slack, Discord &amp; Email Drift Digest</h3>
+            <h2>Slack, Discord &amp; Email Drift Digest</h2>
             <p className={styles.digestSubtitle}>
               Deliver weekly FinOps savings summaries and security drift alerts to Slack,
               Discord webhooks, or email addresses.
@@ -526,7 +526,7 @@ export default function AlertsPanel({
       <div className={`${styles.largeCard} ${styles.digestCard}`}>
         <div className={styles.cardHeader}>
           <div>
-            <h3>Self-Serve Scheduled Scans</h3>
+            <h2>Self-Serve Scheduled Scans</h2>
             <p className={styles.digestSubtitle}>
               Run automated daily or weekly scans across selected AWS regions and optionally
               dispatch drift digests.
@@ -678,7 +678,7 @@ export default function AlertsPanel({
 
       <div className={`${styles.largeCard} ${styles.alertConfigCard}`}>
         <div className={styles.cardHeader}>
-          <h3>Configure Alerts</h3>
+          <h2>Configure Alerts</h2>
           {!alertsLocked && (
             <button
               type="button"
@@ -839,7 +839,7 @@ export default function AlertsPanel({
 
       <div className={`${styles.largeCard} ${styles.alertHistoryCard}`}>
         <div className={styles.cardHeader}>
-          <h3>Triggered Alerts ({triggeredAlerts.length})</h3>
+          <h2>Triggered Alerts ({triggeredAlerts.length})</h2>
           {triggeredAlerts.length > 0 && (
             <span className={styles.headerMetaText}>newest first</span>
           )}

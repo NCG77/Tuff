@@ -75,13 +75,14 @@ export default function SignupPage() {
 
   return (
     <div className={styles.page}>
-      <div className={styles.topBar}>
+      <header className={styles.topBar}>
         <Link href="/src/landing_page" className={styles.logoLink} aria-label="Back to Tuff">
           ← Back
         </Link>
         <ThemeToggle />
-      </div>
-      <div className={styles.left}>
+      </header>
+      <main id="main-content" tabIndex={-1} className={styles.main}>
+        <div className={styles.left}>
         <div className={styles.card}>
           <h1 className={styles.title}>Create Account</h1>
           <p className={styles.subtitle}>Get started with Tuff</p>
@@ -191,16 +192,17 @@ export default function SignupPage() {
         </div>
       </div>
 
-      <div className={styles.right}>
-        <div className={styles.brand}>
-          <span>KNOW ABOUT WHERE YOU SPEND</span>
-          <h1>Tuff: Your AI-Powered Cloud Cost Optimizer</h1>
-          <p>
-            Tuff analyzes and provides insights into your cloud spending, helping you optimize
-            costs and improve efficiency.
-          </p>
+        <div className={styles.right}>
+          <div className={styles.brand}>
+            <span>KNOW ABOUT WHERE YOU SPEND</span>
+            <h2>Tuff: Your AI-Powered Cloud Cost Optimizer</h2>
+            <p>
+              Tuff analyzes and provides insights into your cloud spending, helping you optimize
+              costs and improve efficiency.
+            </p>
+          </div>
         </div>
-      </div>
+      </main>
     </div>
   );
 }

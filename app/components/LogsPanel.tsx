@@ -172,7 +172,7 @@ export default function LogsPanel({ actionHistory }: LogsPanelProps) {
     <div className={`${styles.largeCard} ${styles.logsCard}`}>
       <div className={styles.cardHeader}>
         <div>
-          <h3>Audit Trail &amp; Scan History</h3>
+          <h2>Audit Trail &amp; Scan History</h2>
           {currentCount > 0 && (
             <span className={styles.headerMetaText}>
               {currentCount} record{currentCount === 1 ? "" : "s"} · newest first

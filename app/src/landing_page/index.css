@@ -378,6 +378,7 @@ nav.nav-bar.nav-scrolled .hamburger span {
   text-transform: uppercase;
   color: var(--text-muted);
   white-space: nowrap;
+  margin: 0;
 }
 
 .section-rule {

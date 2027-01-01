@@ -602,7 +602,7 @@ export default function FindingsPanel({
     <div className={`${styles.largeCard} ${styles.findingsCard}`}>
       <div className={`${styles.cardHeader} ${styles.findingsHeader}`}>
         <div className={styles.findingsTopRow}>
-          <h3>Cloud Resources Requiring Action</h3>
+          <h2>Cloud Resources Requiring Action</h2>
           <div className={styles.findingsControls}>
             {availableRegions.length > 1 && (
               <select
