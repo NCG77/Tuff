@@ -1588,6 +1588,102 @@ class TestMCPHttpMultiTenantHardening:
             assert mock_ec2.delete_volume.call_count == 1
 
     @patch("mcp_server.AWSEngine")
+    def test_http_remediate_rejects_cross_connection_and_switched_default_token_replay(
+        self, mock_engine_cls, http_db
+    ):
+        from db import AwsConnection, ExecutionLog
+
+        staging_id = self._seed_connection(
+            http_db,
+            user_id="tenant-multi",
+            role_arn="arn:aws:iam::111111111111:role/StagingRole",
+            external_id="ext-staging",
+            is_default=True,
+        )
+        prod_id = self._seed_connection(
+            http_db,
+            user_id="tenant-multi",
+            role_arn="arn:aws:iam::222222222222:role/ProdRole",
+            external_id="ext-prod",
+            is_default=False,
+        )
+        self._seed_subscription(http_db, "tenant-multi", tier="startup")
+
+        mock_engine = MagicMock(spec=AWSEngine)
+        mock_engine.set_log_group_retention.return_value = "Updated log retention to 30 days."
+        mock_engine_cls.return_value = mock_engine
+
+        with patch.object(mcp_server, "ALLOW_WRITE", True), \
+             self._http_context("tenant-multi"):
+            # 1. Prepare on staging, attempt replay on prod -> blocked_invalid_confirmation.
+            prep = tuff_prepare_remediation(
+                resource_id="/aws/lambda/shared-fn",
+                action_type="set_log_retention",
+                region="us-east-1",
+                connection_id=staging_id,
+            )
+            assert prep["status"] == "prepared"
+            token = prep["confirmation_token"]
+
+            cross = tuff_remediate_resource(
+                resource_id="/aws/lambda/shared-fn",
+                action_type="set_log_retention",
+                region="us-east-1",
+                dry_run=False,
+                confirmation_token=token,
+                connection_id=prod_id,
+            )
+            assert cross["status"] == "blocked_invalid_confirmation"
+            mock_engine.set_log_group_retention.assert_not_called()
+
+            # Token remains unconsumed and succeeds against staging.
+            ok = tuff_remediate_resource(
+                resource_id="/aws/lambda/shared-fn",
+                action_type="set_log_retention",
+                region="us-east-1",
+                dry_run=False,
+                confirmation_token=token,
+                connection_id=staging_id,
+            )
+            assert ok["status"] == "executed"
+            assert mock_engine.set_log_group_retention.call_count == 1
+
+            # 2. Prepare with default connection (staging), switch default to prod, replay with connection_id=None.
+            prep_default = tuff_prepare_remediation(
+                resource_id="/aws/lambda/default-fn",
+                action_type="set_log_retention",
+                region="us-east-1",
+            )
+            assert prep_default["status"] == "prepared"
+
+            db = http_db()
+            try:
+                db.query(AwsConnection).filter_by(id=staging_id).update({"is_default": False})
+                db.query(AwsConnection).filter_by(id=prod_id).update({"is_default": True})
+                db.commit()
+            finally:
+                db.close()
+
+            switched = tuff_remediate_resource(
+                resource_id="/aws/lambda/default-fn",
+                action_type="set_log_retention",
+                region="us-east-1",
+                dry_run=False,
+                confirmation_token=prep_default["confirmation_token"],
+            )
+            assert switched["status"] == "blocked_invalid_confirmation"
+            assert mock_engine.set_log_group_retention.call_count == 1
+
+        # Verify ExecutionLog recorded the resolved staging connection_id.
+        db = http_db()
+        try:
+            logs = db.query(ExecutionLog).filter_by(user_id="tenant-multi").all()
+            assert len(logs) == 1
+            assert logs[0].connection_id == staging_id
+        finally:
+            db.close()
+
+    @patch("mcp_server.AWSEngine")
     def test_prepare_release_eip_warns_no_snapshot_rollback(self, mock_engine_cls, http_db):
         self._seed_connection(
             http_db,

@@ -3096,6 +3096,7 @@ def execute_remediation(
                 region=request.region,
                 action_type=request.action_type,
                 target_type=request.target_type,
+                connection_id=creds.get("connection_id"),
             )
         except ConfirmationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

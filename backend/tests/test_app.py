@@ -1062,6 +1062,113 @@ class TestAnalyzeExecuteAndIamRoutes:
         )
         assert replay_res.status_code == 400
 
+    def test_execute_rejects_cross_connection_and_switched_default_token_replay(self, isolated_api):
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+
+        staging_role = "arn:aws:iam::111111111111:role/TuffStagingRole"
+        prod_role = "arn:aws:iam::222222222222:role/TuffProdRole"
+        with SessionCls() as db:
+            staging_conn = AwsConnection(
+                user_id=uid,
+                external_id="ext-staging-1",
+                role_arn=staging_role,
+                region="us-east-1",
+                is_default=True,
+            )
+            prod_conn = AwsConnection(
+                user_id=uid,
+                external_id="ext-prod-2",
+                role_arn=prod_role,
+                region="us-east-1",
+                is_default=False,
+            )
+            db.add_all([staging_conn, prod_conn])
+            db.commit()
+            staging_id = staging_conn.id
+            prod_id = prod_conn.id
+
+        mock_engine = MagicMock(spec=app_module.AWSEngine)
+        mock_engine.set_log_group_retention.return_value = "Updated log retention to 30 days."
+
+        # 1. Confirm against staging role, attempt replay against prod role -> 400, no AWS mutation.
+        with patch("app.AWSEngine", return_value=mock_engine):
+            confirm_res = tc.post(
+                "/api/execute/confirm",
+                json={
+                    "role_arn": staging_role,
+                    "region": "us-east-1",
+                    "resource_id": "/aws/lambda/shared-service",
+                    "action_type": "set_log_retention",
+                },
+            )
+        assert confirm_res.status_code == 200
+        token = confirm_res.json()["confirmation_token"]
+
+        with patch("app.AWSEngine", return_value=mock_engine):
+            cross_res = tc.post(
+                "/api/execute",
+                json={
+                    "role_arn": prod_role,
+                    "region": "us-east-1",
+                    "resource_id": "/aws/lambda/shared-service",
+                    "action_type": "set_log_retention",
+                    "dry_run": False,
+                    "confirmation_token": token,
+                },
+            )
+        assert cross_res.status_code == 400
+        mock_engine.set_log_group_retention.assert_not_called()
+
+        # Token was NOT consumed by the rejected cross-account attempt, so staging still succeeds.
+        with patch("app.AWSEngine", return_value=mock_engine):
+            ok_res = tc.post(
+                "/api/execute",
+                json={
+                    "role_arn": staging_role,
+                    "region": "us-east-1",
+                    "resource_id": "/aws/lambda/shared-service",
+                    "action_type": "set_log_retention",
+                    "dry_run": False,
+                    "confirmation_token": token,
+                },
+            )
+        assert ok_res.status_code == 200
+        assert mock_engine.set_log_group_retention.call_count == 1
+
+        # 2. Confirm using default connection (staging), switch default to prod, execute without role_arn -> 400.
+        with patch("app.AWSEngine", return_value=mock_engine):
+            default_confirm = tc.post(
+                "/api/execute/confirm",
+                json={
+                    "region": "us-east-1",
+                    "resource_id": "/aws/lambda/default-switch",
+                    "action_type": "set_log_retention",
+                },
+            )
+        assert default_confirm.status_code == 200
+        default_token = default_confirm.json()["confirmation_token"]
+
+        with SessionCls() as db:
+            db.query(AwsConnection).filter_by(id=staging_id).update({"is_default": False})
+            db.query(AwsConnection).filter_by(id=prod_id).update({"is_default": True})
+            db.commit()
+
+        with patch("app.AWSEngine", return_value=mock_engine):
+            switched_res = tc.post(
+                "/api/execute",
+                json={
+                    "region": "us-east-1",
+                    "resource_id": "/aws/lambda/default-switch",
+                    "action_type": "set_log_retention",
+                    "dry_run": False,
+                    "confirmation_token": default_token,
+                },
+            )
+        assert switched_res.status_code == 400
+        assert mock_engine.set_log_group_retention.call_count == 1
+
 
 @pytest.fixture()
 def gateway(monkeypatch):
