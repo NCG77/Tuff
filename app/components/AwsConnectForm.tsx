@@ -34,6 +34,8 @@ import type {
   TierEntitlements,
 } from "@/app/lib/types";
 
+export type AwsSectionTab = "connect" | "accounts" | "webhooks";
+
 interface AwsConnectFormProps {
   onScanComplete: (
     findings: Finding[],
@@ -47,6 +49,14 @@ interface AwsConnectFormProps {
   entitlements?: TierEntitlements | null;
   useAi?: boolean;
   onToggleUseAi?: (next: boolean) => void;
+  /** When true (e.g. triggered from an unconfigured scan prompt), default to Connect Account. */
+  preferConnectTab?: boolean;
+  /** Optional initial tab override (primarily for tests or direct deep-linking). */
+  initialSectionTab?: AwsSectionTab;
+  /** Notifies parent dialog when a scan starts or stops so dismissal can be guarded. */
+  onScanningChange?: (scanning: boolean) => void;
+  /** Renders without outer card chrome when hosted inside AccessibleDialog. */
+  isDialog?: boolean;
 }
 
 const REGIONS = [
@@ -74,6 +84,10 @@ export default function AwsConnectForm({
   entitlements,
   useAi,
   onToggleUseAi,
+  preferConnectTab = false,
+  initialSectionTab,
+  onScanningChange,
+  isDialog = false,
 }: AwsConnectFormProps) {
   const { user } = useAuth();
   const formErrorId = useId();
@@ -92,7 +106,17 @@ export default function AwsConnectForm({
   }, [user]);
 
   const [onboarding, setOnboarding] = useState<AwsOnboardingData | null>(null);
-  const [loadingOnboarding, setLoadingOnboarding] = useState(false);
+  const [onboardingLoadedUid, setOnboardingLoadedUid] = useState<string | null>(null);
+  const [reloadingOnboarding, setReloadingOnboarding] = useState(false);
+  const loadingOnboarding = Boolean(
+    reloadingOnboarding || (user && onboardingLoadedUid !== user.uid),
+  );
+  const [activeSectionTab, setActiveSectionTab] = useState<AwsSectionTab>(() => {
+    if (initialSectionTab) return initialSectionTab;
+    if (preferConnectTab) return "connect";
+    return (awsAccountsCount ?? 0) > 0 ? "accounts" : "connect";
+  });
+  const userSelectedTabRef = useRef(Boolean(initialSectionTab));
   const [roleArn, setRoleArn] = useState(initial.roleArn);
   const [accountAlias, setAccountAlias] = useState(initial.accountAlias);
   const [region, setRegion] = useState(initial.region);
@@ -134,9 +158,18 @@ export default function AwsConnectForm({
   );
   const connectedCount = onboarding ? savedConnections.length : (awsAccountsCount ?? 0);
 
+  const handleSectionTabChange = useCallback((nextTab: AwsSectionTab) => {
+    userSelectedTabRef.current = true;
+    setActiveSectionTab(nextTab);
+  }, []);
+
   const applyOnboardingData = useCallback(
     (data: AwsOnboardingData) => {
       setOnboarding(data);
+      const saved = (data.connections ?? []).filter((c) => Boolean(c.role_arn));
+      if (!preferConnectTab && !userSelectedTabRef.current) {
+        setActiveSectionTab(saved.length > 0 ? "accounts" : "connect");
+      }
       if (!user) return;
       const savedConn =
         data.connections?.find((c) => c.is_default && c.role_arn) ||
@@ -155,7 +188,7 @@ export default function AwsConnectForm({
         setHasStoredConnection(true);
       }
     },
-    [user],
+    [user, preferConnectTab],
   );
 
   const requestOnboarding = useCallback(async (signal?: AbortSignal) => {
@@ -177,6 +210,7 @@ export default function AwsConnectForm({
   }, [user]);
 
   const fetchOnboarding = useCallback((signal?: AbortSignal): Promise<AwsOnboardingData | null> => {
+    const currentUid = user?.uid ?? null;
     return requestOnboarding(signal).then(result => {
       if (!result || signal?.aborted) return null;
       if (!result.data) {
@@ -192,15 +226,22 @@ export default function AwsConnectForm({
       }
       return null;
     }).finally(() => {
-      if (!signal?.aborted) setLoadingOnboarding(false);
+      if (!signal?.aborted) {
+        if (currentUid) setOnboardingLoadedUid(currentUid);
+        setReloadingOnboarding(false);
+      }
     });
-  }, [requestOnboarding, applyOnboardingData]);
+  }, [user, requestOnboarding, applyOnboardingData]);
 
   useEffect(() => {
     const controller = new AbortController();
     void fetchOnboarding(controller.signal);
     return () => controller.abort();
   }, [fetchOnboarding]);
+
+  useEffect(() => {
+    onScanningChange?.(scanning);
+  }, [scanning, onScanningChange]);
 
   useEffect(() => {
     if (!scanning) return;
@@ -266,7 +307,7 @@ export default function AwsConnectForm({
 
   const handleReloadOnboarding = async () => {
     setError("");
-    setLoadingOnboarding(true);
+    setReloadingOnboarding(true);
     announce("Reloading onboarding stack details.");
     const data = await fetchOnboarding();
     if (data) {
@@ -657,222 +698,8 @@ export default function AwsConnectForm({
   const canDevScan =
     !scanning && devAccessKey.trim().length > 0 && devSecretKey.trim().length > 0;
 
-  return (
-    <div className={styles.awsCard}>
-      {scanning && (
-        <div role="status" aria-live="polite" className={styles.awsScanToast}>
-          <div className={styles.awsScanToastIcon}>{showSlowNotice ? "⚠️" : "⏳"}</div>
-          <div>
-            <p className={styles.awsScanToastTitle}>
-              {showSlowNotice ? "Still working" : "Scanning your AWS account"}
-            </p>
-            <p className={styles.awsScanToastText}>
-              {showSlowNotice
-                ? "Large accounts and all-region scans can take several minutes."
-                : region === "all"
-                  ? "Reading every region — this usually takes 1-3 minutes."
-                  : "Assuming IAM role and reading CloudWatch metrics."}
-            </p>
-            <button
-              type="button"
-              onClick={() => abortRef.current?.abort()}
-              className={styles.awsCancelScanBtn}
-            >
-              Cancel scan
-            </button>
-          </div>
-        </div>
-      )}
-
-      <h3 className={styles.awsTitle}>
-        Cross-Account IAM Role Onboarding (sts:AssumeRole)
-      </h3>
-
-      {error && (
-        <p id={formErrorId} role="alert" className={styles.awsError}>
-          {error}
-        </p>
-      )}
-      {success && (
-        <p role="status" className={styles.awsSuccess}>
-          ✓ {success}
-        </p>
-      )}
-
-      {entitlements?.portfolio_rollup && (
-        <div className={styles.connectionsCard} style={{ marginBottom: "1rem" }}>
-          <div className={styles.connectionsHeader}>
-            <p className={styles.connectionsTitle}>Agency Portfolio Summary (All Accounts)</p>
-            {portfolio && (
-              <span className={styles.connectionsQuota}>
-                {portfolio.accounts_count} account{portfolio.accounts_count === 1 ? "" : "s"}
-              </span>
-            )}
-          </div>
-          {loadingPortfolio ? (
-            <p className={styles.onboardingStepDesc}>Loading cross-account rollup…</p>
-          ) : !portfolio ? (
-            <p className={styles.onboardingStepDesc}>
-              Portfolio summary will appear once at least one client account has scan history.
-            </p>
-          ) : (
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: "0.75rem" }}>
-              <div className={styles.insightBox} style={{ margin: 0 }}>
-                <div className={styles.insightLabel}>Connected</div>
-                <div className={styles.findingId}>{portfolio.accounts_count}</div>
-              </div>
-              <div className={styles.insightBox} style={{ margin: 0 }}>
-                <div className={styles.insightLabel}>Total Findings</div>
-                <div className={styles.findingId}>{portfolio.total_findings}</div>
-              </div>
-              <div className={styles.insightBox} style={{ margin: 0 }}>
-                <div className={styles.insightLabel}>Monthly Waste</div>
-                <div className={styles.findingId}>
-                  {formatCurrency(portfolio.total_monthly_waste ?? 0)}
-                </div>
-              </div>
-              <div className={styles.insightBox} style={{ margin: 0 }}>
-                <div className={styles.insightLabel}>Security Drift</div>
-                <div className={styles.findingId}>{portfolio.total_security_drift ?? 0}</div>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
-      {generatedWebhookToken && (
-        <FormField
-          label={`One-Time EventBridge / SNS Token — ${generatedWebhookToken.connectionLabel}`}
-          labelClassName={styles.insightLabel}
-          hint={
-            <>
-              Copy this token now and pass it in the <code>X-Tuff-Webhook-Token</code> header. For
-              security, Tuff stores only a hash and will not show this value again.
-            </>
-          }
-          hintClassName={styles.insightText}
-          hintPosition="before"
-          className={`${styles.insightBox} ${styles.insightBoxAccent}`}
-          style={{ marginBottom: "1rem" }}
-        >
-          {(fieldProps) => (
-            <div className={styles.externalIdRow}>
-              <input
-                {...fieldProps}
-                type="text"
-                readOnly
-                value={generatedWebhookToken.token}
-                onFocus={(e) => e.currentTarget.select()}
-                className={`${styles.awsInput} ${styles.externalIdInput}`}
-              />
-              <button
-                type="button"
-                onClick={() => handleCopy("webhook_token", generatedWebhookToken.token)}
-                className={styles.copyChipBtn}
-              >
-                {copiedField === "webhook_token" ? "Copied ✓" : "Copy Token"}
-              </button>
-              <button
-                type="button"
-                onClick={() => setGeneratedWebhookToken(null)}
-                className={styles.secondaryActionBtn}
-              >
-                Dismiss
-              </button>
-            </div>
-          )}
-        </FormField>
-      )}
-
-      {(savedConnections.length > 0 || typeof maxAccounts === "number") && (
-        <div className={styles.connectionsCard}>
-          <div className={styles.connectionsHeader}>
-            <p className={styles.connectionsTitle}>
-              Saved AWS Accounts / Client Workspaces
-            </p>
-            {typeof maxAccounts === "number" && (
-              <span className={styles.connectionsQuota}>
-                {connectedCount} / {maxAccounts} AWS accounts
-              </span>
-            )}
-          </div>
-
-          {savedConnections.length === 0 ? (
-            <p className={styles.onboardingStepDesc}>
-              No saved workspaces yet. Deploy the role below and save your first IAM Role ARN.
-            </p>
-          ) : (
-            <div className={styles.connectionsList}>
-              {savedConnections.map((conn, idx) => {
-                const key = conn.id ?? `${conn.role_arn}-${idx}`;
-                const label = conn.account_alias || conn.role_arn;
-                const isBusy = busyConnectionId !== null && busyConnectionId === conn.id;
-                return (
-                  <div
-                    key={key}
-                    className={
-                      conn.is_default
-                        ? `${styles.connectionRow} ${styles.connectionRowActive}`
-                        : styles.connectionRow
-                    }
-                  >
-                    <div className={styles.connectionMeta}>
-                      <div className={styles.connectionNameRow}>
-                        <span className={styles.connectionName} title={conn.role_arn}>
-                          {label}
-                        </span>
-                        {conn.is_default && (
-                          <span className={styles.connectionActiveBadge}>Active</span>
-                        )}
-                      </div>
-                      <span className={styles.connectionSub}>
-                        {conn.region || "us-east-1"}
-                        {conn.account_alias ? ` · ${conn.role_arn}` : ""}
-                      </span>
-                    </div>
-
-                    <div className={styles.connectionActions}>
-                      <button
-                        type="button"
-                        disabled={
-                          Boolean(conn.is_default) ||
-                          scanning ||
-                          busyConnectionId !== null ||
-                          conn.id == null
-                        }
-                        onClick={() => handleSwitchConnection(conn)}
-                        className={styles.connectionSwitchBtn}
-                        aria-label={`Switch to ${label}`}
-                      >
-                        {isBusy ? "Working…" : "Switch / Use"}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={scanning || busyConnectionId !== null || conn.id == null}
-                        onClick={() => handleRotateWebhookToken(conn)}
-                        className={styles.copyChipBtn}
-                        aria-label={`Generate or rotate webhook token for ${label}`}
-                      >
-                        Webhook Token
-                      </button>
-                      <button
-                        type="button"
-                        disabled={scanning || busyConnectionId !== null || conn.id == null}
-                        onClick={() => handleRemoveConnection(conn)}
-                        className={styles.connectionRemoveBtn}
-                        aria-label={`Remove ${label}`}
-                      >
-                        Remove
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      )}
-
+  const connectAccountPanel = (
+    <div className={styles.awsTabPanelBody}>
       <div className={styles.onboardingCard}>
         <div className={styles.onboardingHeader}>
           <div>
@@ -901,6 +728,7 @@ export default function AwsConnectForm({
               id="tuff-external-id"
               type="text"
               readOnly
+              aria-busy={loadingOnboarding}
               value={
                 loadingOnboarding
                   ? "Loading ExternalId…"
@@ -911,7 +739,7 @@ export default function AwsConnectForm({
             />
             <button
               type="button"
-              disabled={!onboarding?.external_id}
+              disabled={loadingOnboarding || !onboarding?.external_id}
               onClick={() =>
                 handleCopy("external_id", onboarding?.external_id || "")
               }
@@ -922,18 +750,19 @@ export default function AwsConnectForm({
           </div>
         </div>
 
-        {onboarding && !onboarding.tuff_aws_account_id && (
+        {!loadingOnboarding && onboarding && !onboarding.tuff_aws_account_id && (
           <p className={styles.onboardingStepDesc} role="status">
             Cross-account AWS onboarding isn&apos;t finished being set up on this server yet.
             Please contact support, or use the Local Dev Fallback below during local development.
           </p>
         )}
-        {onboarding?.cloudformation_template && !onboarding.quick_create_url && (
+        {!loadingOnboarding && onboarding?.cloudformation_template && !onboarding.quick_create_url && (
           <p className={styles.onboardingStepDesc}>
             Copy the YAML below and upload it in AWS CloudFormation to create the stack.
           </p>
         )}
         <AccessibleTabs
+          idPrefix="aws-connect-iac"
           tabs={
             [
               {
@@ -941,7 +770,15 @@ export default function AwsConnectForm({
                 label: "CloudFormation YAML",
                 panel: (
                   <div className={styles.onboardingLinksRow}>
-                    {onboarding?.quick_create_url ? (
+                    {loadingOnboarding ? (
+                      <span
+                        role="status"
+                        aria-live="polite"
+                        className={styles.awsLoadingChip}
+                      >
+                        Loading onboarding stack…
+                      </span>
+                    ) : onboarding?.quick_create_url ? (
                       <a
                         href={onboarding.quick_create_url}
                         target="_blank"
@@ -954,16 +791,15 @@ export default function AwsConnectForm({
                       <button
                         type="button"
                         onClick={() => void handleReloadOnboarding()}
-                        disabled={loadingOnboarding}
                         className={styles.copyChipBtn}
                       >
-                        {loadingOnboarding ? "Loading…" : "Reload Onboarding Stack"}
+                        Reload Onboarding Stack
                       </button>
                     )}
 
                     <button
                       type="button"
-                      disabled={!onboarding?.cloudformation_template}
+                      disabled={loadingOnboarding || !onboarding?.cloudformation_template}
                       onClick={() =>
                         handleCopy("cf_yaml", onboarding?.cloudformation_template || "")
                       }
@@ -979,7 +815,13 @@ export default function AwsConnectForm({
               {
                 id: "terraform",
                 label: "Terraform HCL Module",
-                panel: onboarding?.terraform_module ? (
+                panel: loadingOnboarding && !onboarding?.terraform_module ? (
+                  <div style={{ marginTop: "0.75rem" }}>
+                    <p role="status" aria-live="polite" className={styles.onboardingStepDesc}>
+                      Loading Terraform HCL module…
+                    </p>
+                  </div>
+                ) : onboarding?.terraform_module ? (
                   <div style={{ marginTop: "0.75rem" }}>
                     <div
                       style={{
@@ -1124,43 +966,6 @@ export default function AwsConnectForm({
         >
           {scanning ? "SCANNING..." : "Save Role & Run Scan →"}
         </button>
-
-        {hasStoredConnection && (
-          <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}>
-            <button
-              type="button"
-              onClick={() => setShowDisconnectChoices((prev) => !prev)}
-              className={styles.awsDisconnectBtn}
-            >
-              {showDisconnectChoices ? "Cancel disconnect" : "Disconnect AWS account…"}
-            </button>
-            {showDisconnectChoices && (
-              <div className={styles.insightBox} style={{ margin: 0 }}>
-                <p className={styles.insightText} style={{ marginBottom: "0.5rem" }}>
-                  Choose whether to clear only this browser tab&apos;s view or permanently delete
-                  the saved IAM role connection from Tuff.
-                </p>
-                <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
-                  <button
-                    type="button"
-                    onClick={handleClearLocalDisconnect}
-                    className={styles.secondaryActionBtn}
-                  >
-                    Clear local view only
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleDeleteActiveBackendConnection}
-                    disabled={busyConnectionId !== null}
-                    className={styles.connectionRemoveBtn}
-                  >
-                    Delete saved connection
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
       </form>
 
       {process.env.NODE_ENV === "development" && (
@@ -1230,6 +1035,371 @@ export default function AwsConnectForm({
         Non-secret connection metadata (Role ARN, region, alias) is scoped to your
         browser tab and cleared automatically on sign-out.
       </p>
+    </div>
+  );
+
+  const savedAccountsPanel = (
+    <div className={styles.awsTabPanelBody}>
+      <div className={styles.connectionsCard}>
+        <div className={styles.connectionsHeader}>
+          <p className={styles.connectionsTitle}>
+            Saved AWS Accounts / Client Workspaces
+          </p>
+          {typeof maxAccounts === "number" && (
+            <span className={styles.connectionsQuota}>
+              {connectedCount} / {maxAccounts} AWS accounts
+            </span>
+          )}
+        </div>
+
+        {loadingOnboarding && !onboarding ? (
+          <p role="status" aria-live="polite" className={styles.onboardingStepDesc}>
+            Loading saved AWS workspaces…
+          </p>
+        ) : savedConnections.length === 0 ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem", alignItems: "flex-start" }}>
+            <p className={styles.onboardingStepDesc}>
+              No saved workspaces yet. Deploy the read-only IAM role and save your first Role ARN.
+            </p>
+            <button
+              type="button"
+              onClick={() => handleSectionTabChange("connect")}
+              className={styles.copyChipBtn}
+            >
+              Connect an AWS Account →
+            </button>
+          </div>
+        ) : (
+          <div className={styles.connectionsList}>
+            {savedConnections.map((conn, idx) => {
+              const key = conn.id ?? `${conn.role_arn}-${idx}`;
+              const label = conn.account_alias || conn.role_arn;
+              const isBusy = busyConnectionId !== null && busyConnectionId === conn.id;
+              return (
+                <div
+                  key={key}
+                  className={
+                    conn.is_default
+                      ? `${styles.connectionRow} ${styles.connectionRowActive}`
+                      : styles.connectionRow
+                  }
+                >
+                  <div className={styles.connectionMeta}>
+                    <div className={styles.connectionNameRow}>
+                      <span className={styles.connectionName} title={conn.role_arn}>
+                        {label}
+                      </span>
+                      {conn.is_default && (
+                        <span className={styles.connectionActiveBadge}>Active</span>
+                      )}
+                    </div>
+                    <span className={styles.connectionSub}>
+                      {conn.region || "us-east-1"}
+                      {conn.account_alias ? ` · ${conn.role_arn}` : ""}
+                    </span>
+                  </div>
+
+                  <div className={styles.connectionActions}>
+                    <button
+                      type="button"
+                      disabled={
+                        Boolean(conn.is_default) ||
+                        scanning ||
+                        busyConnectionId !== null ||
+                        conn.id == null
+                      }
+                      onClick={() => handleSwitchConnection(conn)}
+                      className={styles.connectionSwitchBtn}
+                      aria-label={`Switch to ${label}`}
+                    >
+                      {isBusy ? "Working…" : "Switch / Use"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={scanning || busyConnectionId !== null || conn.id == null}
+                      onClick={() => handleRemoveConnection(conn)}
+                      className={styles.connectionRemoveBtn}
+                      aria-label={`Remove ${label}`}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {hasStoredConnection && (
+        <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}>
+          <button
+            type="button"
+            onClick={() => setShowDisconnectChoices((prev) => !prev)}
+            className={styles.awsDisconnectBtn}
+          >
+            {showDisconnectChoices ? "Cancel disconnect" : "Disconnect AWS account…"}
+          </button>
+          {showDisconnectChoices && (
+            <div className={styles.insightBox} style={{ margin: 0 }}>
+              <p className={styles.insightText} style={{ marginBottom: "0.5rem" }}>
+                Choose whether to clear only this browser tab&apos;s view or permanently delete
+                the saved IAM role connection from Tuff.
+              </p>
+              <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  onClick={handleClearLocalDisconnect}
+                  className={styles.secondaryActionBtn}
+                >
+                  Clear local view only
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDeleteActiveBackendConnection}
+                  disabled={busyConnectionId !== null}
+                  className={styles.connectionRemoveBtn}
+                >
+                  Delete saved connection
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+
+  const agencyAndWebhooksPanel = (
+    <div className={styles.awsTabPanelBody}>
+      {entitlements?.portfolio_rollup && (
+        <div className={styles.connectionsCard}>
+          <div className={styles.connectionsHeader}>
+            <p className={styles.connectionsTitle}>Agency Portfolio Summary (All Accounts)</p>
+            {portfolio && (
+              <span className={styles.connectionsQuota}>
+                {portfolio.accounts_count} account{portfolio.accounts_count === 1 ? "" : "s"}
+              </span>
+            )}
+          </div>
+          {loadingPortfolio ? (
+            <p className={styles.onboardingStepDesc}>Loading cross-account rollup…</p>
+          ) : !portfolio ? (
+            <p className={styles.onboardingStepDesc}>
+              Portfolio summary will appear once at least one client account has scan history.
+            </p>
+          ) : (
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: "0.75rem" }}>
+              <div className={styles.insightBox} style={{ margin: 0 }}>
+                <div className={styles.insightLabel}>Connected</div>
+                <div className={styles.findingId}>{portfolio.accounts_count}</div>
+              </div>
+              <div className={styles.insightBox} style={{ margin: 0 }}>
+                <div className={styles.insightLabel}>Total Findings</div>
+                <div className={styles.findingId}>{portfolio.total_findings}</div>
+              </div>
+              <div className={styles.insightBox} style={{ margin: 0 }}>
+                <div className={styles.insightLabel}>Monthly Waste</div>
+                <div className={styles.findingId}>
+                  {formatCurrency(portfolio.total_monthly_waste ?? 0)}
+                </div>
+              </div>
+              <div className={styles.insightBox} style={{ margin: 0 }}>
+                <div className={styles.insightLabel}>Security Drift</div>
+                <div className={styles.findingId}>{portfolio.total_security_drift ?? 0}</div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {generatedWebhookToken && (
+        <FormField
+          label={`One-Time EventBridge / SNS Token — ${generatedWebhookToken.connectionLabel}`}
+          labelClassName={styles.insightLabel}
+          hint={
+            <>
+              Copy this token now and pass it in the <code>X-Tuff-Webhook-Token</code> header. For
+              security, Tuff stores only a hash and will not show this value again.
+            </>
+          }
+          hintClassName={styles.insightText}
+          hintPosition="before"
+          className={`${styles.insightBox} ${styles.insightBoxAccent}`}
+          style={{ margin: 0 }}
+        >
+          {(fieldProps) => (
+            <div className={styles.externalIdRow}>
+              <input
+                {...fieldProps}
+                type="text"
+                readOnly
+                value={generatedWebhookToken.token}
+                onFocus={(e) => e.currentTarget.select()}
+                className={`${styles.awsInput} ${styles.externalIdInput}`}
+              />
+              <button
+                type="button"
+                onClick={() => handleCopy("webhook_token", generatedWebhookToken.token)}
+                className={styles.copyChipBtn}
+              >
+                {copiedField === "webhook_token" ? "Copied ✓" : "Copy Token"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setGeneratedWebhookToken(null)}
+                className={styles.secondaryActionBtn}
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+        </FormField>
+      )}
+
+      <div className={styles.connectionsCard}>
+        <div className={styles.connectionsHeader}>
+          <p className={styles.connectionsTitle}>
+            EventBridge &amp; SNS Webhook Tokens
+          </p>
+        </div>
+        <p className={styles.onboardingStepDesc} style={{ marginBottom: "0.75rem" }}>
+          Generate or rotate a per-account one-time webhook token to trigger Tuff scans from AWS
+          EventBridge or SNS.
+        </p>
+
+        {loadingOnboarding && !onboarding ? (
+          <p role="status" aria-live="polite" className={styles.onboardingStepDesc}>
+            Loading saved accounts…
+          </p>
+        ) : savedConnections.length === 0 ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem", alignItems: "flex-start" }}>
+            <p className={styles.onboardingStepDesc}>
+              Connect an AWS account first to generate per-account EventBridge or SNS webhook
+              tokens.
+            </p>
+            <button
+              type="button"
+              onClick={() => handleSectionTabChange("connect")}
+              className={styles.copyChipBtn}
+            >
+              Go to Connect Account →
+            </button>
+          </div>
+        ) : (
+          <div className={styles.connectionsList}>
+            {savedConnections.map((conn, idx) => {
+              const key = conn.id ?? `${conn.role_arn}-${idx}`;
+              const label = conn.account_alias || conn.role_arn;
+              const isBusy = busyConnectionId !== null && busyConnectionId === conn.id;
+              return (
+                <div key={key} className={styles.connectionRow}>
+                  <div className={styles.connectionMeta}>
+                    <div className={styles.connectionNameRow}>
+                      <span className={styles.connectionName} title={conn.role_arn}>
+                        {label}
+                      </span>
+                      {conn.webhook_configured && (
+                        <span className={styles.connectionActiveBadge}>Configured</span>
+                      )}
+                    </div>
+                    <span className={styles.connectionSub}>
+                      {conn.region || "us-east-1"}
+                      {conn.account_alias ? ` · ${conn.role_arn}` : ""}
+                    </span>
+                  </div>
+                  <div className={styles.connectionActions}>
+                    <button
+                      type="button"
+                      disabled={scanning || busyConnectionId !== null || conn.id == null}
+                      onClick={() => handleRotateWebhookToken(conn)}
+                      className={styles.copyChipBtn}
+                      aria-label={`Generate or rotate webhook token for ${label}`}
+                    >
+                      {isBusy ? "Working…" : conn.webhook_configured ? "Rotate Token" : "Generate Token"}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+
+  const sectionTabs: AccessibleTabItem<AwsSectionTab>[] = [
+    {
+      id: "connect",
+      label: "Connect Account",
+      panel: connectAccountPanel,
+    },
+    {
+      id: "accounts",
+      label: connectedCount > 0 ? `Saved Accounts (${connectedCount})` : "Saved Accounts",
+      panel: savedAccountsPanel,
+    },
+    {
+      id: "webhooks",
+      label: "Agency & Webhooks",
+      panel: agencyAndWebhooksPanel,
+    },
+  ];
+
+  return (
+    <div className={isDialog ? styles.awsCardDialog : styles.awsCard}>
+      {scanning && (
+        <div role="status" aria-live="polite" className={styles.awsScanBanner}>
+          <div className={styles.awsScanToastIcon}>{showSlowNotice ? "⚠️" : "⏳"}</div>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <p className={styles.awsScanToastTitle}>
+              {showSlowNotice ? "Still working" : "Scanning your AWS account"}
+            </p>
+            <p className={styles.awsScanToastText}>
+              {showSlowNotice
+                ? "Large accounts and all-region scans can take several minutes."
+                : region === "all"
+                  ? "Reading every region — this usually takes 1-3 minutes."
+                  : "Assuming IAM role and reading CloudWatch metrics."}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => abortRef.current?.abort()}
+            className={styles.awsCancelScanBtn}
+          >
+            Cancel scan
+          </button>
+        </div>
+      )}
+
+      {!isDialog && (
+        <h3 className={styles.awsTitle}>
+          Cross-Account IAM Role Onboarding (sts:AssumeRole)
+        </h3>
+      )}
+
+      {error && (
+        <p id={formErrorId} role="alert" className={styles.awsError}>
+          {error}
+        </p>
+      )}
+      {success && (
+        <p role="status" className={styles.awsSuccess}>
+          ✓ {success}
+        </p>
+      )}
+
+      <AccessibleTabs
+        idPrefix="aws-connect-sections"
+        tabs={sectionTabs}
+        activeTab={activeSectionTab}
+        onChange={handleSectionTabChange}
+        ariaLabel="AWS account setup sections"
+        tabListClassName={styles.awsSectionTabsRow}
+        tabClassName={styles.awsSectionTabBtn}
+        activeTabClassName={styles.awsSectionTabBtnActive}
+      />
     </div>
   );
 }

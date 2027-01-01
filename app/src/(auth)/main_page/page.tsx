@@ -7,6 +7,7 @@ import { useAuth } from "@/app/context/AuthContext";
 import StatsPanel from "@/app/components/StatsPanel";
 import FindingsPanel from "@/app/components/FindingsPanel";
 import ThemeToggle from "@/app/components/ThemeToggle";
+import AccessibleDialog from "@/app/components/AccessibleDialog";
 import { useFocusTrap } from "@/app/components/useFocusTrap";
 
 const LazyLoadingFallback = () => (
@@ -272,6 +273,9 @@ export default function MainPage() {
   const [activeTab, setActiveTab] = useState<DashboardTab>("all");
   const [selectedFinding, setSelectedFinding] = useState<Finding | null>(null);
   const [showAwsForm, setShowAwsForm] = useState(false);
+  const [awsDialogPreferConnect, setAwsDialogPreferConnect] = useState(false);
+  const [isAwsScanning, setIsAwsScanning] = useState(false);
+  const [showAwsCloseScanPrompt, setShowAwsCloseScanPrompt] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [scanningResource, setScanningResource] = useState<string | null>(null);
@@ -871,6 +875,34 @@ export default function MainPage() {
     [user, tier, credits, entitlements, awsAccountsCount],
   );
 
+  const openAwsDialog = useCallback((preferConnect = false) => {
+    setAwsDialogPreferConnect(preferConnect);
+    setShowAwsCloseScanPrompt(false);
+    setShowAwsForm(true);
+  }, []);
+
+  const closeAwsDialog = useCallback(() => {
+    setShowAwsForm(false);
+    setIsAwsScanning(false);
+    setShowAwsCloseScanPrompt(false);
+    setAwsDialogPreferConnect(false);
+  }, []);
+
+  const handleRequestCloseAwsDialog = useCallback(() => {
+    if (isAwsScanning) {
+      setShowAwsCloseScanPrompt(true);
+      return;
+    }
+    closeAwsDialog();
+  }, [isAwsScanning, closeAwsDialog]);
+
+  const handleAwsScanningChange = useCallback((scanning: boolean) => {
+    setIsAwsScanning(scanning);
+    if (!scanning) {
+      setShowAwsCloseScanPrompt(false);
+    }
+  }, []);
+
   const handleScanSuccess = useCallback(
     (liveData: Finding[], meta?: { region: string; roleArn?: string; useAi?: boolean }) => {
       setFindings(liveData);
@@ -881,7 +913,7 @@ export default function MainPage() {
       setDismissed(new Set());
       setSelectedFinding(liveData.length > 0 ? liveData[0] : null);
       setCostTabScanned(true);
-      setShowAwsForm(false);
+      closeAwsDialog();
       setNotice(
         liveData.length > 0
           ? `Scan complete — ${liveData.length} finding(s) need review.`
@@ -890,7 +922,7 @@ export default function MainPage() {
       setDriftVersion((version) => version + 1);
       setProfileVersion((version) => version + 1);
     },
-    [],
+    [closeAwsDialog],
   );
 
   const pollRemediationJob = useCallback(
@@ -1007,7 +1039,7 @@ export default function MainPage() {
     const devKeys = getDevSessionKeys();
     if (!conn?.roleArn && !devKeys) {
       setError("Connect your AWS account before approving an action.");
-      setShowAwsForm(true);
+      openAwsDialog(true);
       return;
     }
 
@@ -1152,7 +1184,7 @@ export default function MainPage() {
     const devKeys = getDevSessionKeys();
     if (!conn?.roleArn && !devKeys) {
       setError("Connect your AWS account first, then run a scan.");
-      setShowAwsForm(true);
+      openAwsDialog(true);
       return;
     }
 
@@ -1363,7 +1395,7 @@ export default function MainPage() {
   const handleStartScan = () => {
     if (!user || (!loadAwsConnection(user.uid)?.roleArn && !getDevSessionKeys())) {
       setError("AWS connection is not configured for this session. Connect your account first.");
-      setShowAwsForm(true);
+      openAwsDialog(true);
       return;
     }
     setActiveTab("cost");
@@ -1467,13 +1499,14 @@ export default function MainPage() {
             type="button"
             className={styles.connectAwsBtn}
             onClick={() => {
-              setShowAwsForm((prev) => !prev);
+              openAwsDialog(false);
               setIsMobileMenuOpen(false);
             }}
+            aria-haspopup="dialog"
             aria-expanded={showAwsForm}
           >
             <Wallet size={18} />
-            <span>{showAwsForm ? "Hide AWS Settings" : "Connect AWS Account"}</span>
+            <span>Connect AWS Account</span>
           </button>
 
           <button
@@ -1634,38 +1667,6 @@ export default function MainPage() {
           />
         )}
 
-        {showAwsForm && (
-          <div className={styles.largeCard}>
-            <div className={styles.cardHeader}>
-              <h2>Connect AWS Account</h2>
-              <button className={styles.closeBtn} onClick={() => setShowAwsForm(false)} aria-label="Close">
-                ✕
-              </button>
-            </div>
-            <AwsConnectForm
-              onScanComplete={handleScanSuccess}
-              onTokenLimit={() => setIsPricingModalOpen(true)}
-              onCreditsChange={(next) => {
-                setCredits(next);
-                if (user?.uid) {
-                  writeDashboardCache<ProfileSlice>(user.uid, "profile", {
-                    tier,
-                    credits: next,
-                    entitlements,
-                    awsAccountsCount,
-                  });
-                }
-              }}
-              maxAccounts={entitlements?.max_aws_accounts}
-              awsAccountsCount={awsAccountsCount}
-              onConnectionChange={handleConnectionChange}
-              entitlements={entitlements}
-              useAi={useAi}
-              onToggleUseAi={setUseAi}
-            />
-          </div>
-        )}
-
         <div className={styles.chartGrid}>
           {activeTab === "help" ? (
             <HelpPanel onUpgradeClick={() => setIsPricingModalOpen(true)} />
@@ -1722,6 +1723,87 @@ export default function MainPage() {
         </div>
         </main>
       </div>
+
+      {showAwsForm && (
+        <AccessibleDialog
+          isOpen={showAwsForm}
+          onClose={handleRequestCloseAwsDialog}
+          ariaLabelledBy="aws-connect-dialog-title"
+          backdropClassName={styles.confirmOverlay}
+          dialogClassName={styles.awsModalDialog}
+          closeOnBackdropClick={!isAwsScanning}
+          closeOnEscape={!isAwsScanning}
+          lockBodyScroll={true}
+        >
+          <div className={styles.iamModalHeader}>
+            <div>
+              <h2 id="aws-connect-dialog-title" className={styles.iamModalTitle}>
+                Connect AWS Account
+              </h2>
+              <p className={styles.iamModalSubtitle}>
+                Zero-custody cross-account IAM role setup, workspace switching, and webhook tokens.
+              </p>
+            </div>
+            <button
+              type="button"
+              className={styles.closeBtn}
+              onClick={handleRequestCloseAwsDialog}
+              aria-label="Close AWS settings"
+            >
+              ✕
+            </button>
+          </div>
+
+          {showAwsCloseScanPrompt && isAwsScanning && (
+            <div role="alert" className={styles.awsCloseScanPrompt}>
+              <p className={styles.awsCloseScanPromptText}>
+                A scan is currently in progress. Closing this dialog will cancel the active scan.
+              </p>
+              <div className={styles.awsCloseScanPromptActions}>
+                <button
+                  type="button"
+                  onClick={() => setShowAwsCloseScanPrompt(false)}
+                  className={styles.secondaryActionBtn}
+                >
+                  Keep Scanning
+                </button>
+                <button
+                  type="button"
+                  onClick={closeAwsDialog}
+                  className={styles.connectionRemoveBtn}
+                >
+                  Cancel Scan &amp; Close
+                </button>
+              </div>
+            </div>
+          )}
+
+          <AwsConnectForm
+            isDialog={true}
+            preferConnectTab={awsDialogPreferConnect}
+            onScanningChange={handleAwsScanningChange}
+            onScanComplete={handleScanSuccess}
+            onTokenLimit={() => setIsPricingModalOpen(true)}
+            onCreditsChange={(next) => {
+              setCredits(next);
+              if (user?.uid) {
+                writeDashboardCache<ProfileSlice>(user.uid, "profile", {
+                  tier,
+                  credits: next,
+                  entitlements,
+                  awsAccountsCount,
+                });
+              }
+            }}
+            maxAccounts={entitlements?.max_aws_accounts}
+            awsAccountsCount={awsAccountsCount}
+            onConnectionChange={handleConnectionChange}
+            entitlements={entitlements}
+            useAi={useAi}
+            onToggleUseAi={setUseAi}
+          />
+        </AccessibleDialog>
+      )}
 
       {isPricingModalOpen && (
         <PricingModal
