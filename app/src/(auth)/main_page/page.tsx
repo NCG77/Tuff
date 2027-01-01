@@ -65,6 +65,13 @@ import {
   readDashboardCache,
   writeDashboardCache,
 } from "@/app/lib/sessionCache";
+import {
+  buildSuppressionMap,
+  computeSnoozeExpiryIso,
+  getFindingSuppression,
+  suppressionKey,
+  type SnoozeDurationDays,
+} from "@/app/lib/suppressions";
 import type {
   ActionRecord,
   AlertConfig,
@@ -74,8 +81,10 @@ import type {
   InfrastructureLogItem,
   RemediationJob,
   ScanDriftSummary,
+  SuppressionRecord,
   TierEntitlements,
   TriggeredAlert,
+  UndoToastState,
 } from "@/app/lib/types";
 import styles from "./page.module.css";
 
@@ -268,7 +277,11 @@ export default function MainPage() {
 
   const [findings, setFindings] = useState<Finding[]>([]);
   const [approved, setApproved] = useState(new Set<string>());
-  const [dismissed, setDismissed] = useState(new Set<string>());
+  const [remediated, setRemediated] = useState(new Set<string>());
+  const [suppressions, setSuppressions] = useState<Record<string, SuppressionRecord>>({});
+  const [activeConnectionId, setActiveConnectionId] = useState<number | null>(null);
+  const [undoToast, setUndoToast] = useState<UndoToastState | null>(null);
+  const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [activeTab, setActiveTab] = useState<DashboardTab>("all");
   const [selectedFinding, setSelectedFinding] = useState<Finding | null>(null);
   const [showAwsForm, setShowAwsForm] = useState(false);
@@ -412,8 +425,8 @@ export default function MainPage() {
       }, COLD_START_HINT_MS);
 
       const includeParam = isInitialMount
-        ? "profile,alerts,latest_scan,drift"
-        : "profile";
+        ? "profile,alerts,latest_scan,drift,suppressions"
+        : "profile,suppressions";
 
       try {
         const res = await fetchWithTimeout(
@@ -448,6 +461,14 @@ export default function MainPage() {
           setCredits(creditsValue);
           setEntitlements(entitlementsValue);
           setAwsAccountsCount(accountsCountValue);
+          if (typeof data.profile?.active_connection_id === "number") {
+            setActiveConnectionId(data.profile.active_connection_id);
+          } else if (data.profile?.active_connection_id === null) {
+            setActiveConnectionId(loadAwsConnection(uid)?.connectionId ?? null);
+          }
+          if ("suppressions" in data && Array.isArray(data.suppressions)) {
+            setSuppressions(buildSuppressionMap(data.suppressions as SuppressionRecord[]));
+          }
           writeDashboardCache<ProfileSlice>(uid, "profile", {
             tier: tierValue,
             credits: creditsValue,
@@ -614,6 +635,16 @@ export default function MainPage() {
       cancelled = true;
     };
   }, [user, activeTab, logsLoadedFor]);
+
+  const dismissed = useMemo(() => {
+    const next = new Set(remediated);
+    for (const f of findings) {
+      if (getFindingSuppression(suppressions, f)) {
+        next.add(f.uid);
+      }
+    }
+    return next;
+  }, [remediated, findings, suppressions]);
 
   const activeFindings = useMemo(
     () => findings.filter((f) => !dismissed.has(f.uid)),
@@ -853,8 +884,14 @@ export default function MainPage() {
       setDriftSummary(null);
       setDriftVersion((version) => version + 1);
       setFindings([]);
+      setRemediated(new Set());
+      setSuppressions({});
+      setUndoToast(null);
       setSelectedFinding(null);
       setCostTabScanned(false);
+      if (user?.uid) {
+        setActiveConnectionId(loadAwsConnection(user.uid)?.connectionId ?? null);
+      }
       if (typeof nextCount === "number") {
         setAwsAccountsCount(nextCount);
       }
@@ -872,25 +909,44 @@ export default function MainPage() {
   );
 
   const handleScanSuccess = useCallback(
-    (liveData: Finding[], meta?: { region: string; roleArn?: string; useAi?: boolean }) => {
+    (
+      liveData: Finding[],
+      meta?: {
+        region: string;
+        roleArn?: string;
+        useAi?: boolean;
+        suppressions?: SuppressionRecord[];
+        connectionId?: number | null;
+      },
+    ) => {
       setFindings(liveData);
       setScanSeq((prev) => prev + 1);
       if (meta?.region) setPreferredRegion(meta.region);
       if (typeof meta?.useAi === "boolean") setUseAi(meta.useAi);
+      if (meta?.connectionId !== undefined) {
+        setActiveConnectionId(meta.connectionId);
+      }
+      let nextSuppressions = suppressions;
+      if (Array.isArray(meta?.suppressions)) {
+        nextSuppressions = buildSuppressionMap(meta.suppressions);
+        setSuppressions(nextSuppressions);
+      }
       setApproved(new Set());
-      setDismissed(new Set());
-      setSelectedFinding(liveData.length > 0 ? liveData[0] : null);
+      setRemediated(new Set());
+      const firstActive = liveData.find((f) => !getFindingSuppression(nextSuppressions, f)) ?? null;
+      setSelectedFinding(firstActive);
       setCostTabScanned(true);
       setShowAwsForm(false);
+      const visibleCount = liveData.filter((f) => !getFindingSuppression(nextSuppressions, f)).length;
       setNotice(
-        liveData.length > 0
-          ? `Scan complete — ${liveData.length} finding(s) need review.`
+        visibleCount > 0
+          ? `Scan complete — ${visibleCount} finding(s) need review.`
           : "Scan complete — no waste or exposure detected.",
       );
       setDriftVersion((version) => version + 1);
       setProfileVersion((version) => version + 1);
     },
-    [],
+    [suppressions],
   );
 
   const pollRemediationJob = useCallback(
@@ -934,7 +990,7 @@ export default function MainPage() {
                 return next;
               });
               setNotice(job.message || `Resize job completed for ${targetFinding.id}.`);
-              setDismissed((prev) => new Set(prev).add(uid));
+              setRemediated((prev) => new Set(prev).add(uid));
               setSelectedFinding((prev) => (prev?.uid === uid ? null : prev));
               return;
             }
@@ -1102,6 +1158,8 @@ export default function MainPage() {
       setNotice(result.message || "Action completed.");
 
       try {
+        const resolvedConnId =
+          activeConnectionId ?? (user ? loadAwsConnection(user.uid)?.connectionId ?? null : null);
         const res = await fetch(api.endpoints.actionLogs, {
           method: "POST",
           headers,
@@ -1109,6 +1167,7 @@ export default function MainPage() {
             resource_id: targetFinding.id,
             action: "Approved",
             resource_type: targetFinding.type,
+            connection_id: resolvedConnId ?? undefined,
           }),
         });
         if (res.ok) {
@@ -1120,15 +1179,17 @@ export default function MainPage() {
               action: "Approved",
               type: targetFinding.type,
               timestamp: data.timestamp,
+              connection_id: data.connection_id ?? resolvedConnId,
             },
             ...prev,
           ]);
+          setLogsLoadedFor(null);
         }
       } catch {
         devLog("Could not record the action log entry");
       }
 
-      setDismissed((prev) => new Set(prev).add(uid));
+      setRemediated((prev) => new Set(prev).add(uid));
       setSelectedFinding((prev) => (prev?.uid === uid ? null : prev));
     } catch (err) {
       devError("Remediation request failed", err);
@@ -1227,13 +1288,32 @@ export default function MainPage() {
       }
 
       const all: Finding[] = data.data;
+      const scanSuppressions: SuppressionRecord[] | undefined = Array.isArray(data.suppressions)
+        ? (data.suppressions as SuppressionRecord[])
+        : undefined;
+      const scanConnectionId: number | null | undefined =
+        typeof data.connection_id === "number"
+          ? data.connection_id
+          : data.connection_id === null
+            ? null
+            : undefined;
       if (resourceType === "all") {
-        handleScanSuccess(all, { region: targetRegion, useAi: effectiveUseAi });
+        handleScanSuccess(all, {
+          region: targetRegion,
+          useAi: effectiveUseAi,
+          ...(scanSuppressions !== undefined ? { suppressions: scanSuppressions } : {}),
+          ...(scanConnectionId !== undefined ? { connectionId: scanConnectionId } : {}),
+        });
         return;
       }
 
       const filtered = all.filter((f) => matchesResourceCategory(f.type, resourceType));
-      handleScanSuccess(filtered, { region: targetRegion, useAi: effectiveUseAi });
+      handleScanSuccess(filtered, {
+        region: targetRegion,
+        useAi: effectiveUseAi,
+        ...(scanSuppressions !== undefined ? { suppressions: scanSuppressions } : {}),
+        ...(scanConnectionId !== undefined ? { connectionId: scanConnectionId } : {}),
+      });
       if (filtered.length === 0 && all.length > 0) {
         setNotice(
           `No ${resourceType} findings. Tuff found ${all.length} finding(s) in other resource types — switch to "All Resources" to see them.`,
@@ -1315,9 +1395,47 @@ export default function MainPage() {
     }
   };
 
+  const resolveActiveConnectionId = useCallback((): number | null => {
+    return activeConnectionId ?? (user ? loadAwsConnection(user.uid)?.connectionId ?? null : null);
+  }, [activeConnectionId, user]);
+
+  const triggerUndoToast = useCallback((toast: UndoToastState) => {
+    if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
+    setUndoToast(toast);
+    undoTimerRef.current = setTimeout(() => {
+      setUndoToast(null);
+      undoTimerRef.current = null;
+    }, 8000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
+    };
+  }, []);
+
   const handleDismissWithHistory = async (uid: string, finding: Finding) => {
-    setDismissed((prev) => new Set(prev).add(uid));
+    const key = suppressionKey(finding.id, finding.type);
+    const previousRecord = suppressions[key];
+    const resolvedConnId = resolveActiveConnectionId();
+    const optimisticRecord: SuppressionRecord = {
+      id: `local-${Date.now()}`,
+      resource_id: finding.id,
+      resource_type: finding.type,
+      action: "Dismissed",
+      reason: null,
+      expires_at: null,
+      timestamp: new Date().toISOString(),
+      connection_id: resolvedConnId,
+    };
+
+    setSuppressions((prev) => ({ ...prev, [key]: optimisticRecord }));
     setSelectedFinding((prev) => (prev?.uid === uid ? null : prev));
+    triggerUndoToast({
+      resourceId: finding.id,
+      resourceType: finding.type,
+      action: "Dismissed",
+    });
 
     const headers = await authHeaders();
     if (!headers) return;
@@ -1330,23 +1448,215 @@ export default function MainPage() {
           resource_id: finding.id,
           action: "Dismissed",
           resource_type: finding.type,
+          connection_id: resolvedConnId ?? undefined,
         }),
       });
       if (res.ok) {
         const data = await res.json();
-        setActionHistory((prev) => [
-          {
-            id: data.log_id,
-            resourceId: finding.id,
-            action: "Dismissed",
-            type: finding.type,
-            timestamp: data.timestamp,
-          },
-          ...prev,
-        ]);
+        const persistedRecord: SuppressionRecord = {
+          id: data.log_id,
+          resource_id: finding.id,
+          resource_type: finding.type,
+          action: "Dismissed",
+          reason: null,
+          expires_at: null,
+          timestamp: data.timestamp,
+          connection_id: data.connection_id ?? resolvedConnId,
+        };
+        setSuppressions((prev) => ({ ...prev, [key]: persistedRecord }));
+        setActionHistory((prev) => {
+          const next: ActionRecord[] = [
+            {
+              id: data.log_id,
+              resourceId: finding.id,
+              action: "Dismissed",
+              type: finding.type,
+              timestamp: data.timestamp,
+              connection_id: data.connection_id ?? resolvedConnId,
+            },
+            ...prev,
+          ];
+          if (user?.uid) writeDashboardCache<LogsSlice>(user.uid, "logs", next);
+          return next;
+        });
+      } else {
+        setSuppressions((prev) => {
+          const next = { ...prev };
+          if (previousRecord) next[key] = previousRecord;
+          else delete next[key];
+          return next;
+        });
+        setError(await extractErrorMessage(res, "Could not dismiss that finding."));
       }
     } catch {
+      setSuppressions((prev) => {
+        const next = { ...prev };
+        if (previousRecord) next[key] = previousRecord;
+        else delete next[key];
+        return next;
+      });
       devLog("Could not record the dismissal");
+      setError(networkErrorMessage());
+    }
+  };
+
+  const handleSnoozeWithHistory = async (
+    finding: Finding,
+    durationDays: SnoozeDurationDays,
+    reason?: string,
+  ) => {
+    const key = suppressionKey(finding.id, finding.type);
+    const previousRecord = suppressions[key];
+    const resolvedConnId = resolveActiveConnectionId();
+    const expiresAt = computeSnoozeExpiryIso(durationDays);
+    const trimmedReason = reason?.trim() || null;
+    const optimisticRecord: SuppressionRecord = {
+      id: `local-${Date.now()}`,
+      resource_id: finding.id,
+      resource_type: finding.type,
+      action: "Snoozed",
+      reason: trimmedReason,
+      expires_at: expiresAt,
+      timestamp: new Date().toISOString(),
+      connection_id: resolvedConnId,
+    };
+
+    setSuppressions((prev) => ({ ...prev, [key]: optimisticRecord }));
+    setSelectedFinding((prev) => (prev?.uid === finding.uid ? null : prev));
+    triggerUndoToast({
+      resourceId: finding.id,
+      resourceType: finding.type,
+      action: "Snoozed",
+      durationDays,
+      expiresAt,
+      reason: trimmedReason,
+    });
+
+    const headers = await authHeaders();
+    if (!headers) return;
+
+    try {
+      const res = await fetch(api.endpoints.actionLogs, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          resource_id: finding.id,
+          action: "Snoozed",
+          resource_type: finding.type,
+          connection_id: resolvedConnId ?? undefined,
+          reason: trimmedReason ?? undefined,
+          expires_at: expiresAt,
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const persistedRecord: SuppressionRecord = {
+          id: data.log_id,
+          resource_id: finding.id,
+          resource_type: finding.type,
+          action: "Snoozed",
+          reason: trimmedReason,
+          expires_at: data.expires_at ?? expiresAt,
+          timestamp: data.timestamp,
+          connection_id: data.connection_id ?? resolvedConnId,
+        };
+        setSuppressions((prev) => ({ ...prev, [key]: persistedRecord }));
+        setActionHistory((prev) => {
+          const next: ActionRecord[] = [
+            {
+              id: data.log_id,
+              resourceId: finding.id,
+              action: "Snoozed",
+              type: finding.type,
+              timestamp: data.timestamp,
+              reason: trimmedReason,
+              expires_at: data.expires_at ?? expiresAt,
+              connection_id: data.connection_id ?? resolvedConnId,
+            },
+            ...prev,
+          ];
+          if (user?.uid) writeDashboardCache<LogsSlice>(user.uid, "logs", next);
+          return next;
+        });
+      } else {
+        setSuppressions((prev) => {
+          const next = { ...prev };
+          if (previousRecord) next[key] = previousRecord;
+          else delete next[key];
+          return next;
+        });
+        setError(await extractErrorMessage(res, "Could not snooze that finding."));
+      }
+    } catch {
+      setSuppressions((prev) => {
+        const next = { ...prev };
+        if (previousRecord) next[key] = previousRecord;
+        else delete next[key];
+        return next;
+      });
+      devLog("Could not record the snooze");
+      setError(networkErrorMessage());
+    }
+  };
+
+  const handleRestoreWithHistory = async (resourceId: string, resourceType: string) => {
+    const key = suppressionKey(resourceId, resourceType);
+    const previousRecord = suppressions[key];
+    const resolvedConnId = resolveActiveConnectionId();
+
+    setSuppressions((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    setUndoToast((prev) =>
+      prev && prev.resourceId === resourceId && prev.resourceType === resourceType ? null : prev,
+    );
+
+    const headers = await authHeaders();
+    if (!headers) return;
+
+    try {
+      const res = await fetch(api.endpoints.actionLogs, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          resource_id: resourceId,
+          action: "Restored",
+          resource_type: resourceType,
+          connection_id: resolvedConnId ?? undefined,
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setActionHistory((prev) => {
+          const next: ActionRecord[] = [
+            {
+              id: data.log_id,
+              resourceId,
+              action: "Restored",
+              type: resourceType,
+              timestamp: data.timestamp,
+              connection_id: data.connection_id ?? resolvedConnId,
+            },
+            ...prev,
+          ];
+          if (user?.uid) writeDashboardCache<LogsSlice>(user.uid, "logs", next);
+          return next;
+        });
+        setNotice(`Restored ${resourceId} (${resourceType}).`);
+      } else {
+        if (previousRecord) {
+          setSuppressions((prev) => ({ ...prev, [key]: previousRecord }));
+        }
+        setError(await extractErrorMessage(res, "Could not restore that finding."));
+      }
+    } catch {
+      if (previousRecord) {
+        setSuppressions((prev) => ({ ...prev, [key]: previousRecord }));
+      }
+      devLog("Could not record the restore");
+      setError(networkErrorMessage());
     }
   };
 
@@ -1670,7 +1980,11 @@ export default function MainPage() {
           {activeTab === "help" ? (
             <HelpPanel onUpgradeClick={() => setIsPricingModalOpen(true)} />
           ) : activeTab === "logs" ? (
-            <LogsPanel actionHistory={actionHistory} />
+            <LogsPanel
+              actionHistory={actionHistory}
+              suppressions={suppressions}
+              onRestore={handleRestoreWithHistory}
+            />
           ) : activeTab === "alerts" ? (
             <AlertsPanel
               alertConfigs={alertConfigs}
@@ -1691,6 +2005,17 @@ export default function MainPage() {
                 onSelectFinding={setSelectedFinding}
                 onApprove={handleApprove}
                 onDismiss={handleDismissWithHistory}
+                onSnooze={handleSnoozeWithHistory}
+                onRestore={handleRestoreWithHistory}
+                suppressions={suppressions}
+                undoToast={undoToast}
+                onUndoToast={() => {
+                  if (undoToast) {
+                    void handleRestoreWithHistory(undoToast.resourceId, undoToast.resourceType);
+                  }
+                }}
+                onDismissUndoToast={() => setUndoToast(null)}
+                connectionId={resolveActiveConnectionId()}
                 setActiveTab={setActiveTab}
                 onScanAgain={() => setCostTabScanned(false)}
                 onUpgradeClick={() => setIsPricingModalOpen(true)}
@@ -1700,20 +2025,55 @@ export default function MainPage() {
                 dryRunArtifacts={dryRunArtifacts}
                 activeJobs={activeJobs}
                 defaultActionForFinding={defaultActionFor}
-                onDriftItemSnoozed={({ resourceId, resourceType, action, reason, expiresAt }) => {
-                  setActionHistory((prev) => [
-                    {
-                      id: `local-${Date.now()}`,
-                      resourceId,
-                      action,
-                      type: resourceType,
-                      timestamp: new Date().toISOString(),
-                      reason: reason ?? null,
-                      expires_at: action === "Snoozed" ? expiresAt : null,
-                    },
+                onDriftItemSnoozed={({
+                  logId,
+                  resourceId,
+                  resourceType,
+                  action,
+                  reason,
+                  expiresAt,
+                  timestamp,
+                  connectionId,
+                }) => {
+                  const key = suppressionKey(resourceId, resourceType);
+                  const recordTimestamp = timestamp || new Date().toISOString();
+                  setSuppressions((prev) => ({
                     ...prev,
-                  ]);
-                  setLogsLoadedFor(null);
+                    [key]: {
+                      id: logId ?? `local-${Date.now()}`,
+                      resource_id: resourceId,
+                      resource_type: resourceType,
+                      action,
+                      reason: reason ?? null,
+                      expires_at: action === "Snoozed" ? (expiresAt ?? null) : null,
+                      timestamp: recordTimestamp,
+                      connection_id: connectionId ?? resolveActiveConnectionId(),
+                    },
+                  }));
+                  triggerUndoToast({
+                    resourceId,
+                    resourceType,
+                    action,
+                    expiresAt: action === "Snoozed" ? (expiresAt ?? null) : null,
+                    reason: reason ?? null,
+                  });
+                  setActionHistory((prev) => {
+                    const next: ActionRecord[] = [
+                      {
+                        id: logId ?? `local-${Date.now()}`,
+                        resourceId,
+                        action,
+                        type: resourceType,
+                        timestamp: recordTimestamp,
+                        reason: reason ?? null,
+                        expires_at: action === "Snoozed" ? (expiresAt ?? null) : null,
+                        connection_id: connectionId ?? resolveActiveConnectionId(),
+                      },
+                      ...prev,
+                    ];
+                    if (user?.uid) writeDashboardCache<LogsSlice>(user.uid, "logs", next);
+                    return next;
+                  });
                   setNotice(`${action} ${resourceId}.`);
                 }}
               />

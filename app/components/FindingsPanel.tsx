@@ -21,7 +21,13 @@ const DriftDrawer = dynamic(() => import("@/app/components/DriftDrawer"), {
 import { useAuth } from "@/app/context/AuthContext";
 import { useLiveAnnouncer } from "@/app/context/LiveAnnouncerContext";
 import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
-import { formatCurrency } from "@/app/lib/format";
+import { formatCurrency, formatTimestamp } from "@/app/lib/format";
+import {
+  getFindingSuppression,
+  isSuppressionActive,
+  suppressionKey,
+  type SnoozeDurationDays,
+} from "@/app/lib/suppressions";
 import {
   getDevSessionKeys,
   getPreferredRegion,
@@ -35,7 +41,9 @@ import type {
   LeastPrivilegeResult,
   RemediationJob,
   ScanDriftSummary,
+  SuppressionRecord,
   TierEntitlements,
+  UndoToastState,
 } from "@/app/lib/types";
 
 export interface ApproveOptions {
@@ -62,6 +70,18 @@ interface FindingsPanelProps {
     confirmResourceId?: string,
   ) => void;
   onDismiss: (uid: string, finding: Finding) => void;
+  onSnooze?: (
+    finding: Finding,
+    durationDays: SnoozeDurationDays,
+    reason?: string,
+  ) => void | Promise<void>;
+  onRestore?: (resourceId: string, resourceType: string) => void | Promise<void>;
+  suppressions?: Record<string, SuppressionRecord>;
+  undoToast?: UndoToastState | null;
+  onUndoToast?: () => void;
+  onDismissUndoToast?: () => void;
+  connectionId?: number | null;
+  defaultShowSuppressed?: boolean;
   setActiveTab: (tab: DashboardTab) => void;
   onScanAgain?: () => void;
   onUpgradeClick?: () => void;
@@ -72,11 +92,14 @@ interface FindingsPanelProps {
   activeJobs?: Record<string, RemediationJob>;
   defaultActionForFinding?: (finding: Finding) => string;
   onDriftItemSnoozed?: (payload: {
+    logId?: string;
     resourceId: string;
     resourceType: string;
-    action: string;
+    action: "Snoozed" | "Dismissed";
     reason?: string;
-    expiresAt: string;
+    expiresAt?: string | null;
+    timestamp?: string;
+    connectionId?: number | null;
   }) => void;
 }
 
@@ -237,6 +260,14 @@ export default function FindingsPanel({
   onSelectFinding,
   onApprove,
   onDismiss,
+  onSnooze,
+  onRestore,
+  suppressions,
+  undoToast,
+  onUndoToast,
+  onDismissUndoToast,
+  connectionId,
+  defaultShowSuppressed = false,
   setActiveTab,
   onScanAgain,
   onUpgradeClick,
@@ -275,6 +306,14 @@ export default function FindingsPanel({
   const [toolbarError, setToolbarError] = useState<string | null>(null);
   const [showReportModal, setShowReportModal] = useState(false);
   const [showDriftDrawer, setShowDriftDrawer] = useState(false);
+  const [showSuppressed, setShowSuppressed] = useState(defaultShowSuppressed);
+  const [snoozeModalFinding, setSnoozeModalFinding] = useState<Finding | null>(null);
+  const [snoozeDuration, setSnoozeDuration] = useState<SnoozeDurationDays>(30);
+  const [snoozeReason, setSnoozeReason] = useState("");
+  const [showDetailSnooze, setShowDetailSnooze] = useState(false);
+  const [detailSnoozeDuration, setDetailSnoozeDuration] = useState<SnoozeDurationDays>(30);
+  const [detailSnoozeReason, setDetailSnoozeReason] = useState("");
+  const [restoringKey, setRestoringKey] = useState<string | null>(null);
 
   // GitHub Fix-as-a-PR drawer state
   const [showPrDrawer, setShowPrDrawer] = useState(false);
@@ -612,9 +651,72 @@ export default function FindingsPanel({
         : "all";
 
   const visibleFindings = useMemo(
-    () => findings.filter((f) => !dismissed.has(f.uid)),
-    [findings, dismissed],
+    () => findings.filter((f) => !dismissed.has(f.uid) && !getFindingSuppression(suppressions, f)),
+    [findings, dismissed, suppressions],
   );
+
+  const suppressedEntries = useMemo(() => {
+    const entries: Array<{
+      key: string;
+      resourceId: string;
+      resourceType: string;
+      record: SuppressionRecord;
+      finding?: Finding;
+    }> = [];
+    const seen = new Set<string>();
+    for (const f of findings) {
+      const record = getFindingSuppression(suppressions, f);
+      if (!record) continue;
+      const key = suppressionKey(f.id, f.type);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      entries.push({ key, resourceId: f.id, resourceType: f.type, record, finding: f });
+    }
+    if (suppressions) {
+      for (const [key, record] of Object.entries(suppressions)) {
+        if (seen.has(key) || !isSuppressionActive(record)) continue;
+        seen.add(key);
+        entries.push({
+          key,
+          resourceId: record.resource_id,
+          resourceType: record.resource_type,
+          record,
+        });
+      }
+    }
+    return entries;
+  }, [findings, suppressions]);
+
+  const handleConfirmRowSnooze = async () => {
+    if (!snoozeModalFinding || !onSnooze) return;
+    const target = snoozeModalFinding;
+    const days = snoozeDuration;
+    const reasonText = snoozeReason.trim() || undefined;
+    setSnoozeModalFinding(null);
+    setSnoozeReason("");
+    await onSnooze(target, days, reasonText);
+  };
+
+  const handleConfirmDetailSnooze = async () => {
+    if (!selectedFinding || !onSnooze) return;
+    const target = selectedFinding;
+    const days = detailSnoozeDuration;
+    const reasonText = detailSnoozeReason.trim() || undefined;
+    setShowDetailSnooze(false);
+    setDetailSnoozeReason("");
+    await onSnooze(target, days, reasonText);
+  };
+
+  const handleRestoreSuppressed = async (resourceId: string, resourceType: string) => {
+    if (!onRestore) return;
+    const key = suppressionKey(resourceId, resourceType);
+    setRestoringKey(key);
+    try {
+      await onRestore(resourceId, resourceType);
+    } finally {
+      setRestoringKey(null);
+    }
+  };
 
   const filteredFindings = useMemo(
     () =>
@@ -681,6 +783,18 @@ export default function FindingsPanel({
                 ))}
               </select>
             )}
+            {(suppressedEntries.length > 0 || showSuppressed) && (
+              <button
+                type="button"
+                aria-pressed={showSuppressed}
+                onClick={() => setShowSuppressed((prev) => !prev)}
+                className={styles.secondaryActionBtn}
+              >
+                {showSuppressed
+                  ? `Hide Suppressed (${suppressedEntries.length})`
+                  : `Show Suppressed (${suppressedEntries.length})`}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -719,6 +833,36 @@ export default function FindingsPanel({
           <p role="alert" className={styles.awsError}>
             {toolbarError}
           </p>
+        )}
+        {undoToast && (
+          <div className={styles.undoToast} role="status" aria-live="polite">
+            <span>
+              {undoToast.action === "Snoozed"
+                ? `Snoozed ${undoToast.resourceId} (${undoToast.resourceType})${undoToast.durationDays ? ` for ${undoToast.durationDays}d` : ""}.`
+                : `Dismissed ${undoToast.resourceId} (${undoToast.resourceType}).`}
+            </span>
+            <div className={styles.undoToastActions}>
+              {onUndoToast && (
+                <button
+                  type="button"
+                  className={styles.undoToastBtn}
+                  onClick={onUndoToast}
+                >
+                  Undo
+                </button>
+              )}
+              {onDismissUndoToast && (
+                <button
+                  type="button"
+                  className={styles.closeBtn}
+                  onClick={onDismissUndoToast}
+                  aria-label="Dismiss undo notification"
+                >
+                  ✕
+                </button>
+              )}
+            </div>
+          </div>
         )}
         {driftSummary?.has_comparison && (
           <div className={styles.driftBar} role="region" aria-label="Scan-over-scan drift summary">
@@ -945,6 +1089,21 @@ export default function FindingsPanel({
                         <option value="delete">Terminate instance</option>
                       </select>
                     )}
+                    {onSnooze && (
+                      <button
+                        type="button"
+                        className={styles.snoozeBtn}
+                        onClick={() => {
+                          setSnoozeModalFinding(f);
+                          setSnoozeDuration(30);
+                          setSnoozeReason("");
+                        }}
+                        aria-label={`Snooze finding for ${f.id}`}
+                        title="Snooze this finding"
+                      >
+                        Snooze
+                      </button>
+                    )}
                     <button
                       type="button"
                       className={styles.dismissBtn}
@@ -961,6 +1120,51 @@ export default function FindingsPanel({
           },
         ]}
       />
+      {showSuppressed && (
+        <section className={styles.suppressedSection} aria-label="Suppressed findings">
+          <div className={styles.suppressedHeader}>
+            <h3 className={styles.suppressedTitle}>
+              Suppressed Findings ({suppressedEntries.length})
+            </h3>
+          </div>
+          {suppressedEntries.length === 0 ? (
+            <p className={styles.statMuted}>No suppressed findings.</p>
+          ) : (
+            <div className={styles.suppressedList}>
+              {suppressedEntries.map(({ key, resourceId, resourceType, record }) => (
+                <div key={key} className={styles.suppressedRow}>
+                  <div className={styles.suppressedMeta}>
+                    <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                      <span className={styles.findingId}>{resourceId}</span>
+                      <span className={styles.badge}>{resourceType}</span>
+                      <span className={styles[`status${record.action}`] ?? ""}>
+                        {record.action}
+                      </span>
+                    </div>
+                    <div className={styles.suppressedSubline}>
+                      {record.action === "Snoozed" && record.expires_at
+                        ? `Expires ${formatTimestamp(record.expires_at)}`
+                        : "Dismissed until restored"}
+                      {record.reason ? ` · Reason: ${record.reason}` : ""}
+                    </div>
+                  </div>
+                  {onRestore && (
+                    <button
+                      type="button"
+                      className={styles.restoreBtn}
+                      disabled={restoringKey === key}
+                      onClick={() => void handleRestoreSuppressed(resourceId, resourceType)}
+                      aria-label={`Restore ${resourceType} on ${resourceId}`}
+                    >
+                      {restoringKey === key ? "Restoring…" : "Restore"}
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
       </div>
 
       {selectedFinding && (
@@ -1322,6 +1526,19 @@ export default function FindingsPanel({
                       No automated action available
                     </span>
                   )}
+                  {onSnooze && (
+                    <button
+                      type="button"
+                      className={styles.detailDismissBtn}
+                      onClick={() => {
+                        setShowDetailSnooze((prev) => !prev);
+                        setDetailSnoozeDuration(30);
+                        setDetailSnoozeReason("");
+                      }}
+                    >
+                      {showDetailSnooze ? "Cancel Snooze" : "Snooze"}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className={styles.detailDismissBtn}
@@ -1332,6 +1549,53 @@ export default function FindingsPanel({
                 </>
               )}
             </div>
+            {showDetailSnooze && onSnooze && (
+              <div className={styles.inlineSnoozeBox}>
+                <div className={styles.awsInlineFields}>
+                  <div className={styles.formGroup}>
+                    <label htmlFor="detail-snooze-duration">Snooze duration</label>
+                    <select
+                      id="detail-snooze-duration"
+                      value={detailSnoozeDuration}
+                      onChange={(e) => setDetailSnoozeDuration(Number(e.target.value) as SnoozeDurationDays)}
+                      className={styles.formInput}
+                    >
+                      <option value={7}>7 days</option>
+                      <option value={30}>30 days</option>
+                      <option value={90}>90 days</option>
+                    </select>
+                  </div>
+                  <div className={styles.formGroup}>
+                    <label htmlFor="detail-snooze-reason">Reason (optional)</label>
+                    <input
+                      id="detail-snooze-reason"
+                      type="text"
+                      maxLength={240}
+                      placeholder="e.g. Planned maintenance window"
+                      value={detailSnoozeReason}
+                      onChange={(e) => setDetailSnoozeReason(e.target.value)}
+                      className={styles.formInput}
+                    />
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: "0.5rem", justifyContent: "flex-end" }}>
+                  <button
+                    type="button"
+                    className={styles.detailDismissBtn}
+                    onClick={() => setShowDetailSnooze(false)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className={styles.detailApproveBtn}
+                    onClick={() => void handleConfirmDetailSnooze()}
+                  >
+                    Confirm Snooze ({detailSnoozeDuration}d)
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -1472,9 +1736,70 @@ export default function FindingsPanel({
           isOpen={showDriftDrawer}
           onClose={() => setShowDriftDrawer(false)}
           driftSummary={driftSummary}
+          connectionId={connectionId}
           onItemSnoozed={onDriftItemSnoozed}
         />
       )}
+
+      <AccessibleDialog
+        isOpen={Boolean(snoozeModalFinding)}
+        onClose={() => setSnoozeModalFinding(null)}
+        ariaLabelledBy="snooze-finding-title"
+        backdropClassName={styles.confirmOverlay}
+        dialogClassName={styles.confirmDialog}
+      >
+        {snoozeModalFinding && (
+          <>
+            <h3 id="snooze-finding-title" className={styles.confirmTitle}>
+              Snooze Finding
+            </h3>
+            <p className={styles.confirmMessage}>
+              Temporarily hide <strong>{snoozeModalFinding.id}</strong> ({snoozeModalFinding.type}) from the active queue.
+            </p>
+            <div className={styles.formGroup}>
+              <label htmlFor="row-snooze-duration">Snooze duration</label>
+              <select
+                id="row-snooze-duration"
+                value={snoozeDuration}
+                onChange={(e) => setSnoozeDuration(Number(e.target.value) as SnoozeDurationDays)}
+                className={styles.formInput}
+              >
+                <option value={7}>7 days</option>
+                <option value={30}>30 days</option>
+                <option value={90}>90 days</option>
+              </select>
+            </div>
+            <div className={styles.formGroup} style={{ marginTop: "0.75rem" }}>
+              <label htmlFor="row-snooze-reason">Reason (optional)</label>
+              <input
+                id="row-snooze-reason"
+                type="text"
+                maxLength={240}
+                placeholder="e.g. Scheduled migration"
+                value={snoozeReason}
+                onChange={(e) => setSnoozeReason(e.target.value)}
+                className={styles.formInput}
+              />
+            </div>
+            <div className={styles.confirmActions} style={{ marginTop: "1rem" }}>
+              <button
+                type="button"
+                onClick={() => setSnoozeModalFinding(null)}
+                className={styles.confirmCancelBtn}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmRowSnooze()}
+                className={styles.confirmProceedBtn}
+              >
+                Snooze ({snoozeDuration}d)
+              </button>
+            </div>
+          </>
+        )}
+      </AccessibleDialog>
 
       <AccessibleDialog
         isOpen={showIamModal}

@@ -35,6 +35,7 @@ from app import (
     format_datetime,
 )
 from db import (
+    ActionLog,
     AwsConnection,
     Base,
     InfrastructureLog,
@@ -209,7 +210,40 @@ class TestAppRequestModels:
         assert req.resource_id == "vol-012345"
         assert req.action == "Approved"
 
-        with pytest.raises(ValidationError, match="'Approved' or 'Dismissed'"):
+        future_iso = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
+        snooze_req = ActionLogRequest(
+            resource_id="i-012345",
+            action="Snoozed",
+            resource_type="Idle EC2",
+            reason="Planned maintenance",
+            expires_at=future_iso,
+        )
+        assert snooze_req.action == "Snoozed"
+
+        restore_req = ActionLogRequest(
+            resource_id="i-012345",
+            action="Restored",
+            resource_type="Idle EC2",
+        )
+        assert restore_req.action == "Restored"
+
+        with pytest.raises(ValidationError, match="expires_at is required"):
+            ActionLogRequest(
+                resource_id="i-012345",
+                action="Snoozed",
+                resource_type="Idle EC2",
+            )
+
+        past_iso = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        with pytest.raises(ValidationError, match="future UTC timestamp"):
+            ActionLogRequest(
+                resource_id="i-012345",
+                action="Snoozed",
+                resource_type="Idle EC2",
+                expires_at=past_iso,
+            )
+
+        with pytest.raises(ValidationError, match="'Approved', 'Dismissed', 'Snoozed', or 'Restored'"):
             ActionLogRequest(
                 resource_id="vol-012345",
                 action="invalid_action",
@@ -2938,4 +2972,163 @@ class TestBootstrapHydration:
         drift_only = tc.get("/api/me/bootstrap", params={"include": "drift"})
         assert drift_only.status_code == 200
         assert drift_only.json()["drift"] == legacy_drift
+
+
+class TestSuppressionPersistence:
+    def test_snooze_validation_and_restore_lifecycle(self, isolated_api):
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+
+        # Snoozed without expires_at -> HTTP 422
+        missing_exp = tc.post("/api/action-logs", json={
+            "resource_id": "i-snooze-1",
+            "action": "Snoozed",
+            "resource_type": "Idle EC2",
+        })
+        assert missing_exp.status_code == 422
+
+        # Snoozed with past expires_at -> HTTP 422
+        past_exp = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+        past_res = tc.post("/api/action-logs", json={
+            "resource_id": "i-snooze-1",
+            "action": "Snoozed",
+            "resource_type": "Idle EC2",
+            "expires_at": past_exp,
+        })
+        assert past_res.status_code == 422
+
+        # Snoozed with future UTC expires_at -> HTTP 200
+        future_exp = (datetime.now(timezone.utc) + timedelta(days=30)).replace(microsecond=0)
+        ok_snooze = tc.post("/api/action-logs", json={
+            "resource_id": "i-snooze-1",
+            "action": "Snoozed",
+            "resource_type": "Idle EC2",
+            "reason": "Scheduled maintenance",
+            "expires_at": future_exp.isoformat(),
+        })
+        assert ok_snooze.status_code == 200
+        assert ok_snooze.json()["action"] == "Snoozed"
+
+        # Dismiss a second finding on the SAME resource_id with a DIFFERENT resource_type
+        ok_dismiss = tc.post("/api/action-logs", json={
+            "resource_id": "i-snooze-1",
+            "action": "Dismissed",
+            "resource_type": "Scaling Candidate (EC2)",
+        })
+        assert ok_dismiss.status_code == 200
+
+        # Bootstrap returns both active suppressions independently
+        boot = tc.get("/api/me/bootstrap", params={"include": "profile,latest_scan,suppressions"})
+        assert boot.status_code == 200
+        suppressions = boot.json()["suppressions"]
+        by_type = {(s["resource_id"], s["resource_type"]): s for s in suppressions}
+        assert ("i-snooze-1", "Idle EC2") in by_type
+        assert by_type[("i-snooze-1", "Idle EC2")]["action"] == "Snoozed"
+        assert by_type[("i-snooze-1", "Idle EC2")]["reason"] == "Scheduled maintenance"
+        assert ("i-snooze-1", "Scaling Candidate (EC2)") in by_type
+        assert by_type[("i-snooze-1", "Scaling Candidate (EC2)")]["action"] == "Dismissed"
+
+        # Restoring only "Idle EC2" leaves "Scaling Candidate (EC2)" suppressed
+        restore_res = tc.post("/api/action-logs", json={
+            "resource_id": "i-snooze-1",
+            "action": "Restored",
+            "resource_type": "Idle EC2",
+        })
+        assert restore_res.status_code == 200
+        assert restore_res.json()["action"] == "Restored"
+
+        boot_after = tc.get("/api/me/bootstrap", params={"include": "suppressions"})
+        assert boot_after.status_code == 200
+        after_keys = {(s["resource_id"], s["resource_type"]) for s in boot_after.json()["suppressions"]}
+        assert ("i-snooze-1", "Idle EC2") not in after_keys
+        assert ("i-snooze-1", "Scaling Candidate (EC2)") in after_keys
+
+        # Append-only audit trail keeps all 3 entries
+        with SessionCls() as db:
+            count = db.query(ActionLog).filter(ActionLog.user_id == uid).count()
+            assert count == 3
+
+    def test_expired_snooze_auto_reappears_and_connections_are_isolated(self, isolated_api):
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        with SessionCls() as db:
+            conn_a = AwsConnection(
+                user_id=uid,
+                external_id="ext-sup-a",
+                role_arn="arn:aws:iam::111111111111:role/TuffRoleA",
+                region="us-east-1",
+                is_default=True,
+            )
+            conn_b = AwsConnection(
+                user_id=uid,
+                external_id="ext-sup-b",
+                role_arn="arn:aws:iam::222222222222:role/TuffRoleB",
+                region="us-east-1",
+                is_default=False,
+            )
+            db.add_all([conn_a, conn_b])
+            db.flush()
+            conn_a_id = conn_a.id
+            conn_b_id = conn_b.id
+
+            # Expired snooze on conn_a -> should NOT be active
+            db.add(ActionLog(
+                id="log-expired",
+                user_id=uid,
+                connection_id=conn_a_id,
+                resource_id="i-expired",
+                resource_type="Idle EC2",
+                action="Snoozed",
+                reason="Old window",
+                expires_at=now - timedelta(hours=1),
+                timestamp=now - timedelta(days=2),
+            ))
+            # Active snooze on conn_a -> SHOULD be active
+            db.add(ActionLog(
+                id="log-active-a",
+                user_id=uid,
+                connection_id=conn_a_id,
+                resource_id="i-active-a",
+                resource_type="Idle EC2",
+                action="Snoozed",
+                reason="Active window",
+                expires_at=now + timedelta(days=14),
+                timestamp=now - timedelta(hours=1),
+            ))
+            # Dismissed on conn_b -> must NOT leak into conn_a
+            db.add(ActionLog(
+                id="log-dismissed-b",
+                user_id=uid,
+                connection_id=conn_b_id,
+                resource_id="i-only-b",
+                resource_type="Idle EC2",
+                action="Dismissed",
+                timestamp=now,
+            ))
+            db.commit()
+
+        # Bootstrap (default connection = conn_a) sees only i-active-a
+        boot = tc.get("/api/me/bootstrap", params={"include": "profile,suppressions"})
+        assert boot.status_code == 200
+        body = boot.json()
+        assert body["profile"]["active_connection_id"] == conn_a_id
+        sup_ids = [s["resource_id"] for s in body["suppressions"]]
+        assert sup_ids == ["i-active-a"]
+
+        # POST /api/analyze for conn_b returns only conn_b's suppressions
+        with patch("app.execute_scan", return_value={"data": [], "scan_id": "s-b", "credits_remaining": 100}):
+            analyze_res = tc.post("/api/analyze", json={
+                "role_arn": "arn:aws:iam::222222222222:role/TuffRoleB",
+                "region": "us-east-1",
+                "use_ai": False,
+            })
+        assert analyze_res.status_code == 200
+        analyze_body = analyze_res.json()
+        assert analyze_body["connection_id"] == conn_b_id
+        assert [s["resource_id"] for s in analyze_body["suppressions"]] == ["i-only-b"]
+
 

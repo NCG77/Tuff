@@ -31,13 +31,20 @@ import type {
   AwsOnboardingData,
   Finding,
   PortfolioSummary,
+  SuppressionRecord,
   TierEntitlements,
 } from "@/app/lib/types";
 
 interface AwsConnectFormProps {
   onScanComplete: (
     findings: Finding[],
-    meta?: { region: string; roleArn?: string; useAi?: boolean },
+    meta?: {
+      region: string;
+      roleArn?: string;
+      useAi?: boolean;
+      suppressions?: SuppressionRecord[];
+      connectionId?: number | null;
+    },
   ) => void;
   onTokenLimit?: () => void;
   onCreditsChange?: (credits: number) => void;
@@ -151,6 +158,7 @@ export default function AwsConnectForm({
           roleArn: savedConn.role_arn,
           region: savedConn.region || getPreferredRegion(),
           accountAlias: savedConn.account_alias || undefined,
+          connectionId: typeof savedConn.id === "number" ? savedConn.id : undefined,
         });
         setHasStoredConnection(true);
       }
@@ -312,7 +320,21 @@ export default function AwsConnectForm({
     }
     setSuccess(notes.join(" "));
 
-    onScanComplete(findings, meta);
+    const suppressions: SuppressionRecord[] | undefined = Array.isArray(result?.suppressions)
+      ? (result.suppressions as SuppressionRecord[])
+      : undefined;
+    const connectionId: number | null | undefined =
+      typeof result?.connection_id === "number"
+        ? result.connection_id
+        : result?.connection_id === null
+          ? null
+          : undefined;
+
+    onScanComplete(findings, {
+      ...meta,
+      ...(suppressions !== undefined ? { suppressions } : {}),
+      ...(connectionId !== undefined ? { connectionId } : {}),
+    });
   };
 
   const runRoleScan = async (e: React.FormEvent) => {
@@ -572,6 +594,7 @@ export default function AwsConnectForm({
         roleArn: conn.role_arn,
         region: nextRegion,
         accountAlias: conn.account_alias || undefined,
+        connectionId: typeof conn.id === "number" ? conn.id : undefined,
       });
       setRoleArn(conn.role_arn);
       setAccountAlias(conn.account_alias || "");
@@ -631,6 +654,7 @@ export default function AwsConnectForm({
             roleArn: replacement.role_arn,
             region: nextRegion,
             accountAlias: replacement.account_alias || undefined,
+            connectionId: typeof replacement.id === "number" ? replacement.id : undefined,
           });
           setRoleArn(replacement.role_arn);
           setAccountAlias(replacement.account_alias || "");
