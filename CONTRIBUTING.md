@@ -64,7 +64,9 @@ details, see [SETUP.md](SETUP.md) and [MCP_SETUP.md](MCP_SETUP.md).
 Run the checks relevant to your changes (or all of them for cross-stack PRs):
 
 ```bash
-# Backend unit & API tests
+# Backend lint, formatting, and unit/API tests
+ruff check backend --config backend/pyproject.toml
+ruff format --check backend --config backend/pyproject.toml
 backend/.venv/bin/pytest backend/tests -q   # Windows: backend\.venv\Scripts\pytest.exe backend/tests -q
 
 # Frontend checks
