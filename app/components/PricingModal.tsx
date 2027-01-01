@@ -52,12 +52,26 @@ interface RazorpayVerifyResponse {
 
 interface UpgradeResponse {
   status?: string;
+  provider?: 'paypal' | 'razorpay';
+  subscription_id?: string;
+  key?: string;
+  target_tier?: string;
+  plan?: string;
   message?: string;
   tier?: string;
   credits?: number;
   ai_explanations_per_month?: number;
   requires_confirmation?: boolean;
   approval_url?: string;
+}
+
+interface PendingUpgradeInfo {
+  provider: 'paypal' | 'razorpay';
+  subscription_id: string;
+  tier: PaidTierId;
+  plan: BillingCycle;
+  currency: Currency;
+  created_at?: string;
 }
 
 interface BillingInfo {
@@ -68,6 +82,7 @@ interface BillingInfo {
   tier: PaidTierId;
   plan: BillingCycle;
   currency: Currency;
+  pending_upgrade?: PendingUpgradeInfo | null;
 }
 
 interface TierConfig {
@@ -231,11 +246,11 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
     (): Currency => 'USD',
   );
   const [currencyOverride, setCurrencyOverride] = useState<Currency | null>(null);
-  const currency = currencyOverride ?? defaultCurrency;
   const [unsupportedCurrency, setUnsupportedCurrency] = useState<Currency | null>(null);
   const [selectedTier, setSelectedTier] = useState<PaidTierId>('indie');
 
   const [billing, setBilling] = useState<BillingInfo | null>(null);
+  const currency = currencyOverride ?? billing?.currency ?? defaultCurrency;
   const [cancelling, setCancelling] = useState(false);
   const [isRazorpayOpen, setIsRazorpayOpen] = useState(false);
   const isLoading = loadingTier !== null || cancelling;
@@ -288,6 +303,35 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
     }
   };
 
+  const discardPendingUpgrade = async (confirmFirst = true) => {
+    if (!user) return;
+    if (confirmFirst && !window.confirm('Discard this unfinished plan upgrade? Your current plan will remain active.')) {
+      return;
+    }
+    setCancelling(true);
+    setError(null);
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch(api.endpoints.subscriptionsUpgrade, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        if (confirmFirst) {
+          setError(await extractErrorMessage(res, 'Could not discard pending upgrade. Please retry.'));
+        }
+        return;
+      }
+      setBilling(await res.json());
+    } catch {
+      if (confirmFirst) {
+        setError(networkErrorMessage());
+      }
+    } finally {
+      setCancelling(false);
+    }
+  };
+
   const handleClose = useCallback(() => {
     if (isLoading) return;
     setIsRazorpayOpen(false);
@@ -298,6 +342,100 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
   }, [isLoading, onClose]);
 
   if (!isOpen) return null;
+
+  const openRazorpayCheckout = ({
+    key,
+    subscriptionId,
+    tierId,
+    headers,
+    isUpgrade,
+  }: {
+    key: string;
+    subscriptionId: string;
+    tierId: PaidTierId;
+    headers: Record<string, string>;
+    isUpgrade: boolean;
+  }) => {
+    if (!user) return;
+    if (!/^rzp_(live|test)_/.test(key) || !subscriptionId) {
+      setError('Invalid checkout configuration. Please contact support.');
+      setLoadingTier(null);
+      return;
+    }
+    const tierMeta = TIERS.find((t) => t.id === tierId);
+
+    const paymentObject = new window.Razorpay({
+      key,
+      name: 'Tuff',
+      description: `Tuff ${tierMeta?.name ?? tierId} (${billingCycle})`,
+      subscription_id: subscriptionId,
+      prefill: { email: user.email || '' },
+      theme: { color: '#745638' },
+      modal: {
+        ondismiss: () => {
+          setIsRazorpayOpen(false);
+          setLoadingTier(null);
+          if (isUpgrade) {
+            void fetch(api.endpoints.subscriptionsUpgrade, {
+              method: 'DELETE',
+              headers: { Authorization: headers.Authorization },
+            })
+              .catch(() => undefined)
+              .finally(() => {
+                void refreshBilling();
+              });
+          } else {
+            void refreshBilling();
+          }
+        },
+      },
+      handler: async (response: RazorpayPaymentResponse) => {
+        setIsRazorpayOpen(false);
+        try {
+          const verifyRes = await fetch(api.endpoints.verifyPayment, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              razorpay_subscription_id: response.razorpay_subscription_id,
+              razorpay_payment_id: response.razorpay_payment_id,
+              razorpay_signature: response.razorpay_signature,
+            }),
+          });
+
+          if (verifyRes.status === 202) {
+            setError('Awaiting payment confirmation. Refresh your dashboard shortly. Please do not pay again.');
+            void refreshBilling();
+            return;
+          }
+          if (!verifyRes.ok) {
+            setError(
+              await extractErrorMessage(
+                verifyRes,
+                'We could not confirm your payment. If you were charged, contact support and we will sort it out.',
+              ),
+            );
+            return;
+          }
+
+          const verifyData = (await verifyRes.json()) as RazorpayVerifyResponse;
+          onSuccess(
+            verifyData.ai_explanations_per_month ?? verifyData.credits ?? 0,
+            verifyData.tier ?? tierId,
+          );
+          void refreshBilling();
+          onClose();
+        } catch (e) {
+          devError('Payment verification failed', e);
+          setError('Payment went through but confirmation failed. Please contact support.');
+        } finally {
+          setLoadingTier(null);
+        }
+      },
+    });
+
+    setIsRazorpayOpen(true);
+    paymentObject.open();
+  };
 
   const handleCheckout = async (tierId: PaidTierId, token: string) => {
     if (!user) return;
@@ -344,82 +482,35 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
     }
 
     const subscription = (await checkoutRes.json()) as SubscriptionResponse;
-    if (!/^rzp_(live|test)_/.test(subscription.key) || !subscription.subscription_id) {
-      setError('Invalid checkout configuration. Please contact support.');
-      setLoadingTier(null);
-      return;
-    }
-    const tierMeta = TIERS.find((t) => t.id === tierId);
-
-    const paymentObject = new window.Razorpay({
+    openRazorpayCheckout({
       key: subscription.key,
-      name: 'Tuff',
-      description: `Tuff ${tierMeta?.name ?? tierId} (${billingCycle})`,
-      subscription_id: subscription.subscription_id,
-      prefill: { email: user.email || '' },
-      theme: { color: '#745638' },
-      modal: {
-        ondismiss: () => { setIsRazorpayOpen(false); setLoadingTier(null); void refreshBilling(); },
-      },
-      handler: async (response: RazorpayPaymentResponse) => {
-        setIsRazorpayOpen(false);
-        try {
-          const verifyRes = await fetch(api.endpoints.verifyPayment, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-              razorpay_subscription_id: response.razorpay_subscription_id,
-              razorpay_payment_id: response.razorpay_payment_id,
-              razorpay_signature: response.razorpay_signature,
-            }),
-          });
-
-          if (verifyRes.status === 202) {
-            setError('Awaiting payment confirmation. Refresh your dashboard shortly. Please do not pay again.');
-            void refreshBilling();
-            return;
-          }
-          if (!verifyRes.ok) {
-            setError(
-              await extractErrorMessage(
-                verifyRes,
-                'We could not confirm your payment. If you were charged, contact support and we will sort it out.',
-              ),
-            );
-            return;
-          }
-
-          const verifyData = (await verifyRes.json()) as RazorpayVerifyResponse;
-          onSuccess(
-            verifyData.ai_explanations_per_month ?? verifyData.credits ?? 0,
-            verifyData.tier ?? tierId,
-          );
-          onClose();
-        } catch (e) {
-          devError('Payment verification failed', e);
-          setError('Payment went through but confirmation failed. Please contact support.');
-        } finally {
-          setLoadingTier(null);
-        }
-      },
+      subscriptionId: subscription.subscription_id,
+      tierId,
+      headers,
+      isUpgrade: false,
     });
-
-    setIsRazorpayOpen(true);
-    paymentObject.open();
   };
 
   const handleUpgrade = async (tierId: PaidTierId, token: string) => {
-    const upgradeUrl = `${api.baseURL}/api/subscriptions/upgrade`;
-    const upgradeRes = await fetch(upgradeUrl, {
+    const upgradeCurrency = currency;
+    if (upgradeCurrency === 'INR' && !(await loadScript(RAZORPAY_SDK))) {
+      setError('Could not load the payment provider. Check your connection or any ad blockers.');
+      setLoadingTier(null);
+      return;
+    }
+
+    const headers = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    };
+
+    const upgradeRes = await fetch(api.endpoints.subscriptionsUpgrade, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
+      headers,
       body: JSON.stringify({
         tier: tierId,
         plan: billingCycle,
-        currency: billing?.currency ?? currency,
+        currency: upgradeCurrency,
       }),
     });
 
@@ -432,13 +523,19 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
 
     if (!upgradeRes.ok) {
       const body = await upgradeRes.text();
-      setError(
-        extractSafeErrorMessageFromBody(
-          upgradeRes.status,
-          body,
-          'Upgrading this subscription requires confirmation with your payment provider. Cancel renewal or contact support to switch plans.',
-        ),
-      );
+      const detail = parseErrorDetail(body);
+      if (detail && typeof detail === 'object' && 'code' in detail &&
+          detail.code === 'TUFF_SUBSCRIPTION_CURRENCY_UNAVAILABLE') {
+        setUnsupportedCurrency(upgradeCurrency);
+      } else {
+        setError(
+          extractSafeErrorMessageFromBody(
+            upgradeRes.status,
+            body,
+            'Upgrading this subscription requires confirmation with your payment provider. Cancel renewal or contact support to switch plans.',
+          ),
+        );
+      }
       setLoadingTier(null);
       return;
     }
@@ -452,6 +549,22 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
         return;
       }
       window.location.assign(approval.href);
+      return;
+    }
+
+    if (data.provider === 'razorpay' && data.subscription_id && data.key) {
+      if (!(await loadScript(RAZORPAY_SDK))) {
+        setError('Could not load the payment provider. Check your connection or any ad blockers.');
+        setLoadingTier(null);
+        return;
+      }
+      openRazorpayCheckout({
+        key: data.key,
+        subscriptionId: data.subscription_id,
+        tierId,
+        headers,
+        isUpgrade: true,
+      });
       return;
     }
 
@@ -611,6 +724,22 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
                 {billing.status === 'created' ? 'Discard checkout' : 'Cancel renewal'}
               </button>
             )}
+          </div>
+        )}
+
+        {billing?.pending_upgrade && (
+          <div className="tuff-pricing-footer" role="status">
+            <span>
+              Pending upgrade to {billing.pending_upgrade.tier} · {billing.pending_upgrade.currency} · {billing.pending_upgrade.plan}
+            </span>
+            <button
+              className="tuff-pill-btn"
+              type="button"
+              disabled={isLoading}
+              onClick={() => void discardPendingUpgrade(true)}
+            >
+              Discard upgrade
+            </button>
           </div>
         )}
 

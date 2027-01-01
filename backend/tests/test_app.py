@@ -2939,3 +2939,608 @@ class TestBootstrapHydration:
         assert drift_only.status_code == 200
         assert drift_only.json()["drift"] == legacy_drift
 
+
+class TestPendingSubscriptionUpgrades:
+    """Atomic pending-upgrade flow, Razorpay/PayPal activation, abandonment, and auto-cancel retry."""
+
+    def test_inr_upgrade_verify_payment_promotes_resets_paid_cycles_and_cancels_prior(
+        self, isolated_api, gateway
+    ):
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+        old_paid_until = app_module.utcnow() + timedelta(days=20)
+        with SessionCls() as db:
+            db.add(UserSubscription(
+                user_id=uid,
+                subscription_tier="indie",
+                billing_tier="indie",
+                billing_cycle="monthly",
+                billing_currency="INR",
+                billing_plan_id="plan_indie_old",
+                billing_status="active",
+                razorpay_subscription_id="sub_indie_old",
+                paid_cycles=2,
+                paid_until=old_paid_until,
+                credits=5000,
+            ))
+            db.commit()
+
+        gateway.plan.create.return_value = {"id": "plan_startup_new"}
+        gateway.subscription.create.return_value = {"id": "sub_startup_new"}
+
+        up = tc.post("/api/subscriptions/upgrade", json={
+            "tier": "startup", "plan": "monthly", "currency": "INR",
+        })
+        assert up.status_code == 200
+        body = up.json()
+        assert body["provider"] == "razorpay"
+        assert body["subscription_id"] == "sub_startup_new"
+        assert body["key"] == "rzp_test_dummy"
+        assert body["target_tier"] == "startup"
+
+        # Active subscription fields MUST remain intact before payment confirmation.
+        with SessionCls() as db:
+            sub = db.get(UserSubscription, uid)
+            assert sub.razorpay_subscription_id == "sub_indie_old"
+            assert sub.billing_plan_id == "plan_indie_old"
+            assert sub.billing_tier == "indie"
+            assert sub.billing_status == "active"
+            assert sub.paid_cycles == 2
+            assert sub.effective_tier == "indie"
+            assert sub.pending_upgrade_provider == "razorpay"
+            assert sub.pending_upgrade_subscription_id == "sub_startup_new"
+            assert sub.pending_upgrade_plan_id == "plan_startup_new"
+            assert sub.pending_upgrade_tier == "startup"
+            assert sub.pending_upgrade_prior_provider == "razorpay"
+            assert sub.pending_upgrade_prior_subscription_id == "sub_indie_old"
+
+        # Verify payment while still unpaid returns 202 and does not overwrite active sub.
+        sig = hmac.new(b"test_secret", b"pay_up_1|sub_startup_new", hashlib.sha256).hexdigest()
+        verify_payload = {
+            "razorpay_subscription_id": "sub_startup_new",
+            "razorpay_payment_id": "pay_up_1",
+            "razorpay_signature": sig,
+        }
+        gateway.subscription.fetch.side_effect = lambda sid, timeout=10: {
+            "sub_startup_new": {
+                "id": "sub_startup_new", "plan_id": "plan_startup_new",
+                "quantity": 1, "status": "created", "paid_count": 0,
+            },
+            "sub_indie_old": {
+                "id": "sub_indie_old", "plan_id": "plan_indie_old",
+                "quantity": 1, "status": "active", "paid_count": 2,
+            },
+        }[sid]
+        pending_res = tc.post("/api/user/verify-payment", json=verify_payload)
+        assert pending_res.status_code == 202
+        gateway.subscription.cancel.assert_not_called()
+
+        # Once paid (paid_count=1 < prior paid_cycles=2), activation succeeds, resets paid_cycles,
+        # promotes startup, clears pending state, and immediately cancels prior subscription.
+        new_end = int(time.time()) + 30 * 86400
+        gateway.subscription.fetch.side_effect = lambda sid, timeout=10: {
+            "sub_startup_new": {
+                "id": "sub_startup_new", "plan_id": "plan_startup_new",
+                "quantity": 1, "status": "active", "paid_count": 1,
+                "current_end": new_end, "customer_id": "cust_1",
+            },
+            "sub_indie_old": {
+                "id": "sub_indie_old", "plan_id": "plan_indie_old",
+                "quantity": 1, "status": "active", "paid_count": 2,
+            },
+        }[sid]
+        ok = tc.post("/api/user/verify-payment", json=verify_payload)
+        assert ok.status_code == 200
+        assert ok.json()["tier"] == "startup"
+        startup_grant = app_module.PLAN_CATALOG["startup"]["monthly"]["credits"]
+        assert ok.json()["credits"] == 5000 + startup_grant
+
+        gateway.subscription.cancel.assert_called_once_with(
+            "sub_indie_old", {"cancel_at_cycle_end": False}, timeout=10
+        )
+
+        with SessionCls() as db:
+            sub = db.get(UserSubscription, uid)
+            assert sub.razorpay_subscription_id == "sub_startup_new"
+            assert sub.billing_plan_id == "plan_startup_new"
+            assert sub.billing_tier == "startup"
+            assert sub.subscription_tier == "startup"
+            assert sub.billing_status == "active"
+            assert sub.paid_cycles == 1
+            assert sub.pending_upgrade_subscription_id is None
+            assert sub.prior_subscription_id == "sub_indie_old"
+            assert sub.prior_subscription_cancel_status == "cancelled"
+
+        # Repeated verify-payment is idempotent (no duplicate credits, no second cancel).
+        replay = tc.post("/api/user/verify-payment", json=verify_payload)
+        assert replay.status_code == 200
+        assert replay.json()["credits"] == 5000 + startup_grant
+        assert gateway.subscription.cancel.call_count == 1
+
+    def test_inr_upgrade_razorpay_webhook_promotes_and_cancels_prior(self, isolated_api, gateway):
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+        with SessionCls() as db:
+            db.add(UserSubscription(
+                user_id=uid,
+                subscription_tier="indie",
+                billing_tier="indie",
+                billing_cycle="monthly",
+                billing_currency="INR",
+                billing_plan_id="plan_indie_wh",
+                billing_status="active",
+                razorpay_subscription_id="sub_indie_wh",
+                paid_cycles=3,
+                paid_until=app_module.utcnow() + timedelta(days=15),
+                credits=1000,
+            ))
+            db.commit()
+
+        gateway.plan.create.return_value = {"id": "plan_agency_wh"}
+        gateway.subscription.create.return_value = {"id": "sub_agency_wh"}
+        assert tc.post("/api/subscriptions/upgrade", json={
+            "tier": "agency", "plan": "monthly", "currency": "INR",
+        }).status_code == 200
+
+        new_end = int(time.time()) + 30 * 86400
+        gateway.subscription.fetch.side_effect = lambda sid, timeout=10: {
+            "sub_agency_wh": {
+                "id": "sub_agency_wh", "plan_id": "plan_agency_wh",
+                "quantity": 1, "status": "active", "paid_count": 1, "current_end": new_end,
+            },
+            "sub_indie_wh": {
+                "id": "sub_indie_wh", "plan_id": "plan_indie_wh",
+                "quantity": 1, "status": "active", "paid_count": 3,
+            },
+        }[sid]
+
+        body = json.dumps({
+            "event": "subscription.charged",
+            "payload": {"subscription": {"entity": {"id": "sub_agency_wh"}}},
+        }).encode()
+        sig = hmac.new(b"test_webhook", body, hashlib.sha256).hexdigest()
+        res = tc.post("/api/webhooks/razorpay", content=body, headers={
+            "x-razorpay-signature": sig, "x-razorpay-event-id": "evt_upgrade_1",
+        })
+        assert res.status_code == 200
+        assert res.json()["status"] == "processed"
+
+        gateway.subscription.cancel.assert_called_once_with(
+            "sub_indie_wh", {"cancel_at_cycle_end": False}, timeout=10
+        )
+        with SessionCls() as db:
+            sub = db.get(UserSubscription, uid)
+            assert sub.razorpay_subscription_id == "sub_agency_wh"
+            assert sub.subscription_tier == "agency"
+            assert sub.paid_cycles == 1
+            assert sub.pending_upgrade_subscription_id is None
+            assert sub.prior_subscription_cancel_status == "cancelled"
+
+        # A subsequent cancellation webhook for the old subscription is ignored and never affects active sub.
+        old_body = json.dumps({
+            "event": "subscription.cancelled",
+            "payload": {"subscription": {"entity": {"id": "sub_indie_wh"}}},
+        }).encode()
+        old_sig = hmac.new(b"test_webhook", old_body, hashlib.sha256).hexdigest()
+        old_res = tc.post("/api/webhooks/razorpay", content=old_body, headers={
+            "x-razorpay-signature": old_sig, "x-razorpay-event-id": "evt_old_cancel",
+        })
+        assert old_res.status_code == 200
+        with SessionCls() as db:
+            sub = db.get(UserSubscription, uid)
+            assert sub.razorpay_subscription_id == "sub_agency_wh"
+            assert sub.billing_status == "active"
+
+    def test_usd_upgrade_paypal_webhook_promotes_and_cancels_prior(
+        self, isolated_api, monkeypatch
+    ):
+        monkeypatch.setenv("PAYPAL_MODE", "sandbox")
+        monkeypatch.setenv("PAYPAL_WEBHOOK_ID", "WH-TEST-UPGRADE")
+        monkeypatch.delenv("PAYPAL_PRODUCT_ID", raising=False)
+        monkeypatch.setenv("PAYPAL_PLAN_AGENCY_MONTHLY", "P-AGENCYM")
+        monkeypatch.setattr(app_module, "_configured_origins", ["https://tuff.example"])
+
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+        with SessionCls() as db:
+            db.add(UserSubscription(
+                user_id=uid,
+                subscription_tier="indie",
+                billing_tier="indie",
+                billing_cycle="monthly",
+                billing_currency="USD",
+                billing_plan_id="P-INDIEM",
+                billing_status="active",
+                paypal_subscription_id="I-INDIEOLD",
+                paid_cycles=4,
+                paid_until=app_module.utcnow() + timedelta(days=12),
+                credits=2000,
+            ))
+            db.commit()
+
+        cancelled_ids = []
+        approval = "https://www.sandbox.paypal.com/webapps/billing/subscriptions?ba_token=up1"
+
+        def pp_request(paypal, method, path, *, body=None, request_id=None):
+            if path.endswith("/verify-webhook-signature"):
+                return {"verification_status": "SUCCESS"}
+            if path == "/v1/billing/plans/P-AGENCYM":
+                return {
+                    "id": "P-AGENCYM", "status": "ACTIVE",
+                    "billing_cycles": [{
+                        "tenure_type": "REGULAR", "total_cycles": 0,
+                        "frequency": {"interval_unit": "MONTH", "interval_count": 1},
+                        "pricing_scheme": {"fixed_price": {"currency_code": "USD", "value": "129.00"}},
+                    }],
+                }
+            if path == "/v1/billing/subscriptions" and method == "POST":
+                return {
+                    "id": "I-AGENCYNEW", "plan_id": "P-AGENCYM", "status": "APPROVAL_PENDING",
+                    "links": [{"rel": "approve", "href": approval}],
+                }
+            if path == "/v1/billing/subscriptions/I-INDIEOLD" and method == "GET":
+                return {"id": "I-INDIEOLD", "plan_id": "P-INDIEM", "status": "ACTIVE"}
+            if path == "/v1/billing/subscriptions/I-INDIEOLD/cancel" and method == "POST":
+                cancelled_ids.append("I-INDIEOLD")
+                return {}
+            raise AssertionError(f"Unexpected PayPal call: {method} {path}")
+
+        monkeypatch.setattr(app_module.PayPalBilling, "request", pp_request)
+
+        up = tc.post("/api/subscriptions/upgrade", json={
+            "tier": "agency", "plan": "monthly", "currency": "USD",
+        })
+        assert up.status_code == 200
+        assert up.json()["provider"] == "paypal"
+        assert up.json()["approval_url"] == approval
+        assert up.json()["subscription_id"] == "I-AGENCYNEW"
+
+        # Active PayPal subscription is untouched before payment completes.
+        with SessionCls() as db:
+            sub = db.get(UserSubscription, uid)
+            assert sub.paypal_subscription_id == "I-INDIEOLD"
+            assert sub.billing_status == "active"
+            assert sub.billing_tier == "indie"
+            assert sub.pending_upgrade_subscription_id == "I-AGENCYNEW"
+            assert sub.pending_upgrade_prior_subscription_id == "I-INDIEOLD"
+
+        headers = {
+            f"paypal-{field}": "test"
+            for field in ("auth-algo", "cert-url", "transmission-id", "transmission-sig", "transmission-time")
+        }
+        sale_event = {
+            "event_type": "PAYMENT.SALE.COMPLETED",
+            "resource": {
+                "id": "sale-upgrade-1",
+                "billing_agreement_id": "I-AGENCYNEW",
+                "amount": {"total": "129.00", "currency": "USD"},
+                "create_time": datetime.now(timezone.utc).isoformat(),
+            },
+        }
+        wh = tc.post("/api/webhooks/paypal", json=sale_event, headers=headers)
+        assert wh.status_code == 200
+        assert wh.json()["status"] == "processed"
+        assert cancelled_ids == ["I-INDIEOLD"]
+
+        with SessionCls() as db:
+            sub = db.get(UserSubscription, uid)
+            assert sub.paypal_subscription_id == "I-AGENCYNEW"
+            assert sub.billing_plan_id == "P-AGENCYM"
+            assert sub.billing_tier == "agency"
+            assert sub.subscription_tier == "agency"
+            assert sub.billing_status == "active"
+            assert sub.paid_cycles == 1
+            assert sub.pending_upgrade_subscription_id is None
+            assert sub.prior_subscription_cancel_status == "cancelled"
+            assert sub.credits == 2000 + app_module.PLAN_CATALOG["agency"]["monthly"]["credits"]
+
+    def test_cross_provider_upgrades_usd_to_inr_and_inr_to_usd(
+        self, isolated_api, gateway, monkeypatch
+    ):
+        monkeypatch.setenv("PAYPAL_MODE", "sandbox")
+        monkeypatch.setenv("PAYPAL_WEBHOOK_ID", "WH-TEST-CROSS")
+        monkeypatch.delenv("PAYPAL_PRODUCT_ID", raising=False)
+        monkeypatch.setenv("PAYPAL_PLAN_AGENCY_MONTHLY", "P-AGENCYCROSS")
+        monkeypatch.setattr(app_module, "_configured_origins", ["https://tuff.example"])
+
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+        with SessionCls() as db:
+            db.add(UserSubscription(
+                user_id=uid,
+                subscription_tier="indie",
+                billing_tier="indie",
+                billing_cycle="monthly",
+                billing_currency="USD",
+                billing_plan_id="P-INDIECROSS",
+                billing_status="active",
+                paypal_subscription_id="I-INDIECROSS",
+                paid_cycles=1,
+                paid_until=app_module.utcnow() + timedelta(days=15),
+                credits=1000,
+            ))
+            db.commit()
+
+        paypal_cancelled = []
+
+        def pp_request(paypal, method, path, *, body=None, request_id=None):
+            if path.endswith("/verify-webhook-signature"):
+                return {"verification_status": "SUCCESS"}
+            if path == "/v1/billing/subscriptions/I-INDIECROSS" and method == "GET":
+                return {"id": "I-INDIECROSS", "plan_id": "P-INDIECROSS", "status": "ACTIVE"}
+            if path == "/v1/billing/subscriptions/I-INDIECROSS/cancel" and method == "POST":
+                paypal_cancelled.append("I-INDIECROSS")
+                return {}
+            if path == "/v1/billing/plans/P-AGENCYCROSS":
+                return {
+                    "id": "P-AGENCYCROSS", "status": "ACTIVE",
+                    "billing_cycles": [{
+                        "tenure_type": "REGULAR", "total_cycles": 0,
+                        "frequency": {"interval_unit": "MONTH", "interval_count": 1},
+                        "pricing_scheme": {"fixed_price": {"currency_code": "USD", "value": "129.00"}},
+                    }],
+                }
+            if path == "/v1/billing/subscriptions" and method == "POST":
+                return {
+                    "id": "I-AGENCYCROSS", "plan_id": "P-AGENCYCROSS", "status": "APPROVAL_PENDING",
+                    "links": [{"rel": "approve", "href": "https://www.sandbox.paypal.com/approve-cross"}],
+                }
+            raise AssertionError(f"Unexpected PayPal call: {method} {path}")
+
+        monkeypatch.setattr(app_module.PayPalBilling, "request", pp_request)
+
+        # 1. USD PayPal Indie -> INR Razorpay Startup
+        gateway.plan.create.return_value = {"id": "plan_startup_cross"}
+        gateway.subscription.create.return_value = {"id": "sub_startup_cross"}
+        up1 = tc.post("/api/subscriptions/upgrade", json={
+            "tier": "startup", "plan": "monthly", "currency": "INR",
+        })
+        assert up1.status_code == 200
+        assert up1.json()["provider"] == "razorpay"
+
+        new_end = int(time.time()) + 30 * 86400
+        gateway.subscription.fetch.side_effect = lambda sid, timeout=10: {
+            "sub_startup_cross": {
+                "id": "sub_startup_cross", "plan_id": "plan_startup_cross",
+                "quantity": 1, "status": "active", "paid_count": 1, "current_end": new_end,
+            },
+        }[sid]
+        sig = hmac.new(b"test_secret", b"pay_cross_1|sub_startup_cross", hashlib.sha256).hexdigest()
+        v1 = tc.post("/api/user/verify-payment", json={
+            "razorpay_subscription_id": "sub_startup_cross",
+            "razorpay_payment_id": "pay_cross_1",
+            "razorpay_signature": sig,
+        })
+        assert v1.status_code == 200
+        assert v1.json()["tier"] == "startup"
+        assert paypal_cancelled == ["I-INDIECROSS"]
+
+        # 2. INR Razorpay Startup -> USD PayPal Agency
+        up2 = tc.post("/api/subscriptions/upgrade", json={
+            "tier": "agency", "plan": "monthly", "currency": "USD",
+        })
+        assert up2.status_code == 200
+        assert up2.json()["provider"] == "paypal"
+
+        headers = {
+            f"paypal-{field}": "test"
+            for field in ("auth-algo", "cert-url", "transmission-id", "transmission-sig", "transmission-time")
+        }
+        sale_event = {
+            "event_type": "PAYMENT.SALE.COMPLETED",
+            "resource": {
+                "id": "sale-cross-2",
+                "billing_agreement_id": "I-AGENCYCROSS",
+                "amount": {"total": "129.00", "currency": "USD"},
+                "create_time": datetime.now(timezone.utc).isoformat(),
+            },
+        }
+        wh2 = tc.post("/api/webhooks/paypal", json=sale_event, headers=headers)
+        assert wh2.status_code == 200
+        gateway.subscription.cancel.assert_called_once_with(
+            "sub_startup_cross", {"cancel_at_cycle_end": False}, timeout=10
+        )
+
+    def test_upgrade_retry_reuses_same_target_and_replaces_different_target(
+        self, isolated_api, gateway
+    ):
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+        with SessionCls() as db:
+            db.add(UserSubscription(
+                user_id=uid,
+                subscription_tier="indie",
+                billing_tier="indie",
+                billing_cycle="monthly",
+                billing_currency="INR",
+                billing_plan_id="plan_indie_r",
+                billing_status="active",
+                razorpay_subscription_id="sub_indie_r",
+                paid_cycles=1,
+                paid_until=app_module.utcnow() + timedelta(days=20),
+            ))
+            db.commit()
+
+        created = iter(["sub_pending_1", "sub_pending_2"])
+        gateway.subscription.create.side_effect = lambda *a, **kw: {"id": next(created)}
+
+        r1 = tc.post("/api/subscriptions/upgrade", json={"tier": "startup", "plan": "monthly", "currency": "INR"})
+        r2 = tc.post("/api/subscriptions/upgrade", json={"tier": "startup", "plan": "monthly", "currency": "INR"})
+        assert r1.json()["subscription_id"] == "sub_pending_1"
+        assert r2.json()["subscription_id"] == "sub_pending_1"
+        assert gateway.subscription.create.call_count == 1
+
+        # Picking a different target tier replaces the pending upgrade while preserving active sub.
+        r3 = tc.post("/api/subscriptions/upgrade", json={"tier": "agency", "plan": "monthly", "currency": "INR"})
+        assert r3.json()["subscription_id"] == "sub_pending_2"
+        assert gateway.subscription.create.call_count == 2
+
+        with SessionCls() as db:
+            sub = db.get(UserSubscription, uid)
+            assert sub.razorpay_subscription_id == "sub_indie_r"
+            assert sub.billing_status == "active"
+            assert sub.pending_upgrade_subscription_id == "sub_pending_2"
+            assert sub.pending_upgrade_tier == "agency"
+
+    def test_upgrade_abandonment_cancel_and_expiry_keep_active_intact(
+        self, isolated_api, gateway
+    ):
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+        original_paid_until = app_module.utcnow() + timedelta(days=25)
+        with SessionCls() as db:
+            db.add(UserSubscription(
+                user_id=uid,
+                subscription_tier="indie",
+                billing_tier="indie",
+                billing_cycle="monthly",
+                billing_currency="INR",
+                billing_plan_id="plan_indie_ab",
+                billing_status="active",
+                razorpay_subscription_id="sub_indie_ab",
+                paid_cycles=1,
+                paid_until=original_paid_until,
+            ))
+            db.commit()
+
+        gateway.plan.create.return_value = {"id": "plan_startup_ab"}
+        gateway.subscription.create.return_value = {"id": "sub_startup_ab"}
+        gateway.subscription.fetch.side_effect = lambda sid, timeout=10: {
+            "sub_indie_ab": {
+                "id": "sub_indie_ab", "plan_id": "plan_indie_ab",
+                "quantity": 1, "status": "active", "paid_count": 1,
+            },
+            "sub_startup_ab": {
+                "id": "sub_startup_ab", "plan_id": "plan_startup_ab",
+                "quantity": 1, "status": "created", "paid_count": 0,
+            },
+        }[sid]
+
+        up = tc.post("/api/subscriptions/upgrade", json={
+            "tier": "startup", "plan": "monthly", "currency": "INR",
+        })
+        assert up.status_code == 200
+
+        # Explicit discard via DELETE /api/subscriptions/upgrade
+        discard = tc.delete("/api/subscriptions/upgrade")
+        assert discard.status_code == 200
+        assert discard.json()["tier"] == "indie"
+        assert discard.json()["status"] == "active"
+        assert "pending_upgrade" not in discard.json()
+
+        # GET /api/subscriptions still reports original active plan & status
+        status = tc.get("/api/subscriptions").json()
+        assert status["tier"] == "indie"
+        assert status["status"] == "active"
+        assert status["has_access"] is True
+        assert "pending_upgrade" not in status
+
+        with SessionCls() as db:
+            sub = db.get(UserSubscription, uid)
+            assert sub.razorpay_subscription_id == "sub_indie_ab"
+            assert sub.paid_until == original_paid_until
+            assert sub.pending_upgrade_subscription_id is None
+
+        # Expired pending upgrade is automatically cleared on GET /api/subscriptions
+        with SessionCls() as db:
+            sub = db.get(UserSubscription, uid)
+            sub.pending_upgrade_provider = "razorpay"
+            sub.pending_upgrade_subscription_id = "sub_expired_pend"
+            sub.pending_upgrade_tier = "startup"
+            sub.pending_upgrade_created_at = app_module.utcnow() - timedelta(hours=2)
+            db.commit()
+
+        status2 = tc.get("/api/subscriptions").json()
+        assert status2["tier"] == "indie"
+        assert "pending_upgrade" not in status2
+        with SessionCls() as db:
+            sub = db.get(UserSubscription, uid)
+            assert sub.pending_upgrade_subscription_id is None
+            assert sub.paid_until == original_paid_until
+
+    def test_prior_subscription_cancel_retries_idempotently_on_transient_error(
+        self, isolated_api, gateway
+    ):
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+        with SessionCls() as db:
+            db.add(UserSubscription(
+                user_id=uid,
+                subscription_tier="indie",
+                billing_tier="indie",
+                billing_cycle="monthly",
+                billing_currency="INR",
+                billing_plan_id="plan_indie_rt",
+                billing_status="active",
+                razorpay_subscription_id="sub_indie_rt",
+                paid_cycles=2,
+                paid_until=app_module.utcnow() + timedelta(days=10),
+                credits=1000,
+            ))
+            db.commit()
+
+        gateway.plan.create.return_value = {"id": "plan_startup_rt"}
+        gateway.subscription.create.return_value = {"id": "sub_startup_rt"}
+        assert tc.post("/api/subscriptions/upgrade", json={
+            "tier": "startup", "plan": "monthly", "currency": "INR",
+        }).status_code == 200
+
+        new_end = int(time.time()) + 30 * 86400
+        gateway.subscription.fetch.side_effect = lambda sid, timeout=10: {
+            "sub_startup_rt": {
+                "id": "sub_startup_rt", "plan_id": "plan_startup_rt",
+                "quantity": 1, "status": "active", "paid_count": 1, "current_end": new_end,
+            },
+            "sub_indie_rt": {
+                "id": "sub_indie_rt", "plan_id": "plan_indie_rt",
+                "quantity": 1, "status": "active", "paid_count": 2,
+            },
+        }[sid]
+
+        # Simulate transient failure on first cancel attempt.
+        cancel_attempts = {"n": 0}
+
+        def flaky_cancel(sid, opts, timeout=10):
+            cancel_attempts["n"] += 1
+            if cancel_attempts["n"] == 1:
+                raise RuntimeError("transient gateway timeout")
+            return {"status": "cancelled"}
+
+        gateway.subscription.cancel.side_effect = flaky_cancel
+
+        sig = hmac.new(b"test_secret", b"pay_rt_1|sub_startup_rt", hashlib.sha256).hexdigest()
+        res = tc.post("/api/user/verify-payment", json={
+            "razorpay_subscription_id": "sub_startup_rt",
+            "razorpay_payment_id": "pay_rt_1",
+            "razorpay_signature": sig,
+        })
+        # Activation MUST succeed even if prior cancellation fails transiently.
+        assert res.status_code == 200
+        assert res.json()["tier"] == "startup"
+
+        with SessionCls() as db:
+            sub = db.get(UserSubscription, uid)
+            assert sub.razorpay_subscription_id == "sub_startup_rt"
+            assert sub.prior_subscription_id == "sub_indie_rt"
+            assert sub.prior_subscription_cancel_status == "failed"
+
+        # Subsequent GET /api/subscriptions retries cancellation idempotently and marks cancelled.
+        status = tc.get("/api/subscriptions")
+        assert status.status_code == 200
+        assert cancel_attempts["n"] == 2
+        with SessionCls() as db:
+            sub = db.get(UserSubscription, uid)
+            assert sub.prior_subscription_cancel_status == "cancelled"
+
+        # Further GET /api/subscriptions does NOT call cancel again.
+        assert tc.get("/api/subscriptions").status_code == 200
+        assert cancel_attempts["n"] == 2
+
+

@@ -24,7 +24,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import bindparam, desc, func, text
+from sqlalchemy import and_, bindparam, desc, func, or_, text
 from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 from sqlalchemy.orm import Session
 
@@ -844,7 +844,15 @@ def _lookup_subscription_owner(db: Session, rzp_sub_id: str) -> Optional[str]:
         return row or None
     user = (
         db.query(UserSubscription.user_id)
-        .filter_by(razorpay_subscription_id=rzp_sub_id)
+        .filter(
+            or_(
+                UserSubscription.razorpay_subscription_id == rzp_sub_id,
+                and_(
+                    UserSubscription.pending_upgrade_provider == "razorpay",
+                    UserSubscription.pending_upgrade_subscription_id == rzp_sub_id,
+                ),
+            )
+        )
         .first()
     )
     return user[0] if user else None
@@ -868,7 +876,15 @@ def _lookup_paypal_subscription_owner(db: Session, pp_sub_id: str) -> Optional[s
         return row or None
     user = (
         db.query(UserSubscription.user_id)
-        .filter_by(paypal_subscription_id=pp_sub_id)
+        .filter(
+            or_(
+                UserSubscription.paypal_subscription_id == pp_sub_id,
+                and_(
+                    UserSubscription.pending_upgrade_provider == "paypal",
+                    UserSubscription.pending_upgrade_subscription_id == pp_sub_id,
+                ),
+            )
+        )
         .first()
     )
     return user[0] if user else None
@@ -1480,6 +1496,195 @@ def bootstrap_me(
 
 
 _TERMINAL = {"completed", "expired", "cancelled"}
+PENDING_UPGRADE_TTL_SECONDS = 1800
+
+
+def _clear_pending_upgrade(user: UserSubscription) -> None:
+    """Clear all in-flight pending-upgrade columns without touching active billing fields."""
+    user.pending_upgrade_provider = None
+    user.pending_upgrade_subscription_id = None
+    user.pending_upgrade_plan_id = None
+    user.pending_upgrade_tier = None
+    user.pending_upgrade_cycle = None
+    user.pending_upgrade_currency = None
+    user.pending_upgrade_approval_url = None
+    user.pending_upgrade_prior_provider = None
+    user.pending_upgrade_prior_subscription_id = None
+    user.pending_upgrade_created_at = None
+
+
+def _is_pending_upgrade_expired(user: UserSubscription) -> bool:
+    if not user.pending_upgrade_subscription_id:
+        return False
+    created_at = user.pending_upgrade_created_at
+    if not created_at:
+        return False
+    if created_at.tzinfo is not None:
+        created_at = created_at.astimezone(timezone.utc).replace(tzinfo=None)
+    return (utcnow() - created_at).total_seconds() >= PENDING_UPGRADE_TTL_SECONDS
+
+
+def _active_prior_subscription(user: UserSubscription) -> tuple[Optional[str], Optional[str]]:
+    """Return (provider, subscription_id) for the currently active subscription, if any."""
+    if user.billing_status in _TERMINAL:
+        return (None, None)
+    if user.paypal_subscription_id:
+        return ("paypal", user.paypal_subscription_id)
+    if user.razorpay_subscription_id:
+        return ("razorpay", user.razorpay_subscription_id)
+    return (None, None)
+
+
+def _promote_pending_razorpay_upgrade(user: UserSubscription, sub: dict) -> bool:
+    """Atomically promote a paid pending Razorpay upgrade onto a locked row.
+
+    Returns True if the upgrade was paid and promoted, or False if payment is still pending.
+    """
+    if (
+        sub.get("id") != user.pending_upgrade_subscription_id
+        or sub.get("plan_id") != user.pending_upgrade_plan_id
+        or sub.get("quantity") != 1
+    ):
+        raise HTTPException(502, "Subscription does not match the original checkout.")
+    count = sub.get("paid_count") or 0
+    if count <= 0:
+        return False
+    if not sub.get("current_end"):
+        raise HTTPException(502, "Awaiting Razorpay billing period.")
+
+    prior_provider = user.pending_upgrade_prior_provider
+    prior_sub_id = user.pending_upgrade_prior_subscription_id
+    new_sub_id = user.pending_upgrade_subscription_id
+
+    user.razorpay_subscription_id = new_sub_id
+    user.paypal_subscription_id = None
+    user.paypal_approval_url = None
+    user.billing_plan_id = user.pending_upgrade_plan_id
+    user.billing_tier = user.pending_upgrade_tier
+    user.billing_cycle = user.pending_upgrade_cycle
+    user.billing_currency = user.pending_upgrade_currency
+    user.billing_status = sub["status"]
+    user.razorpay_customer_id = sub.get("customer_id") or user.razorpay_customer_id
+    user.cancel_requested = False
+
+    # Reset paid_cycles for the newly activated agreement before applying paid_count.
+    user.paid_cycles = 0
+    user.paid_until = datetime.fromtimestamp(sub["current_end"], timezone.utc).replace(tzinfo=None)
+    user.subscription_tier = user.billing_tier
+    grant = PLAN_CATALOG[user.billing_tier][user.billing_cycle]["credits"]
+    user.credits += grant * count
+    user.paid_cycles = count
+
+    if prior_sub_id and prior_sub_id != new_sub_id:
+        user.prior_subscription_provider = prior_provider
+        user.prior_subscription_id = prior_sub_id
+        user.prior_subscription_cancel_status = "pending"
+
+    _clear_pending_upgrade(user)
+    return True
+
+
+def _promote_pending_paypal_upgrade(db: Session, user: UserSubscription, sale: dict) -> None:
+    """Atomically promote a paid pending PayPal upgrade onto a locked row and grant credits."""
+    prior_provider = user.pending_upgrade_prior_provider
+    prior_sub_id = user.pending_upgrade_prior_subscription_id
+    new_sub_id = user.pending_upgrade_subscription_id
+
+    user.paypal_subscription_id = new_sub_id
+    user.paypal_approval_url = user.pending_upgrade_approval_url
+    user.razorpay_subscription_id = None
+    user.billing_plan_id = user.pending_upgrade_plan_id
+    user.billing_tier = user.pending_upgrade_tier
+    user.billing_cycle = user.pending_upgrade_cycle
+    user.billing_currency = user.pending_upgrade_currency
+    user.billing_status = "active"
+    user.cancel_requested = False
+    user.paid_cycles = 0
+
+    if prior_sub_id and prior_sub_id != new_sub_id:
+        user.prior_subscription_provider = prior_provider
+        user.prior_subscription_id = prior_sub_id
+        user.prior_subscription_cancel_status = "pending"
+
+    _clear_pending_upgrade(user)
+    _grant_paypal_payment(db, user, sale)
+
+
+def _cancel_prior_subscription_if_needed(
+    db: Session,
+    uid: str,
+    *,
+    paypal: Optional[PayPalBilling] = None,
+) -> bool:
+    """Idempotently cancel the recorded prior subscription outside any DB row lock."""
+    user = db.get(UserSubscription, uid)
+    if (
+        not user
+        or not user.prior_subscription_id
+        or user.prior_subscription_cancel_status == "cancelled"
+    ):
+        return False
+
+    prior_provider = user.prior_subscription_provider
+    prior_sub_id = user.prior_subscription_id
+
+    # Guard: never cancel a subscription that is currently active.
+    if prior_sub_id in {user.paypal_subscription_id, user.razorpay_subscription_id}:
+        locked = _lock_subscription(db, uid)
+        if locked.prior_subscription_id == prior_sub_id:
+            locked.prior_subscription_cancel_status = "cancelled"
+        db.commit()
+        return False
+
+    db.commit()  # Release any open read tx before external HTTP.
+
+    try:
+        if prior_provider == "paypal":
+            client = paypal or PayPalBilling()
+            remote = _fetch_paypal_sub(prior_sub_id, client)
+            remote_status = _PAYPAL_STATE_MAP.get(remote.get("status"))
+            if remote_status not in _TERMINAL:
+                client.request(
+                    "POST",
+                    f"/v1/billing/subscriptions/{prior_sub_id}/cancel",
+                    body={"reason": "Superseded by plan upgrade in Tuff"},
+                )
+        elif prior_provider == "razorpay":
+            remote = _fetch_razorpay_sub(prior_sub_id)
+            if remote.get("status") not in _TERMINAL:
+                _gateway(
+                    razorpay_client.subscription.cancel,
+                    prior_sub_id,
+                    {"cancel_at_cycle_end": False},
+                )
+        else:
+            logger.warning(
+                "Unknown prior subscription provider %r for user %s; marking cancelled.",
+                prior_provider,
+                uid,
+            )
+    except Exception as exc:
+        logger.warning(
+            "Failed to auto-cancel prior %s subscription %s for user %s (%s); marked for retry.",
+            prior_provider,
+            prior_sub_id,
+            uid,
+            type(exc).__name__,
+        )
+        locked = _lock_subscription(db, uid)
+        if (
+            locked.prior_subscription_id == prior_sub_id
+            and locked.prior_subscription_cancel_status != "cancelled"
+        ):
+            locked.prior_subscription_cancel_status = "failed"
+        db.commit()
+        return False
+
+    locked = _lock_subscription(db, uid)
+    if locked.prior_subscription_id == prior_sub_id:
+        locked.prior_subscription_cancel_status = "cancelled"
+    db.commit()
+    return True
 
 
 def _gateway(operation, *args, checkout_currency=None):
@@ -1672,23 +1877,43 @@ def _start_paypal_checkout(db, user, req, origin):
 
 
 def _billing_info(user):
-    return {
+    info = {
         "status": user.billing_status, "cancel_requested": bool(user.cancel_requested),
         "paid_until": format_datetime(user.paid_until), "plan": user.billing_cycle,
         "has_access": bool(user.paid_until and user.paid_until > utcnow()),
         "currency": user.billing_currency, "tier": user.billing_tier,
         "provider": "paypal" if user.paypal_subscription_id else "razorpay",
     }
+    if user.pending_upgrade_subscription_id and not _is_pending_upgrade_expired(user):
+        info["pending_upgrade"] = {
+            "provider": user.pending_upgrade_provider,
+            "subscription_id": user.pending_upgrade_subscription_id,
+            "tier": user.pending_upgrade_tier,
+            "plan": user.pending_upgrade_cycle,
+            "currency": user.pending_upgrade_currency,
+            "created_at": format_datetime(user.pending_upgrade_created_at),
+        }
+    return info
 
 
 @app.get("/api/subscriptions")
 def subscription_status(current_user: dict = Depends(rate_limit(30, 60, "billing-status")),
                         db: Session = Depends(get_tenant_db)):
-    user = db.get(UserSubscription, current_user["uid"])
+    uid = current_user["uid"]
+    user = db.get(UserSubscription, uid)
+    if not user:
+        return {"status": None}
+    if user.pending_upgrade_subscription_id and _is_pending_upgrade_expired(user):
+        user = _lock_subscription(db, uid)
+        if _is_pending_upgrade_expired(user):
+            _clear_pending_upgrade(user)
+        db.commit()
+    if user.prior_subscription_id and user.prior_subscription_cancel_status in {"pending", "failed"}:
+        _cancel_prior_subscription_if_needed(db, uid)
+        user = db.get(UserSubscription, uid)
     if not user or not user.billing_plan_id:
         return {"status": None}
-    if user.billing_status not in _TERMINAL:
-        uid = user.user_id
+    if user.billing_status not in _TERMINAL and (user.paypal_subscription_id or user.razorpay_subscription_id):
         provider, remote = _fetch_remote_subscription(user)
         user = _lock_subscription(db, uid)
         _apply_remote_subscription(user, provider, remote)
@@ -1798,7 +2023,7 @@ def upgrade_subscription(
     current_user: dict = Depends(rate_limit(10, 300, "upgrade")),
     db: Session = Depends(get_tenant_db),
 ):
-    """Start an Indie -> Startup -> Agency upgrade without revoking active access until paid."""
+    """Start an Indie -> Startup -> Agency upgrade without overwriting the active subscription."""
     if req.currency == "INR" and not razorpay_client:
         raise HTTPException(503, "Configure Razorpay keys and the webhook secret before upgrading.")
 
@@ -1811,9 +2036,45 @@ def upgrade_subscription(
             detail=f"Cannot upgrade from '{current_tier}' to '{req.tier}'. Choose a higher plan.",
         )
 
+    target_provider = "paypal" if req.currency == "USD" else "razorpay"
+
+    # Reuse an existing unpaid, non-expired pending upgrade for the exact same target.
+    if (
+        user.pending_upgrade_subscription_id
+        and not _is_pending_upgrade_expired(user)
+        and (
+            user.pending_upgrade_provider,
+            user.pending_upgrade_tier,
+            user.pending_upgrade_cycle,
+            user.pending_upgrade_currency,
+        )
+        == (target_provider, req.tier, req.plan, req.currency)
+    ):
+        if target_provider == "paypal" and user.pending_upgrade_approval_url:
+            return {
+                "status": "pending_approval",
+                "provider": "paypal",
+                "approval_url": user.pending_upgrade_approval_url,
+                "subscription_id": user.pending_upgrade_subscription_id,
+                "target_tier": req.tier,
+                "plan": req.plan,
+                "requires_confirmation": True,
+            }
+        if target_provider == "razorpay":
+            return {
+                "status": "pending_confirmation",
+                "provider": "razorpay",
+                "subscription_id": user.pending_upgrade_subscription_id,
+                "key": RAZORPAY_KEY_ID,
+                "target_tier": req.tier,
+                "plan": req.plan,
+                "requires_confirmation": True,
+            }
+
     old_pp_id = user.paypal_subscription_id
     old_rzp_id = user.razorpay_subscription_id
     salt = f"upgrade:{req.tier}:{req.plan}:{uuid.uuid4().hex[:8]}"
+    db.commit()  # Release any open read tx before external HTTP.
 
     if req.currency == "USD":
         plan_id, subscription_id, approval_url = _create_paypal_remote(
@@ -1821,16 +2082,24 @@ def upgrade_subscription(
             request_salt=salt,
         )
         locked = _lock_subscription(db, uid)
-        # Preserve subscription_tier and paid_until until payment completes.
-        locked.paypal_subscription_id = subscription_id
-        locked.paypal_approval_url = approval_url
-        locked.razorpay_subscription_id = None
-        locked.billing_plan_id = plan_id
-        locked.billing_tier = req.tier
-        locked.billing_currency = "USD"
-        locked.billing_cycle = req.plan
-        locked.billing_status = "created"
-        locked.cancel_requested = False
+        if _TIER_RANK.get(req.tier, 0) <= _TIER_RANK.get(normalize_tier(locked.effective_tier), 0):
+            db.commit()
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot upgrade from '{normalize_tier(locked.effective_tier)}' to '{req.tier}'. Choose a higher plan.",
+            )
+        prior_provider, prior_sub_id = _active_prior_subscription(locked)
+        # Keep active subscription columns untouched until payment is confirmed.
+        locked.pending_upgrade_provider = "paypal"
+        locked.pending_upgrade_subscription_id = subscription_id
+        locked.pending_upgrade_plan_id = plan_id
+        locked.pending_upgrade_tier = req.tier
+        locked.pending_upgrade_cycle = req.plan
+        locked.pending_upgrade_currency = "USD"
+        locked.pending_upgrade_approval_url = approval_url
+        locked.pending_upgrade_prior_provider = prior_provider
+        locked.pending_upgrade_prior_subscription_id = prior_sub_id
+        locked.pending_upgrade_created_at = utcnow()
         db.commit()
         return {
             "status": "pending_approval",
@@ -1847,19 +2116,27 @@ def upgrade_subscription(
     sub = _gateway(razorpay_client.subscription.create, {
         "plan_id": plan_id, "quantity": 1, "customer_notify": True,
         "total_count": 120 if req.plan == "monthly" else 10,
-        "expire_by": int(time.time()) + 1800,
+        "expire_by": int(time.time()) + PENDING_UPGRADE_TTL_SECONDS,
     }, checkout_currency=req.currency)
     locked = _lock_subscription(db, uid)
-    # Preserve subscription_tier and paid_until until payment completes.
-    locked.razorpay_subscription_id = sub["id"]
-    locked.paypal_subscription_id = None
-    locked.paypal_approval_url = None
-    locked.billing_plan_id = plan_id
-    locked.billing_tier = req.tier
-    locked.billing_currency = req.currency
-    locked.billing_cycle = req.plan
-    locked.billing_status = "created"
-    locked.cancel_requested = False
+    if _TIER_RANK.get(req.tier, 0) <= _TIER_RANK.get(normalize_tier(locked.effective_tier), 0):
+        db.commit()
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot upgrade from '{normalize_tier(locked.effective_tier)}' to '{req.tier}'. Choose a higher plan.",
+        )
+    prior_provider, prior_sub_id = _active_prior_subscription(locked)
+    # Keep active subscription columns untouched until payment is confirmed.
+    locked.pending_upgrade_provider = "razorpay"
+    locked.pending_upgrade_subscription_id = sub["id"]
+    locked.pending_upgrade_plan_id = plan_id
+    locked.pending_upgrade_tier = req.tier
+    locked.pending_upgrade_cycle = req.plan
+    locked.pending_upgrade_currency = req.currency
+    locked.pending_upgrade_approval_url = None
+    locked.pending_upgrade_prior_provider = prior_provider
+    locked.pending_upgrade_prior_subscription_id = prior_sub_id
+    locked.pending_upgrade_created_at = utcnow()
     db.commit()
     return {
         "status": "pending_confirmation",
@@ -1870,6 +2147,68 @@ def upgrade_subscription(
         "plan": req.plan,
         "requires_confirmation": True,
     }
+
+
+def _cancel_pending_upgrade_impl(uid: str, db: Session) -> dict:
+    """Discard an unfinished pending upgrade without affecting the active subscription."""
+    user = db.query(UserSubscription).filter_by(user_id=uid).first()
+    if not user:
+        return {"status": None}
+    pending_sub_id = user.pending_upgrade_subscription_id
+    pending_provider = user.pending_upgrade_provider
+    if not pending_sub_id:
+        return _billing_info(user) if user.billing_plan_id else {"status": None}
+
+    db.commit()  # Release read tx before best-effort provider cancel.
+    try:
+        if pending_provider == "paypal":
+            paypal = PayPalBilling()
+            remote = _fetch_paypal_sub(pending_sub_id, paypal)
+            if _PAYPAL_STATE_MAP.get(remote.get("status")) in {"created", "authenticated"}:
+                paypal.request(
+                    "POST",
+                    f"/v1/billing/subscriptions/{pending_sub_id}/cancel",
+                    body={"reason": "Unfinished upgrade discarded by customer in Tuff"},
+                )
+        elif pending_provider == "razorpay" and razorpay_client:
+            remote = _fetch_razorpay_sub(pending_sub_id)
+            if remote.get("status") not in _TERMINAL and (remote.get("paid_count") or 0) == 0:
+                _gateway(
+                    razorpay_client.subscription.cancel,
+                    pending_sub_id,
+                    {"cancel_at_cycle_end": False},
+                )
+    except Exception as exc:
+        logger.warning(
+            "Best-effort cancel of unfinished pending %s upgrade %s failed (%s); clearing local state.",
+            pending_provider,
+            pending_sub_id,
+            type(exc).__name__,
+        )
+
+    locked = _lock_subscription(db, uid)
+    if locked.pending_upgrade_subscription_id == pending_sub_id:
+        _clear_pending_upgrade(locked)
+    db.commit()
+    return _billing_info(locked) if locked.billing_plan_id else {"status": None}
+
+
+@app.delete("/api/subscriptions/upgrade")
+def cancel_pending_upgrade(
+    current_user: dict = Depends(rate_limit(15, 300, "upgrade-cancel")),
+    db: Session = Depends(get_tenant_db),
+):
+    """Discard an unfinished pending upgrade without affecting the active subscription or paid_until."""
+    return _cancel_pending_upgrade_impl(current_user["uid"], db)
+
+
+@app.post("/api/subscriptions/upgrade/cancel")
+def cancel_pending_upgrade_post(
+    current_user: dict = Depends(rate_limit(15, 300, "upgrade-cancel")),
+    db: Session = Depends(get_tenant_db),
+):
+    """POST alias to discard an unfinished pending upgrade."""
+    return _cancel_pending_upgrade_impl(current_user["uid"], db)
 
 
 def _verify_legacy_order(req: LegacyOrderVerifyRequest, current_user: dict, db: Session):
@@ -1985,24 +2324,57 @@ def verify_payment(req: PaymentVerifyRequest | LegacyOrderVerifyRequest,
         raise HTTPException(503, "Payments are not configured.")
     uid = current_user["uid"]
     user = db.query(UserSubscription).filter_by(user_id=uid).first()
-    if not user or not user.billing_plan_id or user.razorpay_subscription_id != req.razorpay_subscription_id:
+    matches_active = bool(
+        user and user.billing_plan_id and user.razorpay_subscription_id == req.razorpay_subscription_id
+    )
+    matches_pending = bool(
+        user
+        and user.pending_upgrade_provider == "razorpay"
+        and user.pending_upgrade_subscription_id == req.razorpay_subscription_id
+        and user.pending_upgrade_plan_id
+    )
+    if not (matches_active or matches_pending):
         raise HTTPException(404, "Subscription not found.")
     try:
         razorpay_client.utility.verify_subscription_payment_signature({
-            "razorpay_subscription_id": user.razorpay_subscription_id,
+            "razorpay_subscription_id": req.razorpay_subscription_id,
             "razorpay_payment_id": req.razorpay_payment_id,
             "razorpay_signature": req.razorpay_signature,
         })
     except razorpay.errors.SignatureVerificationError:
         raise HTTPException(400, "Invalid subscription signature.")
     # Fetch remote subscription state outside row locks.
-    remote = _fetch_razorpay_sub(user.razorpay_subscription_id)
+    remote = _fetch_razorpay_sub(req.razorpay_subscription_id)
     locked = _lock_subscription(db, uid)
+    if (
+        locked.pending_upgrade_provider == "razorpay"
+        and locked.pending_upgrade_subscription_id == req.razorpay_subscription_id
+    ):
+        promoted = _promote_pending_razorpay_upgrade(locked, remote)
+        tier = locked.effective_tier
+        credits = locked.credits
+        db.commit()
+        if not promoted:
+            return JSONResponse(status_code=202, content={"status": "pending"})
+        _cancel_prior_subscription_if_needed(db, uid)
+        return {"status": "success", "tier": tier, "credits": credits}
+
+    if not locked.billing_plan_id or locked.razorpay_subscription_id != req.razorpay_subscription_id:
+        db.commit()
+        raise HTTPException(404, "Subscription not found.")
     _apply_razorpay_sub(locked, remote)
+    paid_cycles = locked.paid_cycles
+    tier = locked.effective_tier
+    credits = locked.credits
+    should_retry_cancel = bool(
+        locked.prior_subscription_id and locked.prior_subscription_cancel_status in {"pending", "failed"}
+    )
     db.commit()
-    if not locked.paid_cycles or locked.effective_tier == "free":
+    if should_retry_cancel:
+        _cancel_prior_subscription_if_needed(db, uid)
+    if not paid_cycles or tier == "free":
         return JSONResponse(status_code=202, content={"status": "pending"})
-    return {"status": "success", "tier": locked.effective_tier, "credits": locked.credits}
+    return {"status": "success", "tier": tier, "credits": credits}
 
 
 @app.post("/api/subscriptions/cancel")
@@ -2144,20 +2516,73 @@ def paypal_webhook(
     bind_rls_user(db, owner_uid)
 
     if sale:
-        user = db.query(UserSubscription).filter_by(paypal_subscription_id=sub_id).with_for_update().first()
+        user = (
+            db.query(UserSubscription)
+            .filter(
+                or_(
+                    UserSubscription.paypal_subscription_id == sub_id,
+                    and_(
+                        UserSubscription.pending_upgrade_provider == "paypal",
+                        UserSubscription.pending_upgrade_subscription_id == sub_id,
+                    ),
+                )
+            )
+            .with_for_update()
+            .first()
+        )
         if not user:
             return {"status": "ignored"}
-        _grant_paypal_payment(db, user, resource)
+        if (
+            user.pending_upgrade_provider == "paypal"
+            and user.pending_upgrade_subscription_id == sub_id
+        ):
+            _promote_pending_paypal_upgrade(db, user, resource)
+        else:
+            _grant_paypal_payment(db, user, resource)
         db.commit()
+        _cancel_prior_subscription_if_needed(db, owner_uid, paypal=paypal)
         return {"status": "processed"}
 
     # Fetch remote subscription state outside the row lock.
     remote = _fetch_paypal_sub(sub_id, paypal)
-    user = db.query(UserSubscription).filter_by(paypal_subscription_id=sub_id).with_for_update().first()
+    user = (
+        db.query(UserSubscription)
+        .filter(
+            or_(
+                UserSubscription.paypal_subscription_id == sub_id,
+                and_(
+                    UserSubscription.pending_upgrade_provider == "paypal",
+                    UserSubscription.pending_upgrade_subscription_id == sub_id,
+                ),
+            )
+        )
+        .with_for_update()
+        .first()
+    )
     if not user:
         return {"status": "ignored"}
+    if (
+        user.pending_upgrade_provider == "paypal"
+        and user.pending_upgrade_subscription_id == sub_id
+    ):
+        if (
+            remote.get("id") != user.pending_upgrade_subscription_id
+            or remote.get("plan_id") != user.pending_upgrade_plan_id
+        ):
+            db.commit()
+            raise HTTPException(502, "PayPal subscription does not match the original checkout.")
+        status = _PAYPAL_STATE_MAP.get(remote.get("status"))
+        if not status:
+            db.commit()
+            raise HTTPException(502, "PayPal returned an unknown subscription status.")
+        if status in _TERMINAL:
+            _clear_pending_upgrade(user)
+        db.commit()
+        return {"status": "processed"}
+
     _apply_paypal_sub(user, remote)
     db.commit()
+    _cancel_prior_subscription_if_needed(db, owner_uid, paypal=paypal)
     return {"status": "processed"}
 
 
@@ -2241,10 +2666,33 @@ def razorpay_webhook(
         db.add(webhook_event)
 
         if event_type.startswith("subscription.") and remote_sub is not None and sub_id:
-            user = db.query(UserSubscription).filter_by(razorpay_subscription_id=sub_id).with_for_update().one_or_none()
-            if user and user.billing_plan_id:
+            user = (
+                db.query(UserSubscription)
+                .filter(
+                    or_(
+                        UserSubscription.razorpay_subscription_id == sub_id,
+                        and_(
+                            UserSubscription.pending_upgrade_provider == "razorpay",
+                            UserSubscription.pending_upgrade_subscription_id == sub_id,
+                        ),
+                    )
+                )
+                .with_for_update()
+                .one_or_none()
+            )
+            if user:
                 webhook_event.user_id = user.user_id
-                _apply_razorpay_sub(user, remote_sub)
+                if (
+                    user.pending_upgrade_provider == "razorpay"
+                    and user.pending_upgrade_subscription_id == sub_id
+                    and user.pending_upgrade_plan_id
+                ):
+                    if (remote_sub.get("paid_count") or 0) > 0:
+                        _promote_pending_razorpay_upgrade(user, remote_sub)
+                    elif remote_sub.get("status") in _TERMINAL:
+                        _clear_pending_upgrade(user)
+                elif user.billing_plan_id and user.razorpay_subscription_id == sub_id:
+                    _apply_razorpay_sub(user, remote_sub)
 
         elif event_type in {"payment.captured", "order.paid"} and order_id and owner_uid:
             order = (
@@ -2323,6 +2771,9 @@ def razorpay_webhook(
         logger.exception("Failed processing Razorpay webhook event %s", provider_event_id)
         _safe_rollback(db)
         raise HTTPException(status_code=500, detail="Could not process Razorpay webhook.")
+
+    if owner_uid and event_type.startswith("subscription."):
+        _cancel_prior_subscription_if_needed(db, owner_uid)
 
     return {"status": "processed", "event_id": provider_event_id, "event_type": event_type}
 
