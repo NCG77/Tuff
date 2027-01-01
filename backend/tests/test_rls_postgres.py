@@ -42,7 +42,7 @@ def pg_owner_engine():
 def pg_app_session_factory(pg_owner_engine):
     """Ensure schema + roles exist and yield sessions running under ``tuff_app``."""
     roles_sql_path = os.path.join(_BACKEND_DIR, "scripts", "provision_db_roles.sql")
-    with open(roles_sql_path, "r", encoding="utf-8") as fh:
+    with open(roles_sql_path, encoding="utf-8") as fh:
         roles_sql = fh.read()
     with pg_owner_engine.begin() as conn:
         conn.execute(text(roles_sql))

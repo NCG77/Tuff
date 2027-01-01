@@ -12,7 +12,6 @@ import os
 import threading
 import time
 from collections import deque
-from typing import Deque, Dict, Optional, Tuple
 
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import padding as sym_padding
@@ -55,7 +54,7 @@ _CLOCK_SKEW_SECONDS = 30
 _TOKEN_CACHE_MAX = 2_048
 _TOKEN_CACHE_SKEW_SECONDS = 60
 _TOKEN_CACHE_MAX_TTL_SECONDS = 300
-_token_cache: Dict[str, Tuple[float, dict]] = {}
+_token_cache: dict[str, tuple[float, dict]] = {}
 _token_cache_lock = threading.Lock()
 
 
@@ -63,7 +62,7 @@ def _token_cache_key(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def _token_cache_get(token: str) -> Optional[dict]:
+def _token_cache_get(token: str) -> dict | None:
     key = _token_cache_key(token)
     now = time.time()
     with _token_cache_lock:
@@ -117,7 +116,7 @@ _raw_encryption_key = os.getenv("ENCRYPTION_KEY", "").strip()
 
 if not _raw_encryption_key:
     logger.debug("Legacy server-side credential decryption is disabled.")
-    ENCRYPTION_KEY: Optional[bytes] = None
+    ENCRYPTION_KEY: bytes | None = None
 else:
     if len(_raw_encryption_key) < 16:
         logger.error("ENCRYPTION_KEY must be at least 16 characters long. Disabling decryption.")
@@ -195,7 +194,7 @@ def decrypt_credential(value: str, field_name: str = "credential") -> str:
 # ---------------------------------------------------------------------------
 
 _firebase_admin_ready = False
-_TERMINAL_FIREBASE_AUTH_ERRORS: Tuple[type, ...] = ()
+_TERMINAL_FIREBASE_AUTH_ERRORS: tuple[type, ...] = ()
 
 try:  # pragma: no cover - depends on deployment credentials
     import firebase_admin
@@ -272,7 +271,7 @@ def _verify_firebase_token(token: str) -> dict:
         )
         return cached
 
-    claims: Optional[dict] = None
+    claims: dict | None = None
     verify_path = "none"
 
     if _firebase_admin_ready:
@@ -527,10 +526,10 @@ class SlidingWindowLimiter:
     """
 
     def __init__(self) -> None:
-        self._hits: Dict[str, Deque[float]] = {}
+        self._hits: dict[str, deque[float]] = {}
         self._lock = threading.Lock()
 
-    def check(self, key: str, limit: int, window_seconds: int) -> Optional[int]:
+    def check(self, key: str, limit: int, window_seconds: int) -> int | None:
         """Record a hit. Returns seconds to wait if the caller is over budget."""
         now = time.monotonic()
         cutoff = now - window_seconds
@@ -553,7 +552,7 @@ class SlidingWindowLimiter:
 _limiter = SlidingWindowLimiter()
 
 
-def check_rate_limit(key: str, limit: int, window_seconds: int) -> Optional[int]:
+def check_rate_limit(key: str, limit: int, window_seconds: int) -> int | None:
     """Check rate limit via Upstash ``rate_limit_store`` when available, else in-memory."""
     try:
         import rate_limit_store

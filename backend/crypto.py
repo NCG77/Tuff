@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import base64
 import os
-from typing import Optional
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
@@ -27,7 +26,7 @@ class CryptoError(Exception):
     """Raised when secret encryption or decryption fails."""
 
 
-def _get_raw_key_material() -> Optional[str]:
+def _get_raw_key_material() -> str | None:
     primary = os.getenv("TUFF_SECRET_ENCRYPTION_KEY", "").strip()
     if primary:
         return primary
@@ -41,7 +40,7 @@ def crypto_configured() -> bool:
     return bool(raw and len(raw) >= _MIN_KEY_MATERIAL_LEN)
 
 
-def derive_key(key_material: Optional[str] = None) -> bytes:
+def derive_key(key_material: str | None = None) -> bytes:
     """Derive a 32-byte AES-256-GCM key via HKDF-SHA256."""
     raw = key_material if key_material is not None else _get_raw_key_material()
     if not raw or len(raw) < _MIN_KEY_MATERIAL_LEN:
@@ -58,7 +57,7 @@ def derive_key(key_material: Optional[str] = None) -> bytes:
     return hkdf.derive(raw.encode("utf-8"))
 
 
-def encrypt_secret(plaintext: str, *, key_material: Optional[str] = None) -> str:
+def encrypt_secret(plaintext: str, *, key_material: str | None = None) -> str:
     """Encrypt ``plaintext`` into ``v3.<b64nonce>.<b64ct>`` using AES-256-GCM."""
     if not isinstance(plaintext, str) or plaintext == "":
         raise CryptoError("Secret plaintext must be a non-empty string.")
@@ -70,7 +69,7 @@ def encrypt_secret(plaintext: str, *, key_material: Optional[str] = None) -> str
     return f"{V3_PREFIX}.{nonce_b64}.{ct_b64}"
 
 
-def decrypt_secret(value: str, *, key_material: Optional[str] = None) -> str:
+def decrypt_secret(value: str, *, key_material: str | None = None) -> str:
     """Decrypt a ``v3.<b64nonce>.<b64ct>`` AES-256-GCM envelope."""
     if not isinstance(value, str) or not value:
         raise CryptoError("Encrypted secret value is empty.")

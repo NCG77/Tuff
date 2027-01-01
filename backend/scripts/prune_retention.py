@@ -18,8 +18,8 @@ import json
 import os
 import sys
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from typing import Sequence
+from datetime import datetime, timedelta, UTC
+from collections.abc import Sequence
 
 from sqlalchemy import inspect, text
 
@@ -49,7 +49,7 @@ DEFAULT_RULES: tuple[RetentionRule, ...] = (
 
 
 def _utcnow_naive() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 def prune_retention(

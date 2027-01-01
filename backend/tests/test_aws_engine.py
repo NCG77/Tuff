@@ -5,7 +5,7 @@ import os
 import sys
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -208,7 +208,7 @@ class TestCostHelpers:
         assert suggest_smaller_type("t3.unknownsize") == "t3.micro"
 
     def test_instance_age_hours(self):
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         inst_with_time = {"LaunchTime": now - timedelta(hours=5)}
         age = AWSEngine._instance_age_hours(inst_with_time)
         assert age is not None
@@ -231,7 +231,7 @@ class TestScanFunctions:
         mock_ec2 = MagicMock()
         mock_cw = MagicMock()
 
-        launch_time = datetime.now(timezone.utc) - timedelta(days=5)
+        launch_time = datetime.now(UTC) - timedelta(days=5)
         instance = {
             "InstanceId": "i-0123456789abcdef0",
             "InstanceType": "t3.medium",
@@ -275,7 +275,7 @@ class TestScanFunctions:
         mock_ec2 = MagicMock()
         mock_cw = MagicMock()
 
-        launch_time = datetime.now(timezone.utc) - timedelta(days=5)
+        launch_time = datetime.now(UTC) - timedelta(days=5)
         instance = {
             "InstanceId": "i-active12345",
             "InstanceType": "t3.medium",
@@ -304,7 +304,7 @@ class TestScanFunctions:
 
     def test_scan_stopped_ec2(self, mock_engine):
         mock_ec2 = MagicMock()
-        stopped_time = datetime.now(timezone.utc) - timedelta(days=3)
+        stopped_time = datetime.now(UTC) - timedelta(days=3)
         instance = {
             "InstanceId": "i-stopped123",
             "InstanceType": "t3.medium",
@@ -337,7 +337,7 @@ class TestScanFunctions:
 
     def test_scan_zombie_ebs(self, mock_engine):
         mock_ec2 = MagicMock()
-        create_time = datetime.now(timezone.utc) - timedelta(days=10)
+        create_time = datetime.now(UTC) - timedelta(days=10)
         volume = {
             "VolumeId": "vol-idle999",
             "Size": 50,
@@ -884,7 +884,7 @@ class TestExtendedScannersAndRemediation:
     def test_scan_nat_gateways_flags_idle_and_skips_active_or_brand_new(self, mock_engine):
         mock_ec2 = MagicMock()
         mock_cw = MagicMock()
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
 
         mock_ec2.describe_nat_gateways.side_effect = [
             {
@@ -962,7 +962,7 @@ class TestExtendedScannersAndRemediation:
 
     def test_scan_aged_snapshots(self, mock_engine):
         mock_ec2 = MagicMock()
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         mock_ec2.describe_snapshots.side_effect = [
             {
                 "Snapshots": [
@@ -999,7 +999,7 @@ class TestExtendedScannersAndRemediation:
     def test_scan_idle_load_balancers(self, mock_engine):
         mock_elbv2 = MagicMock()
         mock_cw = MagicMock()
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
 
         mock_elbv2.describe_load_balancers.side_effect = [
             {
@@ -1427,7 +1427,7 @@ class TestSecurityGroupAndAIEndpointScanners:
         mock_sm = MagicMock()
         mock_cw = MagicMock()
         mock_bedrock = MagicMock()
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
 
         mock_sm.list_endpoints.return_value = {
             "Endpoints": [
@@ -1539,7 +1539,7 @@ class TestSecurityGroupAndAIEndpointScanners:
         mock_sm = MagicMock()
         mock_cw = MagicMock()
         mock_bedrock = MagicMock()
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
 
         mock_sm.list_endpoints.return_value = {
             "Endpoints": [{"EndpointName": "idle-ep", "CreationTime": now - timedelta(days=3)}]
@@ -1710,7 +1710,7 @@ class TestAWSPricingModule:
         fresh_row = MagicMock()
         fresh_row.hourly_usd = 0.042
         fresh_row.monthly_usd = 30.66
-        fresh_row.fetched_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        fresh_row.fetched_at = datetime.now(UTC).replace(tzinfo=None)
 
         db_fresh = MagicMock()
         db_fresh.query.return_value.filter.return_value.first.return_value = fresh_row
@@ -1723,7 +1723,7 @@ class TestAWSPricingModule:
         stale_row = MagicMock()
         stale_row.hourly_usd = 0.999
         stale_row.monthly_usd = 729.27
-        stale_row.fetched_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=10)
+        stale_row.fetched_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=10)
 
         db_stale = MagicMock()
         db_stale.query.return_value.filter.return_value.first.return_value = stale_row
@@ -1743,7 +1743,7 @@ class TestHardenedScannersAndEscaping:
             return AWSEngine(region="us-east-1")
 
     def test_missing_cloudwatch_datapoints_never_actionable(self, mock_engine):
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         mock_ec2 = MagicMock()
         mock_elbv2 = MagicMock()
         mock_cw = MagicMock()
@@ -1811,7 +1811,7 @@ class TestHardenedScannersAndEscaping:
         assert lb_findings[0]["metrics"]["traffic_sum"] is None
 
     def test_scan_zombie_ec2_missing_network_in_is_manual_review(self, mock_engine):
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         mock_ec2 = MagicMock()
         mock_cw = MagicMock()
         ec2_pag = MagicMock()
@@ -1893,7 +1893,7 @@ class TestHardenedScannersAndEscaping:
         assert findings[0]["actionable"] is False
 
     def test_asg_aware_ec2_and_scaling_candidates(self, mock_engine):
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         mock_ec2 = MagicMock()
         mock_cw = MagicMock()
         mock_asg = MagicMock()
@@ -2418,7 +2418,7 @@ class TestCloudWatchBatchingAndScanCache:
 
     def test_access_denied_falls_back_to_get_metric_statistics_and_caches_flag(self, mock_engine, caplog):
         """AccessDenied on GetMetricData logs info and falls back to get_metric_statistics for the scan."""
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         mock_ec2 = MagicMock()
         mock_rds = MagicMock()
         mock_cw = MagicMock()
@@ -2491,7 +2491,7 @@ class TestCloudWatchBatchingAndScanCache:
 
     def test_execute_full_scan_deduplicates_ec2_asg_cpu_and_cloudwatch_client(self, mock_engine):
         """scan_zombie_ec2 + scan_scaling_candidates inside execute_full_scan query EC2, ASG, and CPU once."""
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         mock_ec2 = MagicMock()
         mock_asg = MagicMock()
         mock_cw = MagicMock()
@@ -2598,7 +2598,7 @@ class TestCloudWatchBatchingAndScanCache:
 
     def test_standalone_scan_scaling_candidates_without_prior_zombie_scan(self, mock_engine):
         """Standalone scan_scaling_candidates fetches EC2, ASGs, and CPUUtilization via GetMetricData."""
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         mock_ec2 = MagicMock()
         mock_asg = MagicMock()
         mock_cw = MagicMock()

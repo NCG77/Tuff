@@ -5,7 +5,6 @@ from __future__ import annotations
 import ipaddress
 import re
 import socket
-from typing import Optional
 from urllib.parse import urlparse
 
 import httpx
@@ -166,7 +165,7 @@ def safe_post_json(
     payload: dict,
     timeout: float = 10.0,
     *,
-    channel_type: Optional[str] = None,
+    channel_type: str | None = None,
 ) -> httpx.Response:
     """POST JSON to an allowlisted webhook using a DNS-pinned IP with TLS SNI."""
     resolved_type = channel_type or _infer_channel_type(url)
