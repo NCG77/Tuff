@@ -23,7 +23,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import bindparam, desc, func, text
 from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 from sqlalchemy.orm import Session
@@ -770,9 +770,21 @@ class ActionLogRequest(BaseModel):
     @classmethod
     def check_action(cls, value: str) -> str:
         value = (value or "").strip()
-        if value not in {"Approved", "Dismissed"}:
-            raise ValueError("must be either 'Approved' or 'Dismissed'")
+        if value not in {"Approved", "Dismissed", "Snoozed"}:
+            raise ValueError("must be one of 'Approved', 'Dismissed', or 'Snoozed'")
         return value
+
+    @model_validator(mode="after")
+    def check_snooze_expiry(self) -> "ActionLogRequest":
+        if self.action == "Snoozed":
+            if self.expires_at is None:
+                raise ValueError("expires_at is required when action is 'Snoozed'")
+            exp = self.expires_at
+            if exp.tzinfo is not None:
+                exp = exp.astimezone(timezone.utc).replace(tzinfo=None)
+            if exp <= utcnow():
+                raise ValueError("expires_at must be in the future when action is 'Snoozed'")
+        return self
 
 
 class ScanScheduleRequest(BaseModel):

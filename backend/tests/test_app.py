@@ -209,7 +209,33 @@ class TestAppRequestModels:
         assert req.resource_id == "vol-012345"
         assert req.action == "Approved"
 
-        with pytest.raises(ValidationError, match="'Approved' or 'Dismissed'"):
+        future_expiry = datetime.now(timezone.utc) + timedelta(days=7)
+        snooze_req = ActionLogRequest(
+            resource_id="vol-012345",
+            action="Snoozed",
+            resource_type="volume",
+            reason="Maintenance window",
+            expires_at=future_expiry,
+        )
+        assert snooze_req.action == "Snoozed"
+        assert snooze_req.expires_at == future_expiry
+
+        with pytest.raises(ValidationError, match="expires_at is required"):
+            ActionLogRequest(
+                resource_id="vol-012345",
+                action="Snoozed",
+                resource_type="volume",
+            )
+
+        with pytest.raises(ValidationError, match="expires_at must be in the future"):
+            ActionLogRequest(
+                resource_id="vol-012345",
+                action="Snoozed",
+                resource_type="volume",
+                expires_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+            )
+
+        with pytest.raises(ValidationError, match="'Approved', 'Dismissed', or 'Snoozed'"):
             ActionLogRequest(
                 resource_id="vol-012345",
                 action="invalid_action",
@@ -2443,6 +2469,61 @@ class TestWave2LaunchFeatures:
         logs = tc.get("/api/action-logs").json()["logs"]
         assert logs[0]["reason"] == "Temporary migration"
         assert logs[0]["expires_at"] == "2027-01-01T00:00:00Z"
+
+    def test_action_log_snooze_validation_and_bootstrap_logs(self, isolated_api):
+        tc = isolated_api["client"]
+        future_iso = (datetime.now(timezone.utc) + timedelta(days=30)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        past_iso = (datetime.now(timezone.utc) - timedelta(days=1)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+        # Missing expires_at on Snoozed is rejected with HTTP 422
+        missing_exp = tc.post("/api/action-logs", json={
+            "resource_id": "i-snooze-missing",
+            "action": "Snoozed",
+            "resource_type": "Idle EC2",
+        })
+        assert missing_exp.status_code == 422
+
+        # Past expires_at on Snoozed is rejected with HTTP 422
+        past_exp = tc.post("/api/action-logs", json={
+            "resource_id": "i-snooze-past",
+            "action": "Snoozed",
+            "resource_type": "Idle EC2",
+            "expires_at": past_iso,
+        })
+        assert past_exp.status_code == 422
+
+        # Unknown action is still rejected with HTTP 422
+        unknown_action = tc.post("/api/action-logs", json={
+            "resource_id": "i-unknown",
+            "action": "Muted",
+            "resource_type": "Idle EC2",
+            "expires_at": future_iso,
+        })
+        assert unknown_action.status_code == 422
+
+        # Valid Snoozed payload with future expires_at succeeds with HTTP 200
+        valid_snooze = tc.post("/api/action-logs", json={
+            "resource_id": "i-snooze-ok",
+            "action": "Snoozed",
+            "resource_type": "Idle EC2",
+            "reason": "Planned maintenance",
+            "expires_at": future_iso,
+        })
+        assert valid_snooze.status_code == 200
+        body = valid_snooze.json()
+        assert body["status"] == "success"
+        assert body["expires_at"] == future_iso
+
+        # Bootstrap returns the persisted Snoozed entry in logs
+        boot = tc.get("/api/me/bootstrap?include=logs")
+        assert boot.status_code == 200
+        boot_logs = boot.json()["logs"]
+        assert len(boot_logs) == 1
+        assert boot_logs[0]["resource_id"] == "i-snooze-ok"
+        assert boot_logs[0]["action"] == "Snoozed"
+        assert boot_logs[0]["type"] == "Idle EC2"
+        assert boot_logs[0]["reason"] == "Planned maintenance"
+        assert boot_logs[0]["expires_at"] == future_iso
 
     def test_infrastructure_logs_omits_findings_column_from_sql(self, isolated_api):
         import re

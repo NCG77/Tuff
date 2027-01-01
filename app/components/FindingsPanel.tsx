@@ -66,6 +66,7 @@ interface FindingsPanelProps {
   onScanAgain?: () => void;
   onUpgradeClick?: () => void;
   driftSummary?: ScanDriftSummary | null;
+  handledDriftKeys?: Set<string>;
   entitlements?: TierEntitlements | null;
   defaultAccountAlias?: string;
   dryRunArtifacts?: Record<string, DryRunArtifact>;
@@ -241,6 +242,7 @@ export default function FindingsPanel({
   onScanAgain,
   onUpgradeClick,
   driftSummary,
+  handledDriftKeys,
   entitlements,
   defaultAccountAlias,
   dryRunArtifacts,
@@ -1472,6 +1474,7 @@ export default function FindingsPanel({
           isOpen={showDriftDrawer}
           onClose={() => setShowDriftDrawer(false)}
           driftSummary={driftSummary}
+          handledTriageKeys={handledDriftKeys}
           onItemSnoozed={onDriftItemSnoozed}
         />
       )}

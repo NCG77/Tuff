@@ -65,6 +65,11 @@ import {
   readDashboardCache,
   writeDashboardCache,
 } from "@/app/lib/sessionCache";
+import {
+  computeHandledTriageKeys,
+  findMatchingFindingUids,
+  hydrateTriageState,
+} from "@/app/lib/triage";
 import type {
   ActionRecord,
   AlertConfig,
@@ -307,6 +312,10 @@ export default function MainPage() {
   const alertWorkerRef = useRef<Worker | null>(null);
   const jobTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const lastServerEvalKeyRef = useRef<string>("");
+  const actionHistoryRef = useRef(actionHistory);
+  useEffect(() => {
+    actionHistoryRef.current = actionHistory;
+  }, [actionHistory]);
 
   useEffect(() => {
     if (!loading && !user) router.replace("/src/login_page");
@@ -384,6 +393,7 @@ export default function MainPage() {
     const isInitialMount = profileVersion === 0;
 
     const loadProfile = async () => {
+      let cachedLogs: LogsSlice | null = null;
       if (isInitialMount) {
         const cached = readDashboardCache<ProfileSlice>(uid, "profile");
         if (cached) {
@@ -401,6 +411,10 @@ export default function MainPage() {
           setAlertConfigs(cachedAlerts.configs);
           setTriggeredAlerts(cachedAlerts.triggered);
         }
+        cachedLogs = readDashboardCache<LogsSlice>(uid, "logs");
+        if (cachedLogs) {
+          setActionHistory(cachedLogs);
+        }
       }
 
       const token = await user.getIdToken();
@@ -412,7 +426,7 @@ export default function MainPage() {
       }, COLD_START_HINT_MS);
 
       const includeParam = isInitialMount
-        ? "profile,alerts,latest_scan,drift"
+        ? "profile,alerts,logs,latest_scan,drift"
         : "profile";
 
       try {
@@ -464,10 +478,24 @@ export default function MainPage() {
               setAlertsLoadedFor(uid);
               writeDashboardCache<AlertsSlice>(uid, "alerts", { configs, triggered });
             }
+            const bootstrapLogs = "logs" in data ? mapActionLogs(data.logs) : null;
+            if (bootstrapLogs) {
+              setActionHistory(bootstrapLogs);
+              setLogsLoadedFor(uid);
+              writeDashboardCache<LogsSlice>(uid, "logs", bootstrapLogs);
+            }
             if ("latest_scan" in data) {
               const restored = normalizePersistedFindings(data.latest_scan?.findings);
               if (restored.length > 0) {
+                const effectiveLogs = bootstrapLogs ?? cachedLogs ?? actionHistoryRef.current;
+                const hydrated = hydrateTriageState(restored, effectiveLogs);
                 setFindings((prev) => (prev.length > 0 ? prev : restored));
+                setDismissed((prev) =>
+                  prev.size > 0 ? new Set([...prev, ...hydrated.dismissed]) : hydrated.dismissed,
+                );
+                setApproved((prev) =>
+                  prev.size > 0 ? new Set([...prev, ...hydrated.approved]) : hydrated.approved,
+                );
               }
               setLatestScanLoadedFor(uid);
             }
@@ -622,6 +650,11 @@ export default function MainPage() {
 
   const totalSavings = useMemo(() => sumSavings(activeFindings), [activeFindings]);
 
+  const handledDriftKeys = useMemo(
+    () => computeHandledTriageKeys(actionHistory),
+    [actionHistory],
+  );
+
   /**
    * Alerts the client evaluated locally, merged with the server's history.
    *
@@ -680,21 +713,47 @@ export default function MainPage() {
           return;
         }
 
-        const detailRes = await fetchWithTimeout(
-          `${api.endpoints.infrastructureLogs}/${encodeURIComponent(latest.scan_id)}`,
-          {
-            headers: { Authorization: `Bearer ${token}` },
-          },
-        );
+        const needsLogs = logsLoadedFor !== uid;
+        const [detailRes, logsRes] = await Promise.all([
+          fetchWithTimeout(
+            `${api.endpoints.infrastructureLogs}/${encodeURIComponent(latest.scan_id)}`,
+            {
+              headers: { Authorization: `Bearer ${token}` },
+            },
+          ),
+          needsLogs
+            ? fetchWithTimeout(`${api.endpoints.meBootstrap}?include=logs`, {
+                headers: { Authorization: `Bearer ${token}` },
+              }).catch(() => null)
+            : Promise.resolve(null),
+        ]);
         if (!detailRes.ok || cancelled) {
           if (!cancelled) setLatestScanLoadedFor(uid);
           return;
         }
         const detailData = await detailRes.json();
         if (cancelled) return;
+
+        let effectiveLogs = actionHistoryRef.current;
+        if (logsRes && logsRes.ok) {
+          const logsData = await logsRes.json();
+          if (cancelled) return;
+          effectiveLogs = mapActionLogs(logsData?.logs);
+          setActionHistory(effectiveLogs);
+          setLogsLoadedFor(uid);
+          writeDashboardCache<LogsSlice>(uid, "logs", effectiveLogs);
+        }
+
         const restored = normalizePersistedFindings(detailData?.scan?.findings);
         if (restored.length > 0) {
+          const hydrated = hydrateTriageState(restored, effectiveLogs);
           setFindings((prev) => (prev.length > 0 ? prev : restored));
+          setDismissed((prev) =>
+            prev.size > 0 ? new Set([...prev, ...hydrated.dismissed]) : hydrated.dismissed,
+          );
+          setApproved((prev) =>
+            prev.size > 0 ? new Set([...prev, ...hydrated.approved]) : hydrated.approved,
+          );
         }
         setLatestScanLoadedFor(uid);
       } catch (err) {
@@ -709,7 +768,7 @@ export default function MainPage() {
     return () => {
       cancelled = true;
     };
-  }, [user, bootstrapDoneFor, latestScanLoadedFor]);
+  }, [user, bootstrapDoneFor, latestScanLoadedFor, logsLoadedFor]);
 
   // Cleanup any active job polling timers on unmount.
   useEffect(() => {
@@ -873,13 +932,15 @@ export default function MainPage() {
 
   const handleScanSuccess = useCallback(
     (liveData: Finding[], meta?: { region: string; roleArn?: string; useAi?: boolean }) => {
+      const hydrated = hydrateTriageState(liveData, actionHistoryRef.current);
+      const firstActive = liveData.find((f) => !hydrated.dismissed.has(f.uid)) ?? null;
       setFindings(liveData);
       setScanSeq((prev) => prev + 1);
       if (meta?.region) setPreferredRegion(meta.region);
       if (typeof meta?.useAi === "boolean") setUseAi(meta.useAi);
-      setApproved(new Set());
-      setDismissed(new Set());
-      setSelectedFinding(liveData.length > 0 ? liveData[0] : null);
+      setApproved(hydrated.approved);
+      setDismissed(hydrated.dismissed);
+      setSelectedFinding(firstActive);
       setCostTabScanned(true);
       setShowAwsForm(false);
       setNotice(
@@ -1113,16 +1174,22 @@ export default function MainPage() {
         });
         if (res.ok) {
           const data = await res.json();
-          setActionHistory((prev) => [
-            {
-              id: data.log_id,
-              resourceId: targetFinding.id,
-              action: "Approved",
-              type: targetFinding.type,
-              timestamp: data.timestamp,
-            },
-            ...prev,
-          ]);
+          setActionHistory((prev) => {
+            const next: ActionRecord[] = [
+              {
+                id: data.log_id,
+                resourceId: targetFinding.id,
+                action: "Approved",
+                type: targetFinding.type,
+                timestamp: data.timestamp,
+              },
+              ...prev,
+            ];
+            if (user?.uid) {
+              writeDashboardCache<LogsSlice>(user.uid, "logs", next);
+            }
+            return next;
+          });
         }
       } catch {
         devLog("Could not record the action log entry");
@@ -1334,16 +1401,22 @@ export default function MainPage() {
       });
       if (res.ok) {
         const data = await res.json();
-        setActionHistory((prev) => [
-          {
-            id: data.log_id,
-            resourceId: finding.id,
-            action: "Dismissed",
-            type: finding.type,
-            timestamp: data.timestamp,
-          },
-          ...prev,
-        ]);
+        setActionHistory((prev) => {
+          const next: ActionRecord[] = [
+            {
+              id: data.log_id,
+              resourceId: finding.id,
+              action: "Dismissed",
+              type: finding.type,
+              timestamp: data.timestamp,
+            },
+            ...prev,
+          ];
+          if (user?.uid) {
+            writeDashboardCache<LogsSlice>(user.uid, "logs", next);
+          }
+          return next;
+        });
       }
     } catch {
       devLog("Could not record the dismissal");
@@ -1695,25 +1768,40 @@ export default function MainPage() {
                 onScanAgain={() => setCostTabScanned(false)}
                 onUpgradeClick={() => setIsPricingModalOpen(true)}
                 driftSummary={entitlements?.drift_history === true ? driftSummary : null}
+                handledDriftKeys={handledDriftKeys}
                 entitlements={entitlements}
                 defaultAccountAlias={loadAwsConnection(user.uid)?.accountAlias}
                 dryRunArtifacts={dryRunArtifacts}
                 activeJobs={activeJobs}
                 defaultActionForFinding={defaultActionFor}
                 onDriftItemSnoozed={({ resourceId, resourceType, action, reason, expiresAt }) => {
-                  setActionHistory((prev) => [
-                    {
-                      id: `local-${Date.now()}`,
-                      resourceId,
-                      action,
-                      type: resourceType,
-                      timestamp: new Date().toISOString(),
-                      reason: reason ?? null,
-                      expires_at: action === "Snoozed" ? expiresAt : null,
-                    },
-                    ...prev,
-                  ]);
-                  setLogsLoadedFor(null);
+                  const nextRecord: ActionRecord = {
+                    id: `local-${Date.now()}`,
+                    resourceId,
+                    action,
+                    type: resourceType,
+                    timestamp: new Date().toISOString(),
+                    reason: reason ?? null,
+                    expires_at: action === "Snoozed" ? expiresAt : null,
+                  };
+                  setActionHistory((prev) => {
+                    const next = [nextRecord, ...prev];
+                    if (user?.uid) {
+                      writeDashboardCache<LogsSlice>(user.uid, "logs", next);
+                    }
+                    return next;
+                  });
+                  const matchingUids = findMatchingFindingUids(findings, resourceId, resourceType);
+                  if (matchingUids.length > 0) {
+                    setDismissed((prev) => {
+                      const next = new Set(prev);
+                      matchingUids.forEach((matchingUid) => next.add(matchingUid));
+                      return next;
+                    });
+                    setSelectedFinding((prev) =>
+                      prev && matchingUids.includes(prev.uid) ? null : prev,
+                    );
+                  }
                   setNotice(`${action} ${resourceId}.`);
                 }}
               />
