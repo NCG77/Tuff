@@ -1784,6 +1784,124 @@
   border-radius: 8px;
 }
 
+.awsCardDialog {
+  padding: 0;
+  background: transparent;
+  border: none;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.awsModalDialog {
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-default);
+  border-radius: 14px;
+  padding: 24px;
+  width: 100%;
+  max-width: 760px;
+  max-height: 90vh;
+  overflow-y: auto;
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  text-align: left;
+}
+
+.awsSectionTabsRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--border-subtle);
+  padding-bottom: 10px;
+  margin-bottom: 14px;
+}
+
+.awsSectionTabBtn {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-secondary);
+  padding: 8px 14px;
+  min-height: 38px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.awsSectionTabBtn:hover {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+
+.awsSectionTabBtnActive {
+  background: var(--bg-subtle-strong);
+  border-color: var(--accent);
+  color: var(--accent-strong);
+}
+
+.awsTabPanelBody {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.awsLoadingChip {
+  display: inline-flex;
+  align-items: center;
+  padding: 8px 14px;
+  min-height: 36px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-control);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.awsScanBanner {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg-surface-elevated);
+  border: 1.5px solid var(--warning-border);
+  padding: 12px 16px;
+  border-radius: 10px;
+  box-shadow: var(--shadow-sm);
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.awsCloseScanPrompt {
+  background: var(--warning-bg);
+  border: 1px solid var(--warning-border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.awsCloseScanPromptText {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-primary);
+  line-height: 1.45;
+}
+
+.awsCloseScanPromptActions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .awsScanToast {
   position: fixed;
   top: 20px;
@@ -3264,8 +3382,13 @@
     word-break: break-all;
   }
 
-  .iamModalDialog {
+  .iamModalDialog,
+  .awsModalDialog {
     padding: 18px 16px;
+  }
+
+  .awsSectionTabBtn {
+    min-height: 40px;
   }
 
   .connectionRow {
