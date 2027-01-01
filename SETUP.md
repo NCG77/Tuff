@@ -187,6 +187,7 @@ Schema migrations are managed with Alembic (`backend/migrations/`):
 - `0001_baseline` — Baseline schema for pre-launch tables
 - `0002_rls_and_roles` — PostgreSQL RLS policies and 4 `SECURITY DEFINER` webhook lookup functions (`lookup_webhook_token`, `lookup_subscription_owner`, `lookup_paypal_subscription_owner`, `lookup_order_owner`)
 - `0003_saas_launch_tables` — Launch columns, indexes, constraints, and RLS policies for `aws_webhook_events`, `action_confirmations`, `remediation_jobs`, `scan_schedules`, plus the global `aws_price_cache` table
+- `0004_scan_schedule_leases` — Adds `lease_owner`, `lease_expires_at`, and `ix_scan_schedules_lease_expires_at` on `scan_schedules` for atomic lease-based concurrent execution
 
 Run migrations using the **unpooled owner** URL (`DATABASE_URL_UNPOOLED`), then provision the non-owner DML-only `tuff_app` runtime role:
 ```bash
@@ -327,7 +328,7 @@ docker run --rm -p 8000:8000 --env-file ./backend/.env tuff-backend
 ## CI/CD & Automated Workflows
 
 - **CI (`.github/workflows/ci.yml`)**: Runs on pushes and pull requests to `main`:
-  - `Frontend (Type-check, Lint, Build)`: Node.js 20 — `npm ci`, `npm audit`, `npm run type-check`, `npm run lint`, **`npm run test:unit`** (Vitest unit tests in `app/lib/__tests__/`), and `npm run build`
+  - `Frontend (Type-check, Lint, Build)`: Node.js 20 — `npm ci`, `npm audit`, `npm run type-check`, `npm run lint`, **`npm run test:unit`** (Vitest unit tests across `app/components/__tests__/`, `app/context/__tests__/`, `app/lib/__tests__/`, `app/security/__tests__/`, and `app/src/landing_page/__tests__/`), `npm run build`, and **`npm run check:public-bundles`** (`scripts/check-public-bundles.mjs`, verifying public routes exclude Firebase/Auth chunks while authenticated routes include them)
   - `Backend (Pytest)`: Python 3.11 — `ruff check` (syntax/undefined names), `pip-audit`, and `pytest backend/tests` (`ENVIRONMENT=test`)
   - `Backend (Postgres Migrations & RLS)`: PostgreSQL 16 service container — runs `alembic upgrade head`, applies `backend/scripts/provision_db_roles.sql`, and executes `pytest backend/tests/test_rls_postgres.py`
 - **Scheduled Scans (`.github/workflows/scheduled-scans.yml`)**: Daily cron (`0 6 * * *`) + `workflow_dispatch`; calls `POST ${TUFF_API_URL}/api/internal/scheduled-scans/run` with `X-Tuff-Admin-Secret` (skips cleanly if secrets are unset).
@@ -351,14 +352,14 @@ No hardcoded URLs in component code!
 ### Theme Architecture (`light` / `dark`)
 - **Pre-hydration script (`app/layout.tsx`):** `THEME_INIT_SCRIPT` runs in `<head>` before React mounts, reading `localStorage` key `tuff-theme` (or falling back to `window.matchMedia('(prefers-color-scheme: dark)')`) and setting `document.documentElement.dataset.theme` and `style.colorScheme`.
 - **State provider (`app/context/ThemeContext.tsx`):** `ThemeProvider` and `useTheme()` manage `{ theme, mounted, setTheme, toggleTheme }` via `useSyncExternalStore`, resolving client state from an in-memory `memoryTheme` fallback (when `localStorage` is blocked), `localStorage` (`tuff-theme`), `data-theme`, and OS `prefers-color-scheme` (updating on system changes when no explicit preference is saved in `localStorage`). Explicit updates via `setTheme` / `toggleTheme` temporarily add the `theme-switching` class to `<html>`, flush styles synchronously, and remove the class on the next `requestAnimationFrame` so transitions do not lag behind the theme change.
-- **Toggle UI (`app/components/ThemeToggle.tsx`):** Accessible `<button>` supporting `variant="default" | "overlay"` and `showLabel?: boolean`, rendered on the landing header (`app/src/landing_page/page.tsx`), Security & Trust Pack (`app/security/page.tsx`), auth pages (`app/src/login_page/page.tsx`, `app/src/signup_page/page.tsx`), and dashboard topbar (`app/src/main_page/page.tsx`).
+- **Toggle UI (`app/components/ThemeToggle.tsx`):** Accessible `<button>` supporting `variant="default" | "overlay"` and `showLabel?: boolean`, rendered on the landing header (`app/src/landing_page/page.tsx`), Security & Trust Pack (`app/security/page.tsx`), auth pages (`app/src/(auth)/login_page/page.tsx`, `app/src/(auth)/signup_page/page.tsx`), and dashboard topbar (`app/src/(auth)/main_page/page.tsx`).
 - **Design tokens (`app/globals.css`):** Semantic CSS custom properties (`--bg-page`, `--bg-surface*`, `--text-*`, `--accent*`, `--border-*`, `--shadow-*`, `--term-*`, and status tokens) are scoped to `:root` / `[data-theme="light"]`, `@media (prefers-color-scheme: dark)`, and `[data-theme="dark"]`, and consumed across all pages, `app/error.tsx`, `app/not-found.tsx`, and dashboard components. `html.theme-switching` suppresses element/pseudo-element transitions during programmatic theme toggles.
 
 ### Mobile & Responsive Layouts
 - **Landing page (`app/src/landing_page/page.tsx`, `index.css`):** Breakpoints at `1024px`, `900px`, `768px`, and `480px` (plus `prefers-reduced-motion: reduce`), featuring a collapsible `mobile-nav-drawer` (dismissible with `Escape`) and stacked finding rows with `data-label` metadata.
-- **Dashboard (`app/src/main_page/page.tsx`, `page.module.css`):** Breakpoints at `1280px`, `1024px`, `768px`, and `480px`, featuring a slide-out mobile navigation sidebar with backdrop/close controls and CSS-module/token styling across `AlertsPanel`, `AwsConnectForm`, `CodeDrawer`, `DriftDrawer`, `FindingsPanel`, `HelpPanel`, `LogsPanel`, `PricingModal`, `ReportBuilderModal`, `ResourceScanner`, `StatsPanel`, and `TabFilters`.
+- **Dashboard (`app/src/(auth)/main_page/page.tsx`, `page.module.css`):** Breakpoints at `1280px`, `1024px`, `768px`, and `480px`, featuring a slide-out mobile navigation sidebar with backdrop/close controls and CSS-module/token styling across `AlertsPanel`, `AwsConnectForm`, `CodeDrawer`, `DriftDrawer`, `FindingsPanel`, `HelpPanel`, `LogsPanel`, `PricingModal`, `ReportBuilderModal`, `ResourceScanner`, `StatsPanel`, and `TabFilters`.
 - **Security & Trust Pack (`app/security/page.tsx`):** Responsive Tailwind layout (`sm:`, `md:` breakpoints) displaying zero-custody architecture, read-only defaults, ZDR AI privacy, sub-processor isolation, and service terms at `/security`.
-- **Auth pages (`app/src/login_page/`, `app/src/signup_page/`):** Responsive layouts at `900px`, `480px`, and `360px` with a top bar containing the back link and `ThemeToggle`.
+- **Auth pages (`app/src/(auth)/login_page/`, `app/src/(auth)/signup_page/`):** Responsive layouts at `900px`, `480px`, and `360px` with a top bar containing the back link and `ThemeToggle`. The `(auth)` route group layout (`app/src/(auth)/layout.tsx`) scopes `AuthProvider` strictly to authenticated routes so public routes (`/`, `/security`, `/src/landing_page`) exclude Firebase SDK chunks while route URLs (`/src/login_page`, `/src/signup_page`, `/src/main_page`) remain unchanged.
 
 ## Security Checklist
 
@@ -402,6 +403,10 @@ No hardcoded URLs in component code!
 ### Scheduled scans
 
 **API / GitHub Actions (recommended):** Users on Indie+ plans manage daily or weekly schedules via `GET/POST/DELETE /api/schedules`. `.github/workflows/scheduled-scans.yml` calls `POST /api/internal/scheduled-scans/run` daily at `06:00 UTC` with `X-Tuff-Admin-Secret: $TUFF_ADMIN_SECRET`.
+
+Batch execution (`run_all_eligible_scans` in `backend/scheduled_scan.py`) atomically claims due enabled `scan_schedules` rows via per-row leases (`lease_owner`, `lease_expires_at` from migration `0004_scan_schedule_leases`; `SELECT ... FOR UPDATE SKIP LOCKED` on PostgreSQL, conditional `UPDATE` elsewhere) and executes them across a bounded worker pool (falling back to sequential execution on `StaticPool`). Optional tuning env vars:
+- `SCHEDULED_SCAN_MAX_WORKERS` — Concurrent worker threads per batch (default: `4`).
+- `SCHEDULED_SCAN_LEASE_SECONDS` — Row lease duration in seconds before an abandoned lease can be reclaimed (default: `900`).
 
 **CLI:** For a single opted-in workspace, run from the repository root with the backend Python environment:
 
