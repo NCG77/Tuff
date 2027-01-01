@@ -38,6 +38,9 @@ export interface DataTableVirtualizationOptions {
   overscan?: number;
   maxHeight?: number | string;
   gridTemplateColumns?: string;
+  measureElement?: boolean;
+  gap?: number;
+  scrollResetKey?: string | number;
 }
 
 export interface DataTableProps<T> {

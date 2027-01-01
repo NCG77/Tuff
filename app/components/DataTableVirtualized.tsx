@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, type CSSProperties, type MouseEvent } from "react";
+import { useEffect, useRef, type CSSProperties, type MouseEvent } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import type {
   DataTableClassNames,
@@ -77,8 +77,22 @@ export default function DataTableVirtualized<T>({
     getScrollElement: () => scrollContainerRef.current,
     estimateSize: () => estimateSize,
     overscan,
+    gap: options.gap,
+    getItemKey: (index) => {
+      const row = rows[index];
+      return row !== undefined ? getRowKey(row, index) : index;
+    },
     initialRect: { width: 800, height: numericHeight },
   });
+
+  const prevScrollResetKeyRef = useRef(options.scrollResetKey);
+  useEffect(() => {
+    if (prevScrollResetKeyRef.current === options.scrollResetKey) return;
+    prevScrollResetKeyRef.current = options.scrollResetKey;
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = 0;
+    }
+  }, [options.scrollResetKey]);
 
   const gridTemplateColumns =
     options.gridTemplateColumns ?? `repeat(${columns.length}, minmax(0, 1fr))`;
@@ -166,6 +180,8 @@ export default function DataTableVirtualized<T>({
               <div
                 key={getRowKey(row, rowIndex)}
                 id={getRowId ? getRowId(row, rowIndex) : undefined}
+                data-index={options.measureElement ? rowIndex : undefined}
+                ref={options.measureElement ? rowVirtualizer.measureElement : undefined}
                 role="row"
                 aria-rowindex={rowIndex + 2}
                 className={joinClasses(

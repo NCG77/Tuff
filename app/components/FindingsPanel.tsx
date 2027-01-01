@@ -1,13 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import styles from "@/app/src/(auth)/main_page/page.module.css";
 import { getAccessibleTabId } from "@/app/components/AccessibleTabs";
 import TabFilters from "@/app/components/TabFilters";
 import AccessibleDialog from "@/app/components/AccessibleDialog";
 import { useFocusTrap } from "@/app/components/useFocusTrap";
-import DataTable from "@/app/components/DataTable";
+import DataTable, { type DataTableColumn } from "@/app/components/DataTable";
 
 const CodeDrawer = dynamic(() => import("@/app/components/CodeDrawer"), {
   ssr: false,
@@ -159,24 +159,51 @@ function actionSummary(finding: Finding): string {
   return `stop instance ${finding.id}`;
 }
 
-function isDestructive(finding: Finding): boolean {
+const DESTRUCTIVE_TYPE_MARKERS = [
+  "volume",
+  "vpc",
+  "stopped",
+  "nat",
+  "snapshot",
+  "elastic ip",
+  "elastic_ip",
+  "load balancer",
+  "load_balancer",
+  "sagemaker",
+  "bedrock",
+  "ai endpoint",
+  "ai_endpoint",
+] as const;
+
+const EMPTY_BLOCKERS: readonly string[] = [];
+export const VIRTUALIZATION_THRESHOLD = 50;
+const VIRTUAL_ROW_ESTIMATE_PX = 68;
+const VIRTUAL_ROW_OVERSCAN = 6;
+const FINDINGS_VIRTUAL_GRID_COLUMNS =
+  "minmax(180px, 2.2fr) minmax(140px, 1.4fr) minmax(95px, 0.9fr) minmax(80px, 0.8fr) minmax(85px, 0.8fr) minmax(65px, 0.6fr) minmax(160px, 1.6fr)";
+
+export function isDestructive(finding: Finding): boolean {
   if (finding.reversible === false) return true;
   const lower = finding.type.toLowerCase();
-  return [
-    "volume",
-    "vpc",
-    "stopped",
-    "nat",
-    "snapshot",
-    "elastic ip",
-    "elastic_ip",
-    "load balancer",
-    "load_balancer",
-    "sagemaker",
-    "bedrock",
-    "ai endpoint",
-    "ai_endpoint",
-  ].some((t) => lower.includes(t));
+  return DESTRUCTIVE_TYPE_MARKERS.some((t) => lower.includes(t));
+}
+
+export function computeFindingCounts(visibleFindings: Finding[]): {
+  costCount: number;
+  securityCount: number;
+  allCount: number;
+} {
+  let costCount = 0;
+  let securityCount = 0;
+  for (const finding of visibleFindings) {
+    if (isCostFinding(finding)) costCount += 1;
+    if (isSecurityFinding(finding)) securityCount += 1;
+  }
+  return {
+    costCount,
+    securityCount,
+    allCount: visibleFindings.length,
+  };
 }
 
 function isSnapshotFinding(finding: Finding): boolean {
@@ -228,259 +255,309 @@ function approveButtonLabel(finding: Finding): string {
   return "Approve";
 }
 
-export default function FindingsPanel({
-  findings,
-  dismissed,
-  approved,
-  selectedFinding,
-  activeTab,
-  onSelectFinding,
-  onApprove,
+type AuthUser = ReturnType<typeof useAuth>["user"];
+
+export interface ConfirmationState {
+  finding: Finding;
+  actionType: string;
+  targetType?: string;
+  message: string;
+  loading: boolean;
+  error: string | null;
+  preflight: ExecuteConfirmation | null;
+}
+
+export interface FindingIdCellProps {
+  finding: Finding;
+  isSelected: boolean;
+  onSelect: (finding: Finding) => void;
+}
+
+export const FindingIdCell = memo(function FindingIdCell({
+  finding,
+  isSelected,
+  onSelect,
+}: FindingIdCellProps) {
+  return (
+    <div className={styles.findingIdCell}>
+      <button
+        type="button"
+        className={styles.findingIdBtn}
+        onClick={() => onSelect(finding)}
+        aria-label={`Inspect ${finding.type} on ${finding.id}`}
+        aria-expanded={isSelected}
+      >
+        {finding.id}
+      </button>
+      <div className={styles.findingInst}>{finding.inst}</div>
+    </div>
+  );
+});
+
+export interface FindingActionCellProps {
+  finding: Finding;
+  activeJob?: RemediationJob;
+  isApproved: boolean;
+  canRunDestructive: boolean;
+  onRequestApproval: (finding: Finding, actionType?: string, targetType?: string) => void;
+  onDismiss: (uid: string, finding: Finding) => void;
+}
+
+export const FindingActionCell = memo(function FindingActionCell({
+  finding,
+  activeJob,
+  isApproved,
+  canRunDestructive,
+  onRequestApproval,
   onDismiss,
-  setActiveTab,
-  onScanAgain,
-  onUpgradeClick,
-  driftSummary,
-  entitlements,
-  defaultAccountAlias,
-  dryRunArtifacts,
-  activeJobs,
-  defaultActionForFinding,
-  onDriftItemSnoozed,
-}: FindingsPanelProps) {
-  const { user } = useAuth();
-  const { announce } = useLiveAnnouncer();
-  const filterTabsId = useId();
-  const findingsPanelId = `${filterTabsId}-panel`;
-  const [regionFilter, setRegionFilter] = useState<string>("all");
+}: FindingActionCellProps) {
+  const actionable = isActionable(finding);
+  const destructive = actionable ? isDestructive(finding) : false;
+  const snapshot = actionable ? false : isSnapshotFinding(finding);
+  const blockers = actionable || snapshot ? EMPTY_BLOCKERS : blockerLines(finding);
 
-  // Feature entitlement gates (stay unlocked while entitlements are still loading)
-  const canUseCloudTrailIam = entitlements?.cloudtrail_iam !== false;
-  const canUseGithubPr = entitlements?.github_pr !== false;
-  const canExportAudit = entitlements?.audit_reports !== false;
-  const canRunDestructive = entitlements?.destructive_remediation !== false;
+  return (
+    <div className={styles.actionButtons}>
+      {activeJob ? (
+        <span className={styles.executingStatus}>
+          ⚙ {activeJob.status.toUpperCase()}…
+        </span>
+      ) : isApproved ? (
+        <span className={styles.executingStatus}>⚙ EXECUTING...</span>
+      ) : (
+        <>
+          {actionable ? (
+            <button
+              type="button"
+              className={styles.approveBtn}
+              onClick={() => onRequestApproval(finding)}
+              title={
+                destructive && !canRunDestructive
+                  ? "Requires Startup or Agency plan"
+                  : `Tuff will ${actionSummary(finding)}`
+              }
+            >
+              {approveButtonLabel(finding)}
+              {destructive && !canRunDestructive ? " (Startup+)" : ""}
+            </button>
+          ) : (
+            <span
+              title={
+                snapshot
+                  ? "Manual review only — verify AMI/backup dependencies before deleting snapshots"
+                  : blockers.length
+                    ? `Blocked: ${blockers.join(", ")}`
+                    : "Informational only — Tuff will not change this resource"
+              }
+              className={styles.statusLabel}
+            >
+              {snapshot
+                ? "Manual review"
+                : finding.metrics?.is_default || finding.remediation_mode === "informational"
+                  ? "Info only"
+                  : "Blocked"}
+            </span>
+          )}
+          {actionable && finding.type.includes("EC2") && (
+            <select
+              aria-label={`Choose another action for ${finding.id}`}
+              className={styles.moreActionsSelect}
+              defaultValue=""
+              onChange={(e) => {
+                const val = e.target.value;
+                e.target.value = "";
+                if (!val) return;
+                if (val === "delete") {
+                  onRequestApproval(finding, "delete_instance");
+                } else {
+                  onRequestApproval(finding, "scale_instance", val);
+                }
+              }}
+            >
+              <option value="">More actions…</option>
+              <option value="t3.nano">Resize to t3.nano</option>
+              <option value="t3.micro">Resize to t3.micro</option>
+              <option value="t3.small">Resize to t3.small</option>
+              <option value="t3.medium">Resize to t3.medium</option>
+              <option value="t3.large">Resize to t3.large</option>
+              <option value="delete">Terminate instance</option>
+            </select>
+          )}
+          <button
+            type="button"
+            className={styles.dismissBtn}
+            onClick={() => onDismiss(finding.uid, finding)}
+            aria-label={`Dismiss finding for ${finding.id}`}
+            title="Dismiss this finding"
+          >
+            ✕
+          </button>
+        </>
+      )}
+    </div>
+  );
+});
 
-  const [confirmation, setConfirmation] = useState<{
-    finding: Finding;
-    actionType: string;
-    targetType?: string;
-    message: string;
-    loading: boolean;
-    error: string | null;
-    preflight: ExecuteConfirmation | null;
-    typedResourceId: string;
-  } | null>(null);
-  const [humanizedText, setHumanizedText] = useState<string | null>(null);
-  const [isHumanizing, setIsHumanizing] = useState(false);
-  const [toolbarError, setToolbarError] = useState<string | null>(null);
-  const [showReportModal, setShowReportModal] = useState(false);
-  const [showDriftDrawer, setShowDriftDrawer] = useState(false);
+export interface ConfirmationModalProps {
+  confirmation: ConfirmationState;
+  onClose: () => void;
+  onConfirm: (
+    uid: string,
+    actionType: string,
+    targetType: string | undefined,
+    confirmationToken: string,
+    confirmResourceId?: string,
+  ) => void;
+}
 
-  // GitHub Fix-as-a-PR drawer state
-  const [showPrDrawer, setShowPrDrawer] = useState(false);
+export const ConfirmationModal = memo(function ConfirmationModal({
+  confirmation,
+  onClose,
+  onConfirm,
+}: ConfirmationModalProps) {
+  const [typedResourceId, setTypedResourceId] = useState("");
+
+  const preflight = confirmation.preflight;
+  const requiresTypedId = Boolean(preflight?.is_destructive);
+  const matchesTypedId =
+    !requiresTypedId || typedResourceId.trim() === confirmation.finding.id;
+  const canProceed =
+    !confirmation.loading &&
+    !confirmation.error &&
+    Boolean(preflight?.confirmation_token) &&
+    matchesTypedId;
+
+  return (
+    <AccessibleDialog
+      isOpen
+      onClose={onClose}
+      ariaLabelledBy="confirm-title"
+      backdropClassName={styles.confirmOverlay}
+      dialogClassName={styles.confirmDialog}
+    >
+      <h3 id="confirm-title" className={styles.confirmTitle}>
+        {requiresTypedId ? "Confirm Destructive Action" : "Confirm Remediation"}
+      </h3>
+      <p className={styles.confirmMessage}>{confirmation.message}</p>
+
+      {confirmation.loading && (
+        <p role="status" className={styles.statMuted}>
+          Running read-only preflight check…
+        </p>
+      )}
+
+      {confirmation.error && (
+        <p role="alert" className={styles.awsError}>
+          {confirmation.error}
+        </p>
+      )}
+
+      {preflight && (
+        <div style={{ display: "flex", flexDirection: "column", gap: "0.65rem", marginBottom: "1rem" }}>
+          <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+            <span className={styles.badge}>
+              {preflight.is_destructive ? "Destructive" : "Reversible"}
+            </span>
+            <span className={styles.badge}>
+              {preflight.snapshot_available ? "Snapshot available" : "No automatic snapshot"}
+            </span>
+          </div>
+
+          {preflight.warning && (
+            <div className={`${styles.insightBox} ${styles.insightBoxDanger}`} style={{ margin: 0 }}>
+              <div className={`${styles.insightLabel} ${styles.insightLabelDanger}`}>Warning</div>
+              <p className={styles.insightText}>{preflight.warning}</p>
+            </div>
+          )}
+
+          {preflight.rollback_note && (
+            <div className={styles.insightBox} style={{ margin: 0 }}>
+              <div className={styles.insightLabel}>Rollback Note</div>
+              <p className={styles.insightText}>{preflight.rollback_note}</p>
+            </div>
+          )}
+
+          {requiresTypedId && (
+            <div className={styles.formGroup}>
+              <label htmlFor="confirm-resource-id-input">
+                Type <code>{confirmation.finding.id}</code> to confirm
+              </label>
+              <input
+                id="confirm-resource-id-input"
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                value={typedResourceId}
+                onChange={(e) => setTypedResourceId(e.target.value)}
+                placeholder={confirmation.finding.id}
+                className={styles.formInput}
+              />
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className={styles.confirmActions}>
+        <button
+          type="button"
+          onClick={onClose}
+          className={styles.confirmCancelBtn}
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          disabled={!canProceed}
+          onClick={() => {
+            if (!preflight?.confirmation_token) return;
+            onConfirm(
+              confirmation.finding.uid,
+              confirmation.actionType,
+              confirmation.targetType,
+              preflight.confirmation_token,
+              requiresTypedId ? typedResourceId.trim() : undefined,
+            );
+          }}
+          className={styles.confirmProceedBtn}
+        >
+          {requiresTypedId ? "Confirm & Execute" : "Yes, continue"}
+        </button>
+      </div>
+    </AccessibleDialog>
+  );
+});
+
+export interface GithubPrDrawerProps {
+  finding: Finding;
+  user: AuthUser;
+}
+
+export const GithubPrDrawer = memo(function GithubPrDrawer({
+  finding,
+  user,
+}: GithubPrDrawerProps) {
   const [prRepo, setPrRepo] = useState("");
   const [prBaseBranch, setPrBaseBranch] = useState("main");
   const [prFilePath, setPrFilePath] = useState("infra/main.tf");
-  const [prTitle, setPrTitle] = useState("");
+  const [prTitle, setPrTitle] = useState(
+    () => `chore(tuff): remediate ${finding.type} on ${finding.id}`,
+  );
   const [prToken, setPrToken] = useState("");
   const [submittingPr, setSubmittingPr] = useState(false);
   const [prError, setPrError] = useState<string | null>(null);
   const [prSuccessUrl, setPrSuccessUrl] = useState<string | null>(null);
   const [prSuccessMsg, setPrSuccessMsg] = useState<string | null>(null);
 
-  // CloudTrail Least-Privilege IAM modal state
-  const [showIamModal, setShowIamModal] = useState(false);
-  const [iamPrincipal, setIamPrincipal] = useState("");
-  const [iamLookbackDays, setIamLookbackDays] = useState(30);
-  const [generatingIam, setGeneratingIam] = useState(false);
-  const [iamError, setIamError] = useState<string | null>(null);
-  const [iamResult, setIamResult] = useState<LeastPrivilegeResult | null>(null);
-  const [iamCopied, setIamCopied] = useState(false);
-
-  const findingsListRef = useRef<HTMLDivElement | null>(null);
-  const detailPanelRef = useRef<HTMLDivElement | null>(null);
-
-  // Clear sensitive GitHub PAT when component unmounts.
+  // Clear sensitive GitHub PAT when drawer closes or unmounts.
   useEffect(() => {
     return () => {
       setPrToken("");
     };
   }, []);
 
-  // Announce remediation execution state transitions (activeJobs and approved sets).
-  const hasMountedExecutionRef = useRef(false);
-  const prevJobStatusesRef = useRef<Record<string, string>>({});
-  const prevApprovedRef = useRef<Set<string>>(new Set());
-
-  useEffect(() => {
-    const nextJobStatuses: Record<string, string> = {};
-    if (activeJobs) {
-      for (const [uid, job] of Object.entries(activeJobs)) {
-        nextJobStatuses[uid] = job.status;
-      }
-    }
-
-    if (!hasMountedExecutionRef.current) {
-      hasMountedExecutionRef.current = true;
-      prevJobStatusesRef.current = nextJobStatuses;
-      prevApprovedRef.current = new Set(approved);
-      return;
-    }
-
-    const findResourceLabel = (uid: string) =>
-      findings.find((item) => item.uid === uid)?.id ?? uid;
-
-    const announcements: string[] = [];
-
-    for (const [uid, status] of Object.entries(nextJobStatuses)) {
-      if (prevJobStatusesRef.current[uid] !== status) {
-        announcements.push(`Remediation for ${findResourceLabel(uid)} is ${status}.`);
-      }
-    }
-
-    for (const uid of approved) {
-      if (!prevApprovedRef.current.has(uid) && !nextJobStatuses[uid]) {
-        announcements.push(`Executing remediation for ${findResourceLabel(uid)}.`);
-      }
-    }
-
-    prevJobStatusesRef.current = nextJobStatuses;
-    prevApprovedRef.current = new Set(approved);
-
-    if (announcements.length > 0) {
-      announce(announcements[announcements.length - 1]);
-    }
-  }, [activeJobs, approved, findings, announce]);
-  const handleSelectFinding = (finding: Finding | null) => {
-    setHumanizedText(null);
-    setShowPrDrawer(false);
-    setPrToken("");
-    setPrError(null);
-    setPrSuccessUrl(null);
-    setPrSuccessMsg(null);
-    if (finding) {
-      setPrTitle(`chore(tuff): remediate ${finding.type} on ${finding.id}`);
-    }
-    onSelectFinding(finding);
-  };
-
-  useFocusTrap({
-    isOpen: Boolean(selectedFinding),
-    containerRef: detailPanelRef,
-    onEscape: () => handleSelectFinding(null),
-    fallbackFocusRef: findingsListRef,
-  });
-
-  const handleHumanize = async () => {
-    if (!selectedFinding || !user) return;
-    setIsHumanizing(true);
-    announce("Generating plain-English summary.");
-    try {
-      const token = await user.getIdToken();
-      const res = await fetch(api.endpoints.humanize, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({
-          explanation: selectedFinding.explanation || "",
-          business_impact: selectedFinding.business_impact || "",
-          recommended_action: selectedFinding.recommended_action || "",
-        }),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setHumanizedText(data.humanized_text);
-        announce("Plain-English summary ready.");
-      } else {
-        setHumanizedText(await extractErrorMessage(res, "Could not generate a plain-English summary."));
-        announce("Could not generate plain-English summary.");
-      }
-    } catch {
-      setHumanizedText(networkErrorMessage());
-      announce("Could not generate plain-English summary.");
-    } finally {
-      setIsHumanizing(false);
-    }
-  };
-
-  const requestConfirmationPreflight = useCallback(
-    async (finding: Finding, actionType: string, targetType?: string) => {
-      if (!user) {
-        setToolbarError("Your session expired. Please sign in again.");
-        return;
-      }
-      const conn = loadAwsConnection(user.uid);
-      const devKeys = getDevSessionKeys();
-      const region =
-        finding.region && finding.region !== "global"
-          ? finding.region
-          : conn?.region || devKeys?.region || getPreferredRegion();
-
-      const message =
-        actionType === "delete_instance"
-          ? `Terminate instance ${finding.id}? This is irreversible and all data on its instance store will be lost.`
-          : `Tuff will ${actionSummary(finding)}. Review the preflight summary before executing.`;
-
-      setConfirmation({
-        finding,
-        actionType,
-        targetType,
-        message,
-        loading: true,
-        error: null,
-        preflight: null,
-        typedResourceId: "",
-      });
-
-      try {
-        const token = await user.getIdToken();
-        const payload: Record<string, unknown> = {
-          resource_id: finding.id,
-          region,
-          action_type: actionType,
-        };
-        if (targetType) {
-          payload.target_type = targetType;
-        } else if (actionType === "scale_instance") {
-          payload.target_type = finding.metrics?.suggested_type || "t3.micro";
-        }
-        if (conn?.roleArn) {
-          payload.role_arn = conn.roleArn;
-        } else if (devKeys) {
-          payload.aws_access_key = devKeys.accessKey;
-          payload.aws_secret_key = devKeys.secretKey;
-        }
-
-        const res = await fetch(api.endpoints.executeConfirm, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify(payload),
-        });
-        if (!res.ok) {
-          const errMsg = await extractErrorMessage(res, "Could not prepare remediation preflight.");
-          setConfirmation((prev) =>
-            prev ? { ...prev, loading: false, error: errMsg } : prev,
-          );
-          return;
-        }
-        const data = (await res.json()) as ExecuteConfirmation;
-        setConfirmation((prev) =>
-          prev ? { ...prev, loading: false, preflight: data } : prev,
-        );
-      } catch {
-        setConfirmation((prev) =>
-          prev ? { ...prev, loading: false, error: networkErrorMessage() } : prev,
-        );
-      }
-    },
-    [user],
-  );
-
   const handleCreateGithubPr = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user || !selectedFinding) return;
+    if (!user) return;
 
     if (!prRepo.trim() || !prFilePath.trim() || !prToken.trim()) {
       setPrError("Repository, file path, and GitHub token are required.");
@@ -495,8 +572,8 @@ export default function FindingsPanel({
     try {
       const token = await user.getIdToken();
       const terraformDiff =
-        selectedFinding.terraform_diff?.trim() ||
-        (await import("@/app/components/CodeDrawer")).generateTerraformFallback(selectedFinding);
+        finding.terraform_diff?.trim() ||
+        (await import("@/app/components/CodeDrawer")).generateTerraformFallback(finding);
       const res = await fetch(api.endpoints.githubPr, {
         method: "POST",
         headers: {
@@ -508,7 +585,7 @@ export default function FindingsPanel({
           base_branch: prBaseBranch.trim() || "main",
           file_path: prFilePath.trim(),
           terraform_diff: terraformDiff,
-          title: prTitle.trim() || `chore(tuff): remediate ${selectedFinding.id}`,
+          title: prTitle.trim() || `chore(tuff): remediate ${finding.id}`,
           github_token: prToken.trim(),
         }),
       });
@@ -529,6 +606,136 @@ export default function FindingsPanel({
       setSubmittingPr(false);
     }
   };
+
+  return (
+    <form onSubmit={handleCreateGithubPr} className={styles.prDrawerCard}>
+      <p className={styles.prDrawerHint}>
+        Tuff opens a Pull Request adding a safe proposal file at{" "}
+        <code>.tuff/remediations/*.md</code> — it never mutates or corrupts your{" "}
+        <code>.tf</code> source files directly. Your GitHub token is used only for this
+        request, cleared immediately, and never stored.
+      </p>
+
+      {prError && (
+        <p role="alert" className={styles.awsError}>
+          {prError}
+        </p>
+      )}
+      {prSuccessMsg && (
+        <p role="status" className={styles.awsSuccess}>
+          ✓ {prSuccessMsg}{" "}
+          {prSuccessUrl && (
+            <a
+              href={prSuccessUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={styles.prSuccessLink}
+            >
+              View PR ↗
+            </a>
+          )}
+        </p>
+      )}
+
+      <div className={styles.prFormGrid}>
+        <div className={styles.formGroup}>
+          <label htmlFor="pr-repo">Repository (owner/repo)</label>
+          <input
+            id="pr-repo"
+            type="text"
+            placeholder="acme/infrastructure"
+            value={prRepo}
+            onChange={(e) => setPrRepo(e.target.value)}
+            required
+            className={styles.formInput}
+          />
+        </div>
+        <div className={styles.formGroup}>
+          <label htmlFor="pr-base-branch">Base Branch</label>
+          <input
+            id="pr-base-branch"
+            type="text"
+            placeholder="main"
+            value={prBaseBranch}
+            onChange={(e) => setPrBaseBranch(e.target.value)}
+            required
+            className={styles.formInput}
+          />
+        </div>
+        <div className={styles.formGroup}>
+          <label htmlFor="pr-file-path">Terraform File Path</label>
+          <input
+            id="pr-file-path"
+            type="text"
+            placeholder="infra/main.tf"
+            value={prFilePath}
+            onChange={(e) => setPrFilePath(e.target.value)}
+            required
+            className={styles.formInput}
+          />
+        </div>
+        <div className={styles.formGroup}>
+          <label htmlFor="pr-title">PR Title</label>
+          <input
+            id="pr-title"
+            type="text"
+            value={prTitle}
+            onChange={(e) => setPrTitle(e.target.value)}
+            required
+            className={styles.formInput}
+          />
+        </div>
+        <div className={styles.formGroup}>
+          <label htmlFor="pr-github-token">GitHub Personal Access Token</label>
+          <input
+            id="pr-github-token"
+            type="password"
+            autoComplete="off"
+            placeholder="ghp_..."
+            value={prToken}
+            onChange={(e) => setPrToken(e.target.value)}
+            required
+            className={styles.formInput}
+          />
+        </div>
+      </div>
+
+      <button
+        type="submit"
+        disabled={submittingPr}
+        className={styles.awsPolicyBtn}
+      >
+        {submittingPr ? "Creating Pull Request…" : "Submit Fix Pull Request"}
+      </button>
+    </form>
+  );
+});
+
+export interface CloudTrailIamModalProps {
+  user: AuthUser;
+  onClose: () => void;
+}
+
+export const CloudTrailIamModal = memo(function CloudTrailIamModal({
+  user,
+  onClose,
+}: CloudTrailIamModalProps) {
+  const { announce } = useLiveAnnouncer();
+  const [iamPrincipal, setIamPrincipal] = useState("");
+  const [iamLookbackDays, setIamLookbackDays] = useState(30);
+  const [generatingIam, setGeneratingIam] = useState(false);
+  const [iamError, setIamError] = useState<string | null>(null);
+  const [iamResult, setIamResult] = useState<LeastPrivilegeResult | null>(null);
+  const [iamCopied, setIamCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleGenerateLeastPrivilege = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -594,11 +801,374 @@ export default function FindingsPanel({
       await navigator.clipboard.writeText(JSON.stringify(iamResult.policy, null, 2));
       setIamCopied(true);
       announce("IAM policy JSON copied to clipboard");
-      setTimeout(() => setIamCopied(false), 2000);
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = setTimeout(() => setIamCopied(false), 2000);
     } catch {
       setIamError("Clipboard permission denied.");
     }
   };
+
+  return (
+    <AccessibleDialog
+      isOpen
+      onClose={onClose}
+      ariaLabelledBy="iam-modal-title"
+      backdropClassName={styles.confirmOverlay}
+      dialogClassName={styles.iamModalDialog}
+    >
+        <div className={styles.iamModalHeader}>
+          <div>
+            <h3 id="iam-modal-title" className={styles.iamModalTitle}>
+              CloudTrail Least-Privilege IAM Generator
+            </h3>
+            <p className={styles.iamModalSubtitle}>
+              Synthesize a scoped IAM policy from observed CloudTrail API events and
+              validate it with AWS IAM Access Analyzer.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close CloudTrail IAM modal"
+            className={styles.closeBtn}
+          >
+            ✕
+          </button>
+        </div>
+
+        <form onSubmit={handleGenerateLeastPrivilege} className={styles.iamForm}>
+          <div className={styles.formGroup}>
+            <label htmlFor="iam-principal-name">IAM Principal Name</label>
+            <input
+              id="iam-principal-name"
+              type="text"
+              placeholder="e.g. tuff-scanner or deploy-bot"
+              value={iamPrincipal}
+              onChange={(e) => setIamPrincipal(e.target.value)}
+              required
+              className={styles.formInput}
+            />
+          </div>
+
+          <div className={styles.formGroup}>
+            <label htmlFor="iam-lookback-days">Lookback Days</label>
+            <input
+              id="iam-lookback-days"
+              type="number"
+              min={1}
+              max={90}
+              value={iamLookbackDays}
+              onChange={(e) => setIamLookbackDays(Number(e.target.value) || 30)}
+              className={styles.formInput}
+            />
+          </div>
+
+          <button
+            type="submit"
+            disabled={generatingIam}
+            className={styles.awsSubmitBtn}
+          >
+            {generatingIam ? "Analyzing CloudTrail…" : "Synthesize Policy"}
+          </button>
+        </form>
+
+        {iamError && (
+          <p role="alert" className={styles.awsError}>
+            {iamError}
+          </p>
+        )}
+
+        {iamResult && (
+          <div className={styles.iamResultWrap}>
+            <div className={styles.iamMetaRow}>
+              <span className={styles.badge}>
+                Events: {iamResult.events_analyzed}
+              </span>
+              <span className={styles.badge}>
+                Actions: {iamResult.actions_count}
+              </span>
+              <span className={styles.badge}>
+                Access Analyzer: {iamResult.validation_status}
+              </span>
+              <button
+                type="button"
+                onClick={handleCopyIamPolicy}
+                className={styles.copyChipBtn}
+              >
+                {iamCopied ? "Copied ✓" : "Copy Policy JSON"}
+              </button>
+            </div>
+
+            <pre className={styles.codePre}>
+              {JSON.stringify(iamResult.policy, null, 2)}
+            </pre>
+
+            {Array.isArray(iamResult.validation_findings) &&
+              iamResult.validation_findings.length > 0 && (
+                <div className={styles.iamValidationWrap}>
+                  <div className={styles.insightLabel}>
+                    Access Analyzer Findings ({iamResult.validation_findings.length})
+                  </div>
+                  <ul className={styles.iamValidationList}>
+                    {iamResult.validation_findings.map((vf, idx) => (
+                      <li key={`${vf.issueCode || "finding"}-${idx}`} className={styles.iamValidationItem}>
+                        <strong>{vf.findingType || "NOTICE"}</strong>
+                        {vf.issueCode ? ` (${vf.issueCode})` : ""}:{" "}
+                        {vf.findingDetails || "Review IAM policy statement."}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+          </div>
+        )}
+    </AccessibleDialog>
+  );
+});
+
+export default function FindingsPanel({
+  findings,
+  dismissed,
+  approved,
+  selectedFinding,
+  activeTab,
+  onSelectFinding,
+  onApprove,
+  onDismiss,
+  setActiveTab,
+  onScanAgain,
+  onUpgradeClick,
+  driftSummary,
+  entitlements,
+  defaultAccountAlias,
+  dryRunArtifacts,
+  activeJobs,
+  defaultActionForFinding,
+  onDriftItemSnoozed,
+}: FindingsPanelProps) {
+  const { user } = useAuth();
+  const { announce } = useLiveAnnouncer();
+  const filterTabsId = useId();
+  const findingsPanelId = `${filterTabsId}-panel`;
+  const [regionFilter, setRegionFilter] = useState<string>("all");
+
+  // Feature entitlement gates (stay unlocked while entitlements are still loading)
+  const canUseCloudTrailIam = entitlements?.cloudtrail_iam !== false;
+  const canUseGithubPr = entitlements?.github_pr !== false;
+  const canExportAudit = entitlements?.audit_reports !== false;
+  const canRunDestructive = entitlements?.destructive_remediation !== false;
+
+  const [confirmation, setConfirmation] = useState<ConfirmationState | null>(null);
+  const [humanizedText, setHumanizedText] = useState<string | null>(null);
+  const [isHumanizing, setIsHumanizing] = useState(false);
+  const [toolbarError, setToolbarError] = useState<string | null>(null);
+  const [showReportModal, setShowReportModal] = useState(false);
+  const [showDriftDrawer, setShowDriftDrawer] = useState(false);
+  const [showPrDrawer, setShowPrDrawer] = useState(false);
+  const [showIamModal, setShowIamModal] = useState(false);
+
+  const findingsListRef = useRef<HTMLDivElement | null>(null);
+  const detailPanelRef = useRef<HTMLDivElement | null>(null);
+
+  // Announce remediation execution state transitions (activeJobs and approved sets).
+  const hasMountedExecutionRef = useRef(false);
+  const prevJobStatusesRef = useRef<Record<string, string>>({});
+  const prevApprovedRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const nextJobStatuses: Record<string, string> = {};
+    if (activeJobs) {
+      for (const [uid, job] of Object.entries(activeJobs)) {
+        nextJobStatuses[uid] = job.status;
+      }
+    }
+
+    if (!hasMountedExecutionRef.current) {
+      hasMountedExecutionRef.current = true;
+      prevJobStatusesRef.current = nextJobStatuses;
+      prevApprovedRef.current = new Set(approved);
+      return;
+    }
+
+    const findResourceLabel = (uid: string) =>
+      findings.find((item) => item.uid === uid)?.id ?? uid;
+
+    const announcements: string[] = [];
+
+    for (const [uid, status] of Object.entries(nextJobStatuses)) {
+      if (prevJobStatusesRef.current[uid] !== status) {
+        announcements.push(`Remediation for ${findResourceLabel(uid)} is ${status}.`);
+      }
+    }
+
+    for (const uid of approved) {
+      if (!prevApprovedRef.current.has(uid) && !nextJobStatuses[uid]) {
+        announcements.push(`Executing remediation for ${findResourceLabel(uid)}.`);
+      }
+    }
+
+    prevJobStatusesRef.current = nextJobStatuses;
+    prevApprovedRef.current = new Set(approved);
+
+    if (announcements.length > 0) {
+      announce(announcements[announcements.length - 1]);
+    }
+  }, [activeJobs, approved, findings, announce]);
+
+  const onDismissRef = useRef(onDismiss);
+  useEffect(() => {
+    onDismissRef.current = onDismiss;
+  }, [onDismiss]);
+
+  const handleDismiss = useCallback((uid: string, finding: Finding) => {
+    onDismissRef.current(uid, finding);
+  }, []);
+
+  const handleSelectFinding = useCallback(
+    (finding: Finding | null) => {
+      setHumanizedText(null);
+      setShowPrDrawer(false);
+      onSelectFinding(finding);
+    },
+    [onSelectFinding],
+  );
+
+  useFocusTrap({
+    isOpen: Boolean(selectedFinding),
+    containerRef: detailPanelRef,
+    onEscape: () => handleSelectFinding(null),
+    fallbackFocusRef: findingsListRef,
+  });
+
+  const handleCloseConfirmation = useCallback(() => {
+    setConfirmation(null);
+  }, []);
+
+  const handleConfirmRemediation = useCallback(
+    (
+      uid: string,
+      actionType: string,
+      targetType: string | undefined,
+      confirmationToken: string,
+      confirmResourceId?: string,
+    ) => {
+      onApprove(uid, actionType, targetType, false, confirmationToken, confirmResourceId);
+      setConfirmation(null);
+    },
+    [onApprove],
+  );
+
+  const handleCloseIamModal = useCallback(() => {
+    setShowIamModal(false);
+  }, []);
+
+  const handleHumanize = async () => {
+    if (!selectedFinding || !user) return;
+    setIsHumanizing(true);
+    announce("Generating plain-English summary.");
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch(api.endpoints.humanize, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          explanation: selectedFinding.explanation || "",
+          business_impact: selectedFinding.business_impact || "",
+          recommended_action: selectedFinding.recommended_action || "",
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setHumanizedText(data.humanized_text);
+        announce("Plain-English summary ready.");
+      } else {
+        setHumanizedText(await extractErrorMessage(res, "Could not generate a plain-English summary."));
+        announce("Could not generate plain-English summary.");
+      }
+    } catch {
+      setHumanizedText(networkErrorMessage());
+      announce("Could not generate plain-English summary.");
+    } finally {
+      setIsHumanizing(false);
+    }
+  };
+
+  const requestConfirmationPreflight = useCallback(
+    async (finding: Finding, actionType: string, targetType?: string) => {
+      if (!user) {
+        setToolbarError("Your session expired. Please sign in again.");
+        return;
+      }
+      const conn = loadAwsConnection(user.uid);
+      const devKeys = getDevSessionKeys();
+      const region =
+        finding.region && finding.region !== "global"
+          ? finding.region
+          : conn?.region || devKeys?.region || getPreferredRegion();
+
+      const message =
+        actionType === "delete_instance"
+          ? `Terminate instance ${finding.id}? This is irreversible and all data on its instance store will be lost.`
+          : `Tuff will ${actionSummary(finding)}. Review the preflight summary before executing.`;
+
+      setConfirmation({
+        finding,
+        actionType,
+        targetType,
+        message,
+        loading: true,
+        error: null,
+        preflight: null,
+      });
+
+      try {
+        const token = await user.getIdToken();
+        const payload: Record<string, unknown> = {
+          resource_id: finding.id,
+          region,
+          action_type: actionType,
+        };
+        if (targetType) {
+          payload.target_type = targetType;
+        } else if (actionType === "scale_instance") {
+          payload.target_type = finding.metrics?.suggested_type || "t3.micro";
+        }
+        if (conn?.roleArn) {
+          payload.role_arn = conn.roleArn;
+        } else if (devKeys) {
+          payload.aws_access_key = devKeys.accessKey;
+          payload.aws_secret_key = devKeys.secretKey;
+        }
+
+        const res = await fetch(api.endpoints.executeConfirm, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+          const errMsg = await extractErrorMessage(res, "Could not prepare remediation preflight.");
+          setConfirmation((prev) =>
+            prev ? { ...prev, loading: false, error: errMsg } : prev,
+          );
+          return;
+        }
+        const data = (await res.json()) as ExecuteConfirmation;
+        setConfirmation((prev) =>
+          prev ? { ...prev, loading: false, preflight: data } : prev,
+        );
+      } catch {
+        setConfirmation((prev) =>
+          prev ? { ...prev, loading: false, error: networkErrorMessage() } : prev,
+        );
+      }
+    },
+    [user],
+  );
 
   const [localFilterOverride, setLocalFilterOverride] = useState<{
     tab: DashboardTab;
@@ -632,33 +1202,110 @@ export default function FindingsPanel({
     [findings],
   );
 
-  const costCount = visibleFindings.filter(isCostFinding).length;
-  const securityCount = visibleFindings.filter(isSecurityFinding).length;
-  const allCount = visibleFindings.length;
+  const { costCount, securityCount, allCount } = useMemo(
+    () => computeFindingCounts(visibleFindings),
+    [visibleFindings],
+  );
 
-  const requestApproval = (finding: Finding, actionType?: string, targetType?: string) => {
-    if (!isActionable(finding) && !actionType) {
-      return;
-    }
-    const resolvedAction =
-      actionType || (defaultActionForFinding ? defaultActionForFinding(finding) : inferActionType(finding));
-    const destructiveAction =
-      resolvedAction === "delete_instance" ||
-      resolvedAction === "delete_volume" ||
-      resolvedAction === "delete_vpc" ||
-      resolvedAction === "delete_rds" ||
-      resolvedAction === "delete_nat_gateway" ||
-      resolvedAction === "release_eip" ||
-      isDestructive(finding);
+  const requestApproval = useCallback(
+    (finding: Finding, actionType?: string, targetType?: string) => {
+      if (!isActionable(finding) && !actionType) {
+        return;
+      }
+      const resolvedAction =
+        actionType || (defaultActionForFinding ? defaultActionForFinding(finding) : inferActionType(finding));
+      const destructiveAction =
+        resolvedAction === "delete_instance" ||
+        resolvedAction === "delete_volume" ||
+        resolvedAction === "delete_vpc" ||
+        resolvedAction === "delete_rds" ||
+        resolvedAction === "delete_nat_gateway" ||
+        resolvedAction === "release_eip" ||
+        isDestructive(finding);
 
-    if (destructiveAction && !canRunDestructive) {
-      setToolbarError("Destructive remediations require a Startup or Agency plan.");
-      onUpgradeClick?.();
-      return;
-    }
+      if (destructiveAction && !canRunDestructive) {
+        setToolbarError("Destructive remediations require a Startup or Agency plan.");
+        onUpgradeClick?.();
+        return;
+      }
 
-    void requestConfirmationPreflight(finding, resolvedAction, targetType);
-  };
+      void requestConfirmationPreflight(finding, resolvedAction, targetType);
+    },
+    [defaultActionForFinding, canRunDestructive, onUpgradeClick, requestConfirmationPreflight],
+  );
+
+  const selectedFindingUid = selectedFinding?.uid ?? null;
+
+  const tableColumns = useMemo<DataTableColumn<Finding>[]>(
+    () => [
+      {
+        id: "resource-id",
+        header: "Resource ID",
+        isRowHeader: true,
+        renderCell: (f) => (
+          <FindingIdCell
+            finding={f}
+            isSelected={selectedFindingUid === f.uid}
+            onSelect={handleSelectFinding}
+          />
+        ),
+      },
+      {
+        id: "type",
+        header: "Type",
+        renderCell: (f) => <span className={styles.badge}>{f.type}</span>,
+      },
+      {
+        id: "region",
+        header: "Region",
+        className: styles.findingRegion,
+        renderCell: (f) => f.region,
+      },
+      {
+        id: "cost",
+        header: "Cost",
+        className: styles.findingCost,
+        renderCell: (f) => f.cur,
+      },
+      {
+        id: "savings",
+        header: "Savings",
+        className: styles.findingSave,
+        renderCell: (f) => f.save,
+      },
+      {
+        id: "cpu",
+        header: "CPU",
+        className: styles.findingCpu,
+        renderCell: (f) => f.cpu,
+      },
+      {
+        id: "action",
+        header: "Action",
+        align: "right",
+        onCellClick: (e) => e.stopPropagation(),
+        renderCell: (f) => (
+          <FindingActionCell
+            finding={f}
+            activeJob={activeJobs?.[f.uid]}
+            isApproved={approved.has(f.uid)}
+            canRunDestructive={canRunDestructive}
+            onRequestApproval={requestApproval}
+            onDismiss={handleDismiss}
+          />
+        ),
+      },
+    ],
+    [
+      selectedFindingUid,
+      handleSelectFinding,
+      activeJobs,
+      approved,
+      canRunDestructive,
+      requestApproval,
+      handleDismiss,
+    ],
+  );
 
   return (
     <div className={`${styles.largeCard} ${styles.findingsCard}`}>
@@ -688,7 +1335,6 @@ export default function FindingsPanel({
                   onUpgradeClick?.();
                   return;
                 }
-                setIamError(null);
                 setShowIamModal(true);
               }}
               className={styles.secondaryActionBtn}
@@ -797,170 +1443,47 @@ export default function FindingsPanel({
         ref={findingsListRef}
         tabIndex={-1}
       >
-      <DataTable
-        id="findings"
-        caption="Cloud findings queue"
-        rows={filteredFindings}
-        getRowKey={(f) => f.uid}
-        stickyHeader
-        onRowClick={(f) => handleSelectFinding(f)}
-        emptyState={
-          findings.length === 0 ? (
-            <div className={styles.emptyState}>
-              No scan results yet. Connect an AWS account and run a scan to see findings here.
-            </div>
-          ) : (
-            <div className={styles.emptyStateFiltered}>
-              Nothing matches the current filter.
-            </div>
-          )
-        }
-        classNames={{
-          region: `${styles.tableRegion} ${styles.findingsContainer}`,
-          table: `${styles.dataTable} ${styles.findingsTable}`,
-          thead: styles.tableHead,
-          th: styles.colLabel,
-          row: styles.findingRow,
-          cell: styles.tableCell,
-          rowHeader: styles.findingIdWrapper,
-        }}
-        columns={[
-          {
-            id: "resource-id",
-            header: "Resource ID",
-            isRowHeader: true,
-            renderCell: (f) => (
-              <div className={styles.findingIdCell}>
-                <button
-                  type="button"
-                  className={styles.findingIdBtn}
-                  onClick={() => handleSelectFinding(f)}
-                  aria-label={`Inspect ${f.type} on ${f.id}`}
-                  aria-expanded={selectedFinding?.uid === f.uid}
-                >
-                  {f.id}
-                </button>
-                <div className={styles.findingInst}>{f.inst}</div>
+        <DataTable
+          id="findings"
+          caption="Cloud findings queue"
+          rows={filteredFindings}
+          getRowKey={(f) => f.uid}
+          stickyHeader
+          virtualized={
+            filteredFindings.length > VIRTUALIZATION_THRESHOLD
+              ? {
+                  estimateSize: VIRTUAL_ROW_ESTIMATE_PX,
+                  overscan: VIRTUAL_ROW_OVERSCAN,
+                  maxHeight: 600,
+                  measureElement: true,
+                  scrollResetKey: `${regionFilter}:${effectiveTableFilter}`,
+                  gridTemplateColumns: FINDINGS_VIRTUAL_GRID_COLUMNS,
+                }
+              : false
+          }
+          onRowClick={(f) => handleSelectFinding(f)}
+          emptyState={
+            findings.length === 0 ? (
+              <div className={styles.emptyState}>
+                No scan results yet. Connect an AWS account and run a scan to see findings here.
               </div>
-            ),
-          },
-          {
-            id: "type",
-            header: "Type",
-            renderCell: (f) => <span className={styles.badge}>{f.type}</span>,
-          },
-          {
-            id: "region",
-            header: "Region",
-            className: styles.findingRegion,
-            renderCell: (f) => f.region,
-          },
-          {
-            id: "cost",
-            header: "Cost",
-            className: styles.findingCost,
-            renderCell: (f) => f.cur,
-          },
-          {
-            id: "savings",
-            header: "Savings",
-            className: styles.findingSave,
-            renderCell: (f) => f.save,
-          },
-          {
-            id: "cpu",
-            header: "CPU",
-            className: styles.findingCpu,
-            renderCell: (f) => f.cpu,
-          },
-          {
-            id: "action",
-            header: "Action",
-            align: "right",
-            onCellClick: (e) => e.stopPropagation(),
-            renderCell: (f) => (
-              <div className={styles.actionButtons}>
-                {activeJobs?.[f.uid] ? (
-                  <span className={styles.executingStatus}>
-                    ⚙ {activeJobs[f.uid].status.toUpperCase()}…
-                  </span>
-                ) : approved.has(f.uid) ? (
-                  <span className={styles.executingStatus}>⚙ EXECUTING...</span>
-                ) : (
-                  <>
-                    {isActionable(f) ? (
-                      <button
-                        type="button"
-                        className={styles.approveBtn}
-                        onClick={() => requestApproval(f)}
-                        title={
-                          isDestructive(f) && !canRunDestructive
-                            ? "Requires Startup or Agency plan"
-                            : `Tuff will ${actionSummary(f)}`
-                        }
-                      >
-                        {approveButtonLabel(f)}
-                        {isDestructive(f) && !canRunDestructive ? " (Startup+)" : ""}
-                      </button>
-                    ) : (
-                      <span
-                        title={
-                          isSnapshotFinding(f)
-                            ? "Manual review only — verify AMI/backup dependencies before deleting snapshots"
-                            : blockerLines(f).length
-                              ? `Blocked: ${blockerLines(f).join(", ")}`
-                              : "Informational only — Tuff will not change this resource"
-                        }
-                        className={styles.statusLabel}
-                      >
-                        {isSnapshotFinding(f)
-                          ? "Manual review"
-                          : f.metrics?.is_default || f.remediation_mode === "informational"
-                            ? "Info only"
-                            : "Blocked"}
-                      </span>
-                    )}
-                    {isActionable(f) && f.type.includes("EC2") && (
-                      <select
-                        aria-label={`Choose another action for ${f.id}`}
-                        className={styles.moreActionsSelect}
-                        defaultValue=""
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          e.target.value = "";
-                          if (!val) return;
-                          if (val === "delete") {
-                            requestApproval(f, "delete_instance");
-                          } else {
-                            requestApproval(f, "scale_instance", val);
-                          }
-                        }}
-                      >
-                        <option value="">More actions…</option>
-                        <option value="t3.nano">Resize to t3.nano</option>
-                        <option value="t3.micro">Resize to t3.micro</option>
-                        <option value="t3.small">Resize to t3.small</option>
-                        <option value="t3.medium">Resize to t3.medium</option>
-                        <option value="t3.large">Resize to t3.large</option>
-                        <option value="delete">Terminate instance</option>
-                      </select>
-                    )}
-                    <button
-                      type="button"
-                      className={styles.dismissBtn}
-                      onClick={() => onDismiss(f.uid, f)}
-                      aria-label={`Dismiss finding for ${f.id}`}
-                      title="Dismiss this finding"
-                    >
-                      ✕
-                    </button>
-                  </>
-                )}
+            ) : (
+              <div className={styles.emptyStateFiltered}>
+                Nothing matches the current filter.
               </div>
-            ),
-          },
-        ]}
-      />
+            )
+          }
+          classNames={{
+            region: `${styles.tableRegion} ${styles.findingsContainer}`,
+            table: `${styles.dataTable} ${styles.findingsTable}`,
+            thead: styles.tableHead,
+            th: styles.colLabel,
+            row: styles.findingRow,
+            cell: styles.tableCell,
+            rowHeader: styles.findingIdWrapper,
+          }}
+          columns={tableColumns}
+        />
       </div>
 
       {selectedFinding && (
@@ -1146,10 +1669,7 @@ export default function FindingsPanel({
                     onUpgradeClick?.();
                     return;
                   }
-                  setShowPrDrawer((prev) => {
-                    if (prev) setPrToken("");
-                    return !prev;
-                  });
+                  setShowPrDrawer((prev) => !prev);
                 }}
                 aria-expanded={showPrDrawer}
                 className={styles.prDrawerToggle}
@@ -1159,106 +1679,11 @@ export default function FindingsPanel({
               </button>
 
               {showPrDrawer && canUseGithubPr && (
-                <form onSubmit={handleCreateGithubPr} className={styles.prDrawerCard}>
-                  <p className={styles.prDrawerHint}>
-                    Tuff opens a Pull Request adding a safe proposal file at{" "}
-                    <code>.tuff/remediations/*.md</code> — it never mutates or corrupts your{" "}
-                    <code>.tf</code> source files directly. Your GitHub token is used only for this
-                    request, cleared immediately, and never stored.
-                  </p>
-
-                  {prError && (
-                    <p role="alert" className={styles.awsError}>
-                      {prError}
-                    </p>
-                  )}
-                  {prSuccessMsg && (
-                    <p role="status" className={styles.awsSuccess}>
-                      ✓ {prSuccessMsg}{" "}
-                      {prSuccessUrl && (
-                        <a
-                          href={prSuccessUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className={styles.prSuccessLink}
-                        >
-                          View PR ↗
-                        </a>
-                      )}
-                    </p>
-                  )}
-
-                  <div className={styles.prFormGrid}>
-                    <div className={styles.formGroup}>
-                      <label htmlFor="pr-repo">Repository (owner/repo)</label>
-                      <input
-                        id="pr-repo"
-                        type="text"
-                        placeholder="acme/infrastructure"
-                        value={prRepo}
-                        onChange={(e) => setPrRepo(e.target.value)}
-                        required
-                        className={styles.formInput}
-                      />
-                    </div>
-                    <div className={styles.formGroup}>
-                      <label htmlFor="pr-base-branch">Base Branch</label>
-                      <input
-                        id="pr-base-branch"
-                        type="text"
-                        placeholder="main"
-                        value={prBaseBranch}
-                        onChange={(e) => setPrBaseBranch(e.target.value)}
-                        required
-                        className={styles.formInput}
-                      />
-                    </div>
-                    <div className={styles.formGroup}>
-                      <label htmlFor="pr-file-path">Terraform File Path</label>
-                      <input
-                        id="pr-file-path"
-                        type="text"
-                        placeholder="infra/main.tf"
-                        value={prFilePath}
-                        onChange={(e) => setPrFilePath(e.target.value)}
-                        required
-                        className={styles.formInput}
-                      />
-                    </div>
-                    <div className={styles.formGroup}>
-                      <label htmlFor="pr-title">PR Title</label>
-                      <input
-                        id="pr-title"
-                        type="text"
-                        value={prTitle}
-                        onChange={(e) => setPrTitle(e.target.value)}
-                        required
-                        className={styles.formInput}
-                      />
-                    </div>
-                    <div className={styles.formGroup}>
-                      <label htmlFor="pr-github-token">GitHub Personal Access Token</label>
-                      <input
-                        id="pr-github-token"
-                        type="password"
-                        autoComplete="off"
-                        placeholder="ghp_..."
-                        value={prToken}
-                        onChange={(e) => setPrToken(e.target.value)}
-                        required
-                        className={styles.formInput}
-                      />
-                    </div>
-                  </div>
-
-                  <button
-                    type="submit"
-                    disabled={submittingPr}
-                    className={styles.awsPolicyBtn}
-                  >
-                    {submittingPr ? "Creating Pull Request…" : "Submit Fix Pull Request"}
-                  </button>
-                </form>
+                <GithubPrDrawer
+                  key={selectedFinding.uid}
+                  finding={selectedFinding}
+                  user={user}
+                />
               )}
             </div>
 
@@ -1336,123 +1761,14 @@ export default function FindingsPanel({
         </div>
       )}
 
-      {confirmation && (() => {
-        const preflight = confirmation.preflight;
-        const requiresTypedId = Boolean(preflight?.is_destructive);
-        const matchesTypedId =
-          !requiresTypedId ||
-          confirmation.typedResourceId.trim() === confirmation.finding.id;
-        const canProceed =
-          !confirmation.loading &&
-          !confirmation.error &&
-          Boolean(preflight?.confirmation_token) &&
-          matchesTypedId;
-
-        return (
-          <AccessibleDialog
-            isOpen
-            onClose={() => setConfirmation(null)}
-            ariaLabelledBy="confirm-title"
-            backdropClassName={styles.confirmOverlay}
-            dialogClassName={styles.confirmDialog}
-          >
-              <h3 id="confirm-title" className={styles.confirmTitle}>
-                {requiresTypedId ? "Confirm Destructive Action" : "Confirm Remediation"}
-              </h3>
-              <p className={styles.confirmMessage}>{confirmation.message}</p>
-
-              {confirmation.loading && (
-                <p role="status" className={styles.statMuted}>
-                  Running read-only preflight check…
-                </p>
-              )}
-
-              {confirmation.error && (
-                <p role="alert" className={styles.awsError}>
-                  {confirmation.error}
-                </p>
-              )}
-
-              {preflight && (
-                <div style={{ display: "flex", flexDirection: "column", gap: "0.65rem", marginBottom: "1rem" }}>
-                  <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
-                    <span className={styles.badge}>
-                      {preflight.is_destructive ? "Destructive" : "Reversible"}
-                    </span>
-                    <span className={styles.badge}>
-                      {preflight.snapshot_available ? "Snapshot available" : "No automatic snapshot"}
-                    </span>
-                  </div>
-
-                  {preflight.warning && (
-                    <div className={`${styles.insightBox} ${styles.insightBoxDanger}`} style={{ margin: 0 }}>
-                      <div className={`${styles.insightLabel} ${styles.insightLabelDanger}`}>Warning</div>
-                      <p className={styles.insightText}>{preflight.warning}</p>
-                    </div>
-                  )}
-
-                  {preflight.rollback_note && (
-                    <div className={styles.insightBox} style={{ margin: 0 }}>
-                      <div className={styles.insightLabel}>Rollback Note</div>
-                      <p className={styles.insightText}>{preflight.rollback_note}</p>
-                    </div>
-                  )}
-
-                  {requiresTypedId && (
-                    <div className={styles.formGroup}>
-                      <label htmlFor="confirm-resource-id-input">
-                        Type <code>{confirmation.finding.id}</code> to confirm
-                      </label>
-                      <input
-                        id="confirm-resource-id-input"
-                        type="text"
-                        autoComplete="off"
-                        spellCheck={false}
-                        value={confirmation.typedResourceId}
-                        onChange={(e) =>
-                          setConfirmation((prev) =>
-                            prev ? { ...prev, typedResourceId: e.target.value } : prev,
-                          )
-                        }
-                        placeholder={confirmation.finding.id}
-                        className={styles.formInput}
-                      />
-                    </div>
-                  )}
-                </div>
-              )}
-
-              <div className={styles.confirmActions}>
-                <button
-                  type="button"
-                  onClick={() => setConfirmation(null)}
-                  className={styles.confirmCancelBtn}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  disabled={!canProceed}
-                  onClick={() => {
-                    if (!preflight?.confirmation_token) return;
-                    onApprove(
-                      confirmation.finding.uid,
-                      confirmation.actionType,
-                      confirmation.targetType,
-                      false,
-                      preflight.confirmation_token,
-                      requiresTypedId ? confirmation.typedResourceId.trim() : undefined,
-                    );
-                    setConfirmation(null);
-                  }}
-                  className={styles.confirmProceedBtn}
-                >
-                  {requiresTypedId ? "Confirm & Execute" : "Yes, continue"}
-                </button>
-              </div>
-          </AccessibleDialog>
-        );
-      })()}
+      {confirmation && (
+        <ConfirmationModal
+          key={`${confirmation.finding.uid}:${confirmation.actionType}:${confirmation.targetType ?? ""}`}
+          confirmation={confirmation}
+          onClose={handleCloseConfirmation}
+          onConfirm={handleConfirmRemediation}
+        />
+      )}
 
       {showReportModal && (
         <ReportBuilderModal
@@ -1476,120 +1792,9 @@ export default function FindingsPanel({
         />
       )}
 
-      <AccessibleDialog
-        isOpen={showIamModal}
-        onClose={() => setShowIamModal(false)}
-        ariaLabelledBy="iam-modal-title"
-        backdropClassName={styles.confirmOverlay}
-        dialogClassName={styles.iamModalDialog}
-      >
-            <div className={styles.iamModalHeader}>
-              <div>
-                <h3 id="iam-modal-title" className={styles.iamModalTitle}>
-                  CloudTrail Least-Privilege IAM Generator
-                </h3>
-                <p className={styles.iamModalSubtitle}>
-                  Synthesize a scoped IAM policy from observed CloudTrail API events and
-                  validate it with AWS IAM Access Analyzer.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowIamModal(false)}
-                aria-label="Close CloudTrail IAM modal"
-                className={styles.closeBtn}
-              >
-                ✕
-              </button>
-            </div>
-
-            <form onSubmit={handleGenerateLeastPrivilege} className={styles.iamForm}>
-              <div className={styles.formGroup}>
-                <label htmlFor="iam-principal-name">IAM Principal Name</label>
-                <input
-                  id="iam-principal-name"
-                  type="text"
-                  placeholder="e.g. tuff-scanner or deploy-bot"
-                  value={iamPrincipal}
-                  onChange={(e) => setIamPrincipal(e.target.value)}
-                  required
-                  className={styles.formInput}
-                />
-              </div>
-
-              <div className={styles.formGroup}>
-                <label htmlFor="iam-lookback-days">Lookback Days</label>
-                <input
-                  id="iam-lookback-days"
-                  type="number"
-                  min={1}
-                  max={90}
-                  value={iamLookbackDays}
-                  onChange={(e) => setIamLookbackDays(Number(e.target.value) || 30)}
-                  className={styles.formInput}
-                />
-              </div>
-
-              <button
-                type="submit"
-                disabled={generatingIam}
-                className={styles.awsSubmitBtn}
-              >
-                {generatingIam ? "Analyzing CloudTrail…" : "Synthesize Policy"}
-              </button>
-            </form>
-
-            {iamError && (
-              <p role="alert" className={styles.awsError}>
-                {iamError}
-              </p>
-            )}
-
-            {iamResult && (
-              <div className={styles.iamResultWrap}>
-                <div className={styles.iamMetaRow}>
-                  <span className={styles.badge}>
-                    Events: {iamResult.events_analyzed}
-                  </span>
-                  <span className={styles.badge}>
-                    Actions: {iamResult.actions_count}
-                  </span>
-                  <span className={styles.badge}>
-                    Access Analyzer: {iamResult.validation_status}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleCopyIamPolicy}
-                    className={styles.copyChipBtn}
-                  >
-                    {iamCopied ? "Copied ✓" : "Copy Policy JSON"}
-                  </button>
-                </div>
-
-                <pre className={styles.codePre}>
-                  {JSON.stringify(iamResult.policy, null, 2)}
-                </pre>
-
-                {Array.isArray(iamResult.validation_findings) &&
-                  iamResult.validation_findings.length > 0 && (
-                    <div className={styles.iamValidationWrap}>
-                      <div className={styles.insightLabel}>
-                        Access Analyzer Findings ({iamResult.validation_findings.length})
-                      </div>
-                      <ul className={styles.iamValidationList}>
-                        {iamResult.validation_findings.map((vf, idx) => (
-                          <li key={`${vf.issueCode || "finding"}-${idx}`} className={styles.iamValidationItem}>
-                            <strong>{vf.findingType || "NOTICE"}</strong>
-                            {vf.issueCode ? ` (${vf.issueCode})` : ""}:{" "}
-                            {vf.findingDetails || "Review IAM policy statement."}
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
-              </div>
-            )}
-      </AccessibleDialog>
+      {showIamModal && (
+        <CloudTrailIamModal user={user} onClose={handleCloseIamModal} />
+      )}
     </div>
   );
 }
