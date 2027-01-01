@@ -9,7 +9,6 @@ MCP-compliant AI clients over stdio or authenticated streamable-http.
 import argparse
 import asyncio
 from contextvars import ContextVar
-from datetime import datetime, timezone
 import json
 import logging
 import os
@@ -44,6 +43,7 @@ from db import (
     SessionLocal,
     UserSubscription,
     bind_rls_user,
+    utcnow,
 )
 from redaction import redact_secrets_in_text
 import security
@@ -96,10 +96,6 @@ _SUPPORTED_REMEDIATION_ACTIONS = frozenset({
 
 class _ClientSafeError(ValueError):
     """Validation or precondition error whose redacted message is safe to return."""
-
-
-def _utcnow_naive() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 def _is_http_mode() -> bool:
@@ -245,9 +241,9 @@ def _reserve_ai_quota(
     Returns ``(reserved_count, month)``. ``reserved_count == 0`` means quota is exhausted.
     """
     if count <= 0:
-        return 0, _utcnow_naive().strftime("%Y-%m")
+        return 0, utcnow().strftime("%Y-%m")
 
-    month = _utcnow_naive().strftime("%Y-%m")
+    month = utcnow().strftime("%Y-%m")
     db = SessionLocal()
     try:
         bind_rls_user(db, tenant_id)
@@ -669,7 +665,7 @@ def _execute_remediation(
                 f"RDS instance {resource_id} has deletion protection enabled."
             )
         safe_prefix = re.sub(r"[^A-Za-z0-9-]", "-", resource_id)[:30].strip("-") or "db"
-        snapshot_id = f"tuff-final-{safe_prefix}-{_utcnow_naive().strftime('%Y%m%d%H%M%S')}"
+        snapshot_id = f"tuff-final-{safe_prefix}-{utcnow().strftime('%Y%m%d%H%M%S')}"
         engine.client("rds").delete_db_instance(
             DBInstanceIdentifier=resource_id,
             SkipFinalSnapshot=False,

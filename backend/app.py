@@ -81,6 +81,7 @@ from db import (
     UserSubscription,
     bind_rls_user,
     get_db,
+    get_session_dialect_name,
     init_db,
     redact_db_credentials,
     utcnow,
@@ -100,13 +101,18 @@ from scan_runner import (
     AiUnavailableError,
     AllRegionsFailedError,
     QuotaExhaustedError,
+    aws_error_code,
     entitlements_for,
     execute_scan,
     finding_uid,
+    format_utc as format_datetime,
+    is_fatal_aws_auth_error,
+    lock_subscription,
     monthly_ai_remaining,
     normalize_tier,
     refund_ai_quota,
     reserve_ai_quota,
+    scan_global_resources,
 )
 from security import (
     ENVIRONMENT,
@@ -230,22 +236,6 @@ SUPPORTED_ACTIONS = {
 }
 
 
-def format_datetime(dt: Optional[datetime]) -> Optional[str]:
-    """Serialise a stored UTC timestamp as an explicit UTC ISO-8601 string.
-
-    Timestamps are stored naive-UTC. Emitting them without a zone made
-    browsers parse them as local time, so every log entry appeared shifted by
-    the viewer's UTC offset.
-    """
-    if dt is None:
-        return None
-    if not isinstance(dt, datetime):
-        return str(dt)
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-
-
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     validate_startup_security()
@@ -353,39 +343,6 @@ def _is_placeholder_aws_account_id(value: str) -> bool:
     )
 
 
-def _aws_error_code(exc: Exception) -> str:
-    resp = getattr(exc, "response", None)
-    if isinstance(resp, dict):
-        err = resp.get("Error") or {}
-        if isinstance(err, dict):
-            return str(err.get("Code") or "").strip()
-    return ""
-
-
-def _is_fatal_aws_auth_error(exc: Exception) -> bool:
-    """True when retrying other AWS regions cannot succeed due to broken auth/role setup."""
-    from botocore.exceptions import NoCredentialsError, PartialCredentialsError
-
-    if isinstance(exc, (NoCredentialsError, PartialCredentialsError)):
-        return True
-    code = _aws_error_code(exc)
-    if code in {
-        "InvalidClientTokenId",
-        "SignatureDoesNotMatch",
-        "ExpiredToken",
-        "ExpiredTokenException",
-        "UnrecognizedClientException",
-        "AuthFailure",
-        "InvalidAccessKeyId",
-        "MissingAuthenticationToken",
-    }:
-        return True
-    # Only treat AccessDenied as fatal when it came from STS AssumeRole itself.
-    if code == "AccessDenied" and "assumerole" in str(exc).lower():
-        return True
-    return False
-
-
 def _humanize_aws_error(exc: Exception, action: str = "connect") -> str:
     """Map AWS / botocore failures to plain-English copy without leaking internals."""
     from botocore.exceptions import (
@@ -397,7 +354,7 @@ def _humanize_aws_error(exc: Exception, action: str = "connect") -> str:
         ReadTimeoutError,
     )
 
-    code = _aws_error_code(exc)
+    code = aws_error_code(exc)
     lowered = str(exc).lower()
 
     if isinstance(exc, (NoCredentialsError, PartialCredentialsError)) or "unable to locate credentials" in lowered:
@@ -828,16 +785,8 @@ def get_tenant_db(
     return db
 
 
-def _is_postgres(db: Session) -> bool:
-    try:
-        bind = db.get_bind()
-    except Exception:
-        bind = getattr(db, "bind", None)
-    return bool(bind is not None and bind.dialect.name == "postgresql")
-
-
 def _lookup_subscription_owner(db: Session, rzp_sub_id: str) -> Optional[str]:
-    if _is_postgres(db):
+    if get_session_dialect_name(db) == "postgresql":
         row = db.execute(
             text("SELECT lookup_subscription_owner(:sid)"), {"sid": rzp_sub_id}
         ).scalar()
@@ -851,7 +800,7 @@ def _lookup_subscription_owner(db: Session, rzp_sub_id: str) -> Optional[str]:
 
 
 def _lookup_order_owner(db: Session, rzp_order_id: str) -> Optional[str]:
-    if _is_postgres(db):
+    if get_session_dialect_name(db) == "postgresql":
         row = db.execute(
             text("SELECT lookup_order_owner(:oid)"), {"oid": rzp_order_id}
         ).scalar()
@@ -861,7 +810,7 @@ def _lookup_order_owner(db: Session, rzp_order_id: str) -> Optional[str]:
 
 
 def _lookup_paypal_subscription_owner(db: Session, pp_sub_id: str) -> Optional[str]:
-    if _is_postgres(db):
+    if get_session_dialect_name(db) == "postgresql":
         row = db.execute(
             text("SELECT lookup_paypal_subscription_owner(:sid)"), {"sid": pp_sub_id}
         ).scalar()
@@ -877,7 +826,7 @@ def _lookup_paypal_subscription_owner(db: Session, pp_sub_id: str) -> Optional[s
 def _lookup_webhook_token(
     db: Session, token_hash: str
 ) -> Optional[tuple[str, int, Optional[str]]]:
-    if _is_postgres(db):
+    if get_session_dialect_name(db) == "postgresql":
         row = db.execute(
             text(
                 "SELECT user_id, connection_id, topic_arn "
@@ -971,22 +920,8 @@ def _require_feature(db: Session, uid: str, feature: str) -> None:
         })
 
 
-def _lock_subscription(db: Session, uid: str) -> UserSubscription:
-    return (
-        db.query(UserSubscription)
-        .filter_by(user_id=uid)
-        .populate_existing()
-        .with_for_update()
-        .one()
-    )
-
-
-def _monthly_remaining(record: UserSubscription, month: str) -> int:
-    return monthly_ai_remaining(record, month)
-
-
 def _ai_budget(record: UserSubscription, month: str) -> int:
-    remaining = _monthly_remaining(record, month)
+    remaining = monthly_ai_remaining(record, month)
     if not remaining:
         raise HTTPException(status_code=402, detail={
             "code": "TUFF_CREDITS_EXHAUSTED",
@@ -1306,7 +1241,7 @@ def sync_user_tier(current_user: dict = Depends(get_current_user), db: Session =
             "tier": user_record.effective_tier,
             "credits": user_record.credits,
             "user_id": user_record.user_id,
-            "ai_remaining": _monthly_remaining(user_record, utcnow().strftime("%Y-%m")),
+            "ai_remaining": monthly_ai_remaining(user_record, utcnow().strftime("%Y-%m")),
             "credits_per_finding": CREDITS_PER_FINDING,
             "entitlements": _entitlements_for(user_record.effective_tier),
             "aws_accounts_count": _count_connected_aws_accounts(db, user_record.user_id),
@@ -1362,7 +1297,7 @@ def bootstrap_me(
                 "tier": user_record.effective_tier,
                 "credits": user_record.credits,
                 "user_id": user_record.user_id,
-                "ai_remaining": _monthly_remaining(user_record, utcnow().strftime("%Y-%m")),
+                "ai_remaining": monthly_ai_remaining(user_record, utcnow().strftime("%Y-%m")),
                 "credits_per_finding": CREDITS_PER_FINDING,
                 "entitlements": entitlements,
                 "aws_accounts_count": _count_connected_aws_accounts(db, uid),
@@ -1656,7 +1591,7 @@ def _start_paypal_checkout(db, user, req, origin):
     plan, subscription_id, approval_url = _create_paypal_remote(
         db, uid, old_pp_id, old_rzp_id, req.tier, req.plan, origin
     )
-    locked = _lock_subscription(db, uid)
+    locked = lock_subscription(db, uid)
     locked.paypal_subscription_id = subscription_id
     locked.paypal_approval_url = approval_url
     locked.razorpay_subscription_id = None
@@ -1690,7 +1625,7 @@ def subscription_status(current_user: dict = Depends(rate_limit(30, 60, "billing
     if user.billing_status not in _TERMINAL:
         uid = user.user_id
         provider, remote = _fetch_remote_subscription(user)
-        user = _lock_subscription(db, uid)
+        user = lock_subscription(db, uid)
         _apply_remote_subscription(user, provider, remote)
         db.commit()
     return _billing_info(user)
@@ -1713,7 +1648,7 @@ def create_subscription(req: SubscriptionRequest, request: Request,
             raise HTTPException(409, "Contact support to review your existing subscription.")
         # Fetch remote subscription state outside row locks.
         provider, remote = _fetch_remote_subscription(user)
-        user = _lock_subscription(db, uid)
+        user = lock_subscription(db, uid)
         _apply_remote_subscription(user, provider, remote)
         if user.billing_status == "created":
             if (user.billing_tier, user.billing_cycle, user.billing_currency) == (req.tier, req.plan, req.currency):
@@ -1737,7 +1672,7 @@ def create_subscription(req: SubscriptionRequest, request: Request,
         plan, subscription_id, approval_url = _create_paypal_remote(
             db, uid, old_pp_id, old_rzp_id, req.tier, req.plan, request.headers.get("origin")
         )
-        locked = _lock_subscription(db, uid)
+        locked = lock_subscription(db, uid)
         if locked.billing_status == "created" and locked.paypal_subscription_id == subscription_id:
             db.commit()
             return {"provider": "paypal", "approval_url": approval_url}
@@ -1767,7 +1702,7 @@ def create_subscription(req: SubscriptionRequest, request: Request,
         "total_count": 120 if req.plan == "monthly" else 10,
         "expire_by": int(time.time()) + 1800,
     }, checkout_currency=req.currency)
-    locked = _lock_subscription(db, uid)
+    locked = lock_subscription(db, uid)
     if locked.billing_status == "created" and (
         locked.billing_tier, locked.billing_cycle, locked.billing_currency
     ) == (req.tier, req.plan, req.currency) and locked.razorpay_subscription_id:
@@ -1820,7 +1755,7 @@ def upgrade_subscription(
             db, uid, old_pp_id, old_rzp_id, req.tier, req.plan, request.headers.get("origin"),
             request_salt=salt,
         )
-        locked = _lock_subscription(db, uid)
+        locked = lock_subscription(db, uid)
         # Preserve subscription_tier and paid_until until payment completes.
         locked.paypal_subscription_id = subscription_id
         locked.paypal_approval_url = approval_url
@@ -1849,7 +1784,7 @@ def upgrade_subscription(
         "total_count": 120 if req.plan == "monthly" else 10,
         "expire_by": int(time.time()) + 1800,
     }, checkout_currency=req.currency)
-    locked = _lock_subscription(db, uid)
+    locked = lock_subscription(db, uid)
     # Preserve subscription_tier and paid_until until payment completes.
     locked.razorpay_subscription_id = sub["id"]
     locked.paypal_subscription_id = None
@@ -1951,7 +1886,7 @@ def _verify_legacy_order(req: LegacyOrderVerifyRequest, current_user: dict, db: 
 
         credits_to_grant = PLAN_CATALOG[tier][cycle]["credits"]
         user_record = _ensure_user(db, user_id)
-        user_record = _lock_subscription(db, user_id)
+        user_record = lock_subscription(db, user_id)
         user_record.subscription_tier = tier
         # Clear any stale expiration so the newly settled legacy order takes effect.
         user_record.paid_until = None
@@ -1997,7 +1932,7 @@ def verify_payment(req: PaymentVerifyRequest | LegacyOrderVerifyRequest,
         raise HTTPException(400, "Invalid subscription signature.")
     # Fetch remote subscription state outside row locks.
     remote = _fetch_razorpay_sub(user.razorpay_subscription_id)
-    locked = _lock_subscription(db, uid)
+    locked = lock_subscription(db, uid)
     _apply_razorpay_sub(locked, remote)
     db.commit()
     if not locked.paid_cycles or locked.effective_tier == "free":
@@ -2025,7 +1960,7 @@ def cancel_subscription(current_user: dict = Depends(rate_limit(10, 300, "cancel
                            body={"reason": "Cancelled by the customer in Tuff"})
             status = "cancelled"
             cancelled_now = True
-        locked = _lock_subscription(db, uid)
+        locked = lock_subscription(db, uid)
         if remote.get("id") != locked.paypal_subscription_id or remote.get("plan_id") != locked.billing_plan_id:
             db.commit()
             raise HTTPException(502, "PayPal subscription does not match the original checkout.")
@@ -2045,7 +1980,7 @@ def cancel_subscription(current_user: dict = Depends(rate_limit(10, 300, "cancel
             rzp_sub_id,
             {"cancel_at_cycle_end": remote_status == "active"},
         )
-    locked = _lock_subscription(db, uid)
+    locked = lock_subscription(db, uid)
     _apply_razorpay_sub(locked, remote)
     if cancel_result is not None:
         locked.billing_status = cancel_result["status"]
@@ -2498,7 +2433,7 @@ def get_aws_onboarding(
     try:
         # Concurrent onboarding requests must return the same ExternalId.
         _ensure_user(db, uid)
-        _lock_subscription(db, uid)
+        lock_subscription(db, uid)
         connections = (
             db.query(AwsConnection)
             .filter(AwsConnection.user_id == uid)
@@ -2579,7 +2514,7 @@ def save_aws_connection(
 
     alias = request.account_alias.strip() if request.account_alias else None
     _ensure_user(db, uid)
-    user_record = _lock_subscription(db, uid)
+    user_record = lock_subscription(db, uid)
 
     try:
         conn = (
@@ -2805,20 +2740,7 @@ def _scan_region(creds: dict, region: str) -> list:
 
 def _scan_global_resources(creds: dict) -> list:
     """Account-scoped checks that must run once per analyze, not per region."""
-    engine = _build_aws_engine(creds, "us-east-1")
-    findings: list = []
-    for method_name, label in (
-        ("scan_public_s3", "S3 exposure"),
-        ("scan_s3_hardening", "S3 hardening"),
-    ):
-        scanner = getattr(engine, method_name, None)
-        if not callable(scanner):
-            continue
-        try:
-            findings.extend(scanner() or [])
-        except Exception as e:
-            logger.warning("Global %s scan failed: %s", label, _redact_secrets_in_text(str(e)))
-    return findings
+    return scan_global_resources(creds, engine_builder=lambda c, r, db=None: _build_aws_engine(c, r))
 
 
 def _list_enabled_regions(creds: dict) -> list:
@@ -2960,7 +2882,7 @@ def analyze_infrastructure(
         raise
     except Exception as exc:
         logger.exception("Core infrastructure analysis failed for user %s", user_id)
-        if _is_fatal_aws_auth_error(exc):
+        if is_fatal_aws_auth_error(exc):
             raise HTTPException(status_code=400, detail=_humanize_aws_error(exc, action="scan"))
         raise HTTPException(
             status_code=500,
