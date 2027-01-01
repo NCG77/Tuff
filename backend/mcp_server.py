@@ -7,6 +7,7 @@ MCP-compliant AI clients over stdio or authenticated streamable-http.
 """
 
 import argparse
+import asyncio
 from contextvars import ContextVar
 from datetime import datetime, timezone
 import json
@@ -335,11 +336,25 @@ async def _tenant_context_middleware(ctx: Any, call_next: Callable[[Any], Any]) 
     if request is None:
         return await call_next(ctx)
 
-    uid = getattr(getattr(request, "state", None), "tuff_uid", None)
+    state = getattr(request, "state", None)
+    uid = getattr(state, "tuff_uid", None)
+    if isinstance(uid, str):
+        uid = uid.strip()
+
+    if not uid and _transport_mode.get() == "streamable-http":
+        current_uid = _current_tenant_id.get()
+        if current_uid and current_uid != "local_stdio_user":
+            uid = current_uid
+
     if not uid:
         auth_header = request.headers.get("authorization", "")
-        claims = verify_mcp_bearer_token(auth_header)
+        claims = await asyncio.to_thread(verify_mcp_bearer_token, auth_header)
         uid = str(claims.get("uid") or "").strip()
+        if uid and state is not None:
+            try:
+                setattr(state, "tuff_uid", uid)
+            except (AttributeError, TypeError):
+                pass
 
     if not uid:
         raise ValueError("Authenticated request is missing a tenant uid")
@@ -386,7 +401,9 @@ class BearerAuthMiddleware:
             for k, v in scope.get("headers", [])
         }
         try:
-            claims = verify_mcp_bearer_token(headers.get("authorization", ""))
+            claims = await asyncio.to_thread(
+                verify_mcp_bearer_token, headers.get("authorization", "")
+            )
         except ValueError as exc:
             logger.debug("MCP HTTP bearer auth rejected: %s", _redact_exc(exc))
             await self._send_unauthorized(send, "Invalid or missing bearer token")
