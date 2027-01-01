@@ -23,102 +23,15 @@ import {
 import AccessibleDialog from '@/app/components/AccessibleDialog';
 import { useLiveAnnouncer } from '@/app/context/LiveAnnouncerContext';
 import DataTable, { type DataTableColumn } from '@/app/components/DataTable';
+import {
+  PRICING_TIERS,
+  useDefaultCurrency,
+  type BillingCycle,
+  type Currency,
+} from '@/app/lib/pricing';
 import './index.css';
 
-type Currency = 'USD' | 'INR';
-type BillingCycle = 'monthly' | 'yearly';
-
-interface LandingTier {
-  id: 'free' | 'indie' | 'startup' | 'agency';
-  name: string;
-  tagline: string;
-  recommended?: boolean;
-  prices: {
-    USD: Record<BillingCycle, string>;
-    INR: Record<BillingCycle, string>;
-  };
-  features: string[];
-  ctaLabel: string;
-  href: string;
-}
-
-const LANDING_TIERS: LandingTier[] = [
-  {
-    id: 'free',
-    name: 'Free / Local MCP',
-    tagline: 'Solo builders & local IDE audits',
-    prices: {
-      USD: { monthly: '$0', yearly: '$0' },
-      INR: { monthly: '₹0', yearly: '₹0' },
-    },
-    features: [
-      '1 AWS account',
-      '15 AI explanations / mo',
-      'No-AI scans & dry-run diffs',
-      '13+ checks across 12+ AWS services',
-      'Local tuff-mcp (from repo; PyPI soon)',
-    ],
-    ctaLabel: 'Start Free',
-    href: '/src/signup_page',
-  },
-  {
-    id: 'indie',
-    name: 'Indie / Builder',
-    tagline: 'Automated savings for solo founders',
-    recommended: true,
-    prices: {
-      USD: { monthly: '$19', yearly: '$190' },
-      INR: { monthly: '₹999', yearly: '₹9,999' },
-    },
-    features: [
-      '3 AWS accounts',
-      '10,000 AI explanations / mo',
-      'Drift history & waste alerts',
-      'Scheduled scans',
-      'Slack, Discord & Email digests',
-      'Non-destructive live remediation',
-    ],
-    ctaLabel: 'Choose Indie',
-    href: '/src/signup_page',
-  },
-  {
-    id: 'startup',
-    name: 'Startup / Team',
-    tagline: 'Collaboration, PRs & IAM hardening',
-    prices: {
-      USD: { monthly: '$49', yearly: '$490' },
-      INR: { monthly: '₹2,999', yearly: '₹29,999' },
-    },
-    features: [
-      '10 AWS accounts',
-      '50,000 AI explanations / mo',
-      'Confirmed destructive remediation',
-      'GitHub PR proposals',
-      'CloudTrail least-privilege IAM',
-      'Standard audit reports',
-    ],
-    ctaLabel: 'Choose Startup',
-    href: '/src/signup_page',
-  },
-  {
-    id: 'agency',
-    name: 'Agency / Consultant',
-    tagline: 'Multi-client FinOps & white-label audits',
-    prices: {
-      USD: { monthly: '$129', yearly: '$1,290' },
-      INR: { monthly: '₹7,999', yearly: '₹79,999' },
-    },
-    features: [
-      '25 AWS accounts',
-      '200,000 AI explanations / mo',
-      'White-label branding & logo reports',
-      'All-accounts portfolio rollup',
-      'Everything in Startup / Team',
-    ],
-    ctaLabel: 'Choose Agency',
-    href: '/src/signup_page',
-  },
-];
+const SIGNUP_HREF = '/src/signup_page';
 
 const MCP_VS_CLOUD = [
   {
@@ -142,21 +55,6 @@ const MCP_VS_CLOUD = [
     cloud: 'Slack, Discord, Email digests & white-label reports',
   },
 ];
-
-const NOOP_SUBSCRIBE = () => () => {};
-
-function detectDefaultCurrency(): Currency {
-  try {
-    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    if (tz === 'Asia/Kolkata' || tz === 'Asia/Calcutta') return 'INR';
-    if (typeof navigator !== 'undefined' && /^en-IN\b|\bIN\b/i.test(navigator.language)) {
-      return 'INR';
-    }
-  } catch {
-    // Fall back to USD if Intl APIs are unavailable.
-  }
-  return 'USD';
-}
 
 const MCP_VS_CLOUD_COLUMNS: DataTableColumn<(typeof MCP_VS_CLOUD)[number]>[] = [
   {
@@ -293,11 +191,7 @@ export default function LandingPage() {
   const [dismissed, setDismissed] = useState(new Set<string>());
   const [isScrolled, setIsScrolled] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const defaultCurrency = useSyncExternalStore(
-    NOOP_SUBSCRIBE,
-    detectDefaultCurrency,
-    (): Currency => 'USD',
-  );
+  const defaultCurrency = useDefaultCurrency();
   const [currencyOverride, setCurrencyOverride] = useState<Currency | null>(null);
   const currency = currencyOverride ?? defaultCurrency;
   const [billingCycle, setBillingCycle] = useState<BillingCycle>('monthly');
@@ -975,9 +869,10 @@ export default function LandingPage() {
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4 items-stretch mb-12">
-            {LANDING_TIERS.map((tier) => {
+            {PRICING_TIERS.map((tier) => {
               const price = tier.prices[currency][billingCycle];
               const period = tier.id === 'free' ? '/forever' : billingCycle === 'monthly' ? '/mo' : '/yr';
+              const ctaLabel = tier.id === 'free' ? 'Start Free' : tier.ctaLabel;
               return (
                 <article
                   key={tier.id}
@@ -1048,7 +943,7 @@ export default function LandingPage() {
                   </div>
 
                   <Link
-                    href={tier.href}
+                    href={SIGNUP_HREF}
                     prefetch={false}
                     className="w-full inline-flex items-center justify-center min-h-[42px] px-4 py-2.5 rounded-lg text-xs font-semibold uppercase tracking-[0.08em] no-underline transition-opacity hover:opacity-90"
                     style={
@@ -1070,7 +965,7 @@ export default function LandingPage() {
                             }
                     }
                   >
-                    {tier.ctaLabel}
+                    {ctaLabel}
                   </Link>
                 </article>
               );
