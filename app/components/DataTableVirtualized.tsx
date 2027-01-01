@@ -5,8 +5,10 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import type {
   DataTableClassNames,
   DataTableColumn,
+  DataTableSortState,
   DataTableVirtualizationOptions,
 } from "./DataTable";
+import { SortDirectionIndicator } from "./DataTable";
 
 const SR_ONLY_STYLE: CSSProperties = {
   position: "absolute",
@@ -40,6 +42,8 @@ export interface DataTableVirtualizedProps<T> {
   captionVisibility: "sr-only" | "visible";
   captionId: string;
   stickyHeader?: boolean;
+  sort?: DataTableSortState | null;
+  onSortChange?: (columnId: string) => void;
   onRowClick?: (row: T, rowIndex: number, event: MouseEvent<HTMLElement>) => void;
   classNames?: DataTableClassNames;
   regionStyle?: CSSProperties;
@@ -58,6 +62,8 @@ export default function DataTableVirtualized<T>({
   captionVisibility,
   captionId,
   stickyHeader = true,
+  sort = null,
+  onSortChange,
   onRowClick,
   classNames,
   regionStyle,
@@ -137,17 +143,62 @@ export default function DataTableVirtualized<T>({
               gridTemplateColumns,
             }}
           >
-            {columns.map((col, colIndex) => (
-              <div
-                key={col.id}
-                role="columnheader"
-                aria-colindex={colIndex + 1}
-                className={joinClasses(classNames?.th, col.headerClassName)}
-                style={col.align ? { textAlign: col.align } : undefined}
-              >
-                {col.header}
-              </div>
-            ))}
+            {columns.map((col, colIndex) => {
+              const isSortable = Boolean(col.sortable && onSortChange);
+              const activeDirection =
+                isSortable && sort && sort.columnId === col.id ? sort.direction : null;
+              const ariaSort: "ascending" | "descending" | "none" | undefined = isSortable
+                ? activeDirection === "asc"
+                  ? "ascending"
+                  : activeDirection === "desc"
+                    ? "descending"
+                    : "none"
+                : undefined;
+              return (
+                <div
+                  key={col.id}
+                  role="columnheader"
+                  aria-colindex={colIndex + 1}
+                  aria-sort={ariaSort}
+                  className={joinClasses(classNames?.th, col.headerClassName)}
+                  style={col.align ? { textAlign: col.align } : undefined}
+                >
+                  {isSortable ? (
+                    <button
+                      type="button"
+                      onClick={() => onSortChange?.(col.id)}
+                      className={classNames?.sortButton}
+                      style={
+                        classNames?.sortButton
+                          ? undefined
+                          : {
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: "2px",
+                              background: "transparent",
+                              border: 0,
+                              padding: 0,
+                              margin: 0,
+                              font: "inherit",
+                              letterSpacing: "inherit",
+                              textTransform: "inherit",
+                              color: "inherit",
+                              cursor: "pointer",
+                            }
+                      }
+                    >
+                      <span>{col.header}</span>
+                      <SortDirectionIndicator
+                        direction={activeDirection}
+                        className={classNames?.sortIndicator}
+                      />
+                    </button>
+                  ) : (
+                    col.header
+                  )}
+                </div>
+              );
+            })}
           </div>
         </div>
 

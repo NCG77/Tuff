@@ -5,8 +5,11 @@ import DataTable from "@/app/components/DataTable";
 import { useAuth } from "@/app/context/AuthContext";
 import { useLiveAnnouncer } from "@/app/context/LiveAnnouncerContext";
 import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
+import { downloadCsv, neutralizeCsvCell } from "@/app/lib/csv";
 import { formatRelativeTime, formatTimestamp } from "@/app/lib/format";
 import type { ActionRecord, ExecutionLogItem, InfrastructureLogItem } from "@/app/lib/types";
+
+export { neutralizeCsvCell };
 
 interface LogsPanelProps {
   actionHistory: ActionRecord[];
@@ -16,32 +19,6 @@ interface LogsPanelProps {
 }
 
 type LogTab = "actions" | "scans" | "executions";
-
-/**
- * Neutralize spreadsheet formula injection (CWE-1236) before CSV quoting.
- * Prefixes cells starting with `=`, `+`, `-`, `@`, `\t`, or `\r` with `'`.
- */
-export function neutralizeCsvCell(value: unknown): string {
-  const raw = value === null || value === undefined ? "" : String(value);
-  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
-  return `"${safe.replace(/"/g, '""')}"`;
-}
-
-function downloadCsv(filename: string, headers: string[], rows: unknown[][]): void {
-  const lines = [
-    headers.map(neutralizeCsvCell).join(","),
-    ...rows.map((row) => row.map(neutralizeCsvCell).join(",")),
-  ];
-  const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 10_000);
-}
 
 function formatResultPreview(result: ExecutionLogItem["result"]): string {
   if (!result) return "—";

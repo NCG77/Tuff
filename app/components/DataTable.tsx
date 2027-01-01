@@ -1,10 +1,18 @@
 import { useId, type CSSProperties, type MouseEvent, type ReactNode } from "react";
 import DataTableVirtualized from "./DataTableVirtualized";
 
+export type DataTableSortDirection = "asc" | "desc";
+
+export interface DataTableSortState {
+  columnId: string;
+  direction: DataTableSortDirection;
+}
+
 export interface DataTableColumn<T> {
   id: string;
   header: ReactNode;
   renderCell: (row: T, rowIndex: number) => ReactNode;
+  sortable?: boolean;
   isRowHeader?: boolean;
   align?: "left" | "center" | "right";
   className?: string;
@@ -26,6 +34,8 @@ export interface DataTableClassNames {
   thead?: string;
   headerRow?: string;
   th?: string;
+  sortButton?: string;
+  sortIndicator?: string;
   tbody?: string;
   row?: string;
   cell?: string;
@@ -54,11 +64,50 @@ export interface DataTableProps<T> {
   scrollRegion?: boolean;
   responsiveMode?: "scroll" | "stacked";
   virtualized?: boolean | DataTableVirtualizationOptions;
+  sort?: DataTableSortState | null;
+  onSortChange?: (columnId: string) => void;
   onRowClick?: (row: T, rowIndex: number, event: MouseEvent<HTMLElement>) => void;
   classNames?: DataTableClassNames;
   regionStyle?: CSSProperties;
   tableStyle?: CSSProperties;
   id?: string;
+}
+
+export function SortDirectionIndicator({
+  direction,
+  className,
+}: {
+  direction: DataTableSortDirection | null;
+  className?: string;
+}) {
+  return (
+    <svg
+      aria-hidden="true"
+      focusable="false"
+      width="12"
+      height="12"
+      viewBox="0 0 12 12"
+      fill="none"
+      className={className}
+      style={{
+        display: "inline-block",
+        verticalAlign: "middle",
+        marginLeft: "4px",
+        flexShrink: 0,
+      }}
+    >
+      <path
+        d="M6 1.75L9.25 5H2.75L6 1.75Z"
+        fill="currentColor"
+        opacity={direction === "asc" ? 1 : 0.3}
+      />
+      <path
+        d="M6 10.25L2.75 7H9.25L6 10.25Z"
+        fill="currentColor"
+        opacity={direction === "desc" ? 1 : 0.3}
+      />
+    </svg>
+  );
 }
 
 const SR_ONLY_STYLE: CSSProperties = {
@@ -97,6 +146,8 @@ export default function DataTable<T>({
   scrollRegion = true,
   responsiveMode = "scroll",
   virtualized = false,
+  sort = null,
+  onSortChange,
   onRowClick,
   classNames,
   regionStyle,
@@ -133,6 +184,8 @@ export default function DataTable<T>({
         captionVisibility={captionVisibility}
         captionId={resolvedCaptionId}
         stickyHeader={stickyHeader}
+        sort={sort}
+        onSortChange={onSortChange}
         onRowClick={onRowClick}
         classNames={classNames}
         regionStyle={regionStyle}
@@ -164,6 +217,16 @@ export default function DataTable<T>({
       <thead role={useExplicitRoles ? "rowgroup" : undefined} className={classNames?.thead}>
         <tr role={useExplicitRoles ? "row" : undefined} className={classNames?.headerRow}>
           {columns.map((col) => {
+            const isSortable = Boolean(col.sortable && onSortChange);
+            const activeDirection =
+              isSortable && sort && sort.columnId === col.id ? sort.direction : null;
+            const ariaSort: "ascending" | "descending" | "none" | undefined = isSortable
+              ? activeDirection === "asc"
+                ? "ascending"
+                : activeDirection === "desc"
+                  ? "descending"
+                  : "none"
+              : undefined;
             const thStyle: CSSProperties | undefined =
               stickyHeader || col.align
                 ? {
@@ -176,10 +239,43 @@ export default function DataTable<T>({
                 key={col.id}
                 scope="col"
                 role={useExplicitRoles ? "columnheader" : undefined}
+                aria-sort={ariaSort}
                 className={joinClasses(classNames?.th, col.headerClassName)}
                 style={thStyle}
               >
-                {col.header}
+                {isSortable ? (
+                  <button
+                    type="button"
+                    onClick={() => onSortChange?.(col.id)}
+                    className={classNames?.sortButton}
+                    style={
+                      classNames?.sortButton
+                        ? undefined
+                        : {
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: "2px",
+                            background: "transparent",
+                            border: 0,
+                            padding: 0,
+                            margin: 0,
+                            font: "inherit",
+                            letterSpacing: "inherit",
+                            textTransform: "inherit",
+                            color: "inherit",
+                            cursor: "pointer",
+                          }
+                    }
+                  >
+                    <span>{col.header}</span>
+                    <SortDirectionIndicator
+                      direction={activeDirection}
+                      className={classNames?.sortIndicator}
+                    />
+                  </button>
+                ) : (
+                  col.header
+                )}
               </th>
             );
           })}

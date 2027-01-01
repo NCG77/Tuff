@@ -278,4 +278,22 @@ describe("FindingsPanel row accessibility and keyboard behavior", () => {
     expect(onSelectFinding).toHaveBeenNthCalledWith(3, infoFinding);
     expect(onSelectFinding).toHaveBeenNthCalledWith(4, manualFinding);
   });
+
+  it("renders search input, severity and service filters, Export CSV button, sortable headers, and row selection checkboxes", () => {
+    const finding = makeFinding({
+      uid: "uid-ec2-sort",
+      id: "i-sort-1",
+      severity: "high",
+      save: "$120/mo",
+    });
+    const { html } = captureFindingsPanelTree(baseProps({ findings: [finding] }));
+
+    expect(html).toContain('aria-label="Search findings"');
+    expect(html).toContain('aria-label="Filter by severity"');
+    expect(html).toContain('aria-label="Filter by service"');
+    expect(html).toContain("Export CSV");
+    expect(html).toContain('aria-label="Select all visible findings"');
+    expect(html).toContain('aria-label="Select i-sort-1"');
+    expect(html).toContain('aria-sort="none"');
+  });
 });
