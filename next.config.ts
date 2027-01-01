@@ -61,9 +61,9 @@ const contentSecurityPolicy = [
   "font-src 'self' data: https://fonts.gstatic.com",
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   // 'unsafe-eval' is required by the Next.js / React dev runtime.
-  `script-src 'self' 'unsafe-inline'${isNextDev ? " 'unsafe-eval'" : ""} https://checkout.razorpay.com https://apis.google.com https://www.gstatic.com https://*.firebaseapp.com https://challenges.cloudflare.com`,
-  "frame-src 'self' https://checkout.razorpay.com https://api.razorpay.com https://*.firebaseapp.com https://accounts.google.com https://challenges.cloudflare.com",
-  `connect-src 'self' ${apiOrigin} https://*.googleapis.com https://*.firebaseio.com https://securetoken.googleapis.com https://identitytoolkit.googleapis.com https://lumberjack.razorpay.com https://api.razorpay.com wss://*.firebaseio.com https://accounts.google.com https://challenges.cloudflare.com https://*.ingest.sentry.io`,
+  `script-src 'self' 'unsafe-inline'${isNextDev ? " 'unsafe-eval'" : ""} https://checkout.razorpay.com https://apis.google.com https://www.gstatic.com https://*.firebaseapp.com`,
+  "frame-src 'self' https://checkout.razorpay.com https://api.razorpay.com https://*.firebaseapp.com https://accounts.google.com",
+  `connect-src 'self' ${apiOrigin} https://*.googleapis.com https://*.firebaseio.com https://securetoken.googleapis.com https://identitytoolkit.googleapis.com https://lumberjack.razorpay.com https://api.razorpay.com wss://*.firebaseio.com https://accounts.google.com https://*.ingest.sentry.io`,
   "worker-src 'self' blob:",
   "manifest-src 'self'",
 ].join("; ");

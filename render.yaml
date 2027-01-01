@@ -79,5 +79,3 @@ services:
         sync: false
       - key: RESEND_FROM_EMAIL
         sync: false
-      - key: TURNSTILE_SECRET_KEY
-        sync: false
