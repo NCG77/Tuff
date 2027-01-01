@@ -479,6 +479,7 @@ class TestNewModelsAndRlsContext:
             "action_logs",
             "aws_connections",
             "notification_channels",
+            "github_integrations",
             "action_confirmations",
             "remediation_jobs",
             "scan_schedules",
@@ -486,6 +487,26 @@ class TestNewModelsAndRlsContext:
         }
         assert set(apply_rls.TENANT_TABLES) == expected
         assert "aws_price_cache" not in apply_rls.TENANT_TABLES
+
+    def test_github_integration_model_persists_per_connection(self, memory_session):
+        row = db_module.GitHubIntegration(
+            user_id="user-gh-1",
+            connection_id=7,
+            role_arn="arn:aws:iam::123456789012:role/TuffAuditRole",
+            repo="acme/infra",
+            base_branch="main",
+            file_path="infra/main.tf",
+            token_encrypted="v3.fakeNonce.fakeCiphertext",
+            token_preview="ghp_••••1234",
+        )
+        memory_session.add(row)
+        memory_session.commit()
+        fetched = memory_session.get(db_module.GitHubIntegration, row.id)
+        assert fetched is not None
+        assert fetched.user_id == "user-gh-1"
+        assert fetched.connection_id == 7
+        assert fetched.repo == "acme/infra"
+        assert fetched.token_preview == "ghp_••••1234"
 
 
 def test_existing_scans_remain_unassigned_after_repeat_upgrade():

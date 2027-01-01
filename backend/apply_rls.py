@@ -76,6 +76,7 @@ TENANT_TABLES = (
     "action_logs",
     "aws_connections",
     "notification_channels",
+    "github_integrations",
     "action_confirmations",
     "remediation_jobs",
     "scan_schedules",

@@ -167,6 +167,22 @@ def seeded_tenants(pg_owner_engine):
                     action="dismiss",
                     resource_type="ec2",
                 ),
+                db_module.GitHubIntegration(
+                    user_id="rls-tenant-a",
+                    repo="tenant-a/infra",
+                    base_branch="main",
+                    file_path="infra/main.tf",
+                    token_encrypted="v3.aaa.bbb",
+                    token_preview="ghp_••••aaaa",
+                ),
+                db_module.GitHubIntegration(
+                    user_id="rls-tenant-b",
+                    repo="tenant-b/infra",
+                    base_branch="main",
+                    file_path="infra/main.tf",
+                    token_encrypted="v3.ccc.ddd",
+                    token_preview="ghp_••••bbbb",
+                ),
                 db_module.AwsPriceCache(
                     service="ec2",
                     region="us-east-1",
@@ -182,6 +198,7 @@ def seeded_tenants(pg_owner_engine):
     finally:
         db.rollback()
         for model, filter_expr in (
+            (db_module.GitHubIntegration, db_module.GitHubIntegration.user_id.in_(["rls-tenant-a", "rls-tenant-b"])),
             (db_module.ActionLog, db_module.ActionLog.user_id.in_(["rls-tenant-a", "rls-tenant-b"])),
             (db_module.ScanSchedule, db_module.ScanSchedule.user_id.in_(["rls-tenant-a", "rls-tenant-b"])),
             (db_module.RemediationJob, db_module.RemediationJob.user_id.in_(["rls-tenant-a", "rls-tenant-b"])),
@@ -244,6 +261,7 @@ def test_unset_tenant_sees_no_rows_but_reads_global_price_cache(
         assert db.query(db_module.ActionConfirmation).all() == []
         assert db.query(db_module.RemediationJob).all() == []
         assert db.query(db_module.ScanSchedule).all() == []
+        assert db.query(db_module.GitHubIntegration).all() == []
         assert db.query(db_module.AwsWebhookEvent).all() == []
         assert (
             db.query(db_module.AwsPriceCache)

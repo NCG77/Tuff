@@ -428,6 +428,24 @@ class NotificationChannel(Base):
     created_at = Column(DateTime, default=utcnow)
 
 
+class GitHubIntegration(Base):
+    """Per-connection GitHub PR defaults and encrypted repo-scoped token."""
+
+    __tablename__ = "github_integrations"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(String, index=True, nullable=False)
+    connection_id = Column(Integer, index=True, nullable=True)
+    role_arn = Column(String, nullable=True)
+    repo = Column(String, nullable=True)
+    base_branch = Column(String, default="main", nullable=False)
+    file_path = Column(String, nullable=True)
+    token_encrypted = Column(Text, nullable=True)
+    token_preview = Column(String, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
 class ActionConfirmation(Base):
     """Single-use confirmation token bound to a specific remediation action."""
 

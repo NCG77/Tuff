@@ -15,6 +15,7 @@ const LEGACY_STORAGE_KEY = "aws_credentials";
 const REGION_PREFERENCE_KEY = "tuff.region";
 
 export interface AwsConnectionMeta {
+  connectionId?: number;
   roleArn: string;
   region: string;
   accountAlias?: string;
@@ -37,7 +38,12 @@ export function saveAwsConnection(
   userId: string,
   connection: AwsConnectionMeta,
 ): AwsConnectionMeta {
+  const numericId =
+    typeof connection.connectionId === "number" && Number.isFinite(connection.connectionId)
+      ? connection.connectionId
+      : undefined;
   const normalized: AwsConnectionMeta = {
+    connectionId: numericId,
     roleArn: connection.roleArn.trim(),
     region: connection.region || getPreferredRegion(),
     accountAlias: connection.accountAlias?.trim() || undefined,
@@ -62,7 +68,12 @@ export function loadAwsConnection(userId: string): AwsConnectionMeta | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<AwsConnectionMeta> | null;
     if (!parsed?.roleArn || typeof parsed.roleArn !== "string") return null;
+    const numericId =
+      typeof parsed.connectionId === "number" && Number.isFinite(parsed.connectionId)
+        ? parsed.connectionId
+        : undefined;
     return {
+      connectionId: numericId,
       roleArn: parsed.roleArn,
       region: parsed.region || getPreferredRegion(),
       accountAlias: parsed.accountAlias || undefined,

@@ -2540,6 +2540,60 @@
   text-decoration: underline;
 }
 
+.prSavedConfigBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-default);
+}
+
+.prSavedConfigInfo {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.prSavedBadge {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.prSavedConfigActions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.prDrawerActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.prSecondaryBtn {
+  min-height: 36px;
+  padding: 6px 12px;
+  border-radius: 6px;
+  background: transparent;
+  border: 1px solid var(--border-control);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.prSecondaryBtn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .detailDryRunBtn {
   flex: 0.85;
   min-height: 42px;

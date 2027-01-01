@@ -1808,6 +1808,206 @@ class TestNotificationsGitHubAndAuditReports:
         decoded_md = _b64.b64decode(mock_gh.put.call_args.kwargs["json"]["content"]).decode("utf-8")
         assert "````diff" in decoded_md
 
+    def test_github_config_crud_encryption_and_saved_token_pr(self, startup_api, monkeypatch):
+        from db import GitHubIntegration
+
+        monkeypatch.setenv("TUFF_SECRET_ENCRYPTION_KEY", "unit-test-encryption-key-32-bytes!!")
+        tc = startup_api["client"]
+        uid = startup_api["uid"]
+        SessionCls = startup_api["session_cls"]
+
+        with SessionCls() as db:
+            conn_a = AwsConnection(
+                user_id=uid,
+                external_id="ext-gh-a",
+                role_arn="arn:aws:iam::111111111111:role/TuffA",
+                region="us-east-1",
+                is_default=True,
+            )
+            conn_b = AwsConnection(
+                user_id=uid,
+                external_id="ext-gh-b",
+                role_arn="arn:aws:iam::222222222222:role/TuffB",
+                region="us-west-2",
+                is_default=False,
+            )
+            other_conn = AwsConnection(
+                user_id="other-tenant-uid",
+                external_id="ext-gh-other",
+                role_arn="arn:aws:iam::333333333333:role/TuffOther",
+                region="us-east-1",
+                is_default=True,
+            )
+            db.add_all([conn_a, conn_b, other_conn])
+            db.commit()
+            db.refresh(conn_a)
+            db.refresh(conn_b)
+            db.refresh(other_conn)
+            conn_a_id, conn_b_id, other_conn_id = conn_a.id, conn_b.id, other_conn.id
+
+        # Initially unset
+        init_res = tc.get(f"/api/integrations/github/config?connection_id={conn_a_id}")
+        assert init_res.status_code == 200
+        assert init_res.json()["config"] is None
+
+        # Cross-tenant connection_id is rejected (404)
+        assert tc.get(f"/api/integrations/github/config?connection_id={other_conn_id}").status_code == 404
+        assert tc.put(
+            "/api/integrations/github/config",
+            json={
+                "connection_id": other_conn_id,
+                "repo": "acme/infra",
+                "base_branch": "main",
+                "file_path": "infra/main.tf",
+            },
+        ).status_code == 404
+
+        # Save defaults + encrypted token for conn_a
+        raw_pat = "ghp_superSecretTokenValue9876543210"
+        put_res = tc.put(
+            "/api/integrations/github/config",
+            json={
+                "connection_id": conn_a_id,
+                "repo": "acme/infra-a",
+                "base_branch": "production",
+                "file_path": "infra/main.tf",
+                "github_token": raw_pat,
+            },
+        )
+        assert put_res.status_code == 200
+        cfg_body = put_res.json()["config"]
+        assert cfg_body["repo"] == "acme/infra-a"
+        assert cfg_body["base_branch"] == "production"
+        assert cfg_body["file_path"] == "infra/main.tf"
+        assert cfg_body["has_token"] is True
+        assert cfg_body["token_preview"] == "ghp_••••3210"
+        assert raw_pat not in put_res.text
+        assert "token_encrypted" not in cfg_body
+
+        # Stored token in DB is v3-encrypted, never plaintext
+        with SessionCls() as db:
+            stored = db.query(GitHubIntegration).filter_by(user_id=uid, connection_id=conn_a_id).one()
+            assert stored.token_encrypted is not None
+            assert stored.token_encrypted.startswith("v3.")
+            assert raw_pat not in stored.token_encrypted
+
+        # Separate connection_id (conn_b) remains isolated
+        assert tc.get(f"/api/integrations/github/config?connection_id={conn_b_id}").json()["config"] is None
+
+        # Updating repo defaults without sending github_token preserves the encrypted token
+        upd_res = tc.put(
+            "/api/integrations/github/config",
+            json={
+                "connection_id": conn_a_id,
+                "repo": "acme/infra-a-v2",
+                "base_branch": "main",
+                "file_path": "infra/main.tf",
+            },
+        )
+        assert upd_res.status_code == 200
+        assert upd_res.json()["config"]["has_token"] is True
+        assert upd_res.json()["config"]["repo"] == "acme/infra-a-v2"
+
+        # Submitting two findings targeting infra/main.tf WITHOUT manual token uses saved token
+        # and creates distinct .tuff/remediations/<slug>.md paths.
+        def _make_gh_mock(pr_num: int):
+            m = MagicMock()
+            m.get.side_effect = [
+                MagicMock(status_code=200, json=lambda: {"object": {"sha": "sha_base"}}),
+                MagicMock(status_code=404),
+                MagicMock(status_code=404),
+            ]
+            m.post.side_effect = [
+                MagicMock(status_code=201),
+                MagicMock(
+                    status_code=201,
+                    json=lambda: {
+                        "html_url": f"https://github.com/acme/infra-a-v2/pull/{pr_num}",
+                        "number": pr_num,
+                    },
+                ),
+            ]
+            m.put.return_value = MagicMock(status_code=201)
+            cm = MagicMock()
+            cm.__enter__.return_value = m
+            cm.__exit__.return_value = None
+            return m, cm
+
+        mock_gh_1, mock_cm_1 = _make_gh_mock(101)
+        mock_gh_2, mock_cm_2 = _make_gh_mock(102)
+        with patch("app.httpx.Client", side_effect=[mock_cm_1, mock_cm_2]):
+            pr1 = tc.post(
+                "/api/integrations/github/pr",
+                json={
+                    "connection_id": conn_a_id,
+                    "terraform_diff": '- resource "aws_instance" "a" {}',
+                    "resource_id": "i-0123456789abcdef0",
+                },
+            )
+            pr2 = tc.post(
+                "/api/integrations/github/pr",
+                json={
+                    "connection_id": conn_a_id,
+                    "terraform_diff": '- resource "aws_ebs_volume" "b" {}',
+                    "resource_id": "vol-0987654321fedcba0",
+                    "github_token": "ghp_oneOffOverrideToken123456",
+                },
+            )
+
+        assert pr1.status_code == 200
+        assert pr2.status_code == 200
+        assert pr1.json()["proposal_path"] == ".tuff/remediations/i-0123456789abcdef0.md"
+        assert pr2.json()["proposal_path"] == ".tuff/remediations/vol-0987654321fedcba0.md"
+        assert pr1.json()["proposal_path"] != pr2.json()["proposal_path"]
+        # First PR used decrypted saved token; second PR honored one-off override token
+        assert mock_gh_1.get.call_args_list[0].kwargs["headers"]["Authorization"] == f"Bearer {raw_pat}"
+        assert (
+            mock_gh_2.get.call_args_list[0].kwargs["headers"]["Authorization"]
+            == "Bearer ghp_oneOffOverrideToken123456"
+        )
+
+        # Revoking token only keeps repo defaults
+        revoke_res = tc.delete(f"/api/integrations/github/config?connection_id={conn_a_id}&token_only=true")
+        assert revoke_res.status_code == 200
+        assert revoke_res.json()["config"]["has_token"] is False
+        assert revoke_res.json()["config"]["token_preview"] is None
+        assert revoke_res.json()["config"]["repo"] == "acme/infra-a-v2"
+
+        # Deleting entire config removes the row
+        del_res = tc.delete(f"/api/integrations/github/config?connection_id={conn_a_id}")
+        assert del_res.status_code == 200
+        assert tc.get(f"/api/integrations/github/config?connection_id={conn_a_id}").json()["config"] is None
+
+    def test_github_config_rejects_token_save_without_crypto_in_production(self, startup_api, monkeypatch):
+        tc = startup_api["client"]
+        monkeypatch.delenv("TUFF_SECRET_ENCRYPTION_KEY", raising=False)
+        monkeypatch.delenv("ENCRYPTION_KEY", raising=False)
+        monkeypatch.setattr("app.IS_PRODUCTION", True)
+
+        # Saving a token when crypto_configured() is False must fail with 503
+        res = tc.put(
+            "/api/integrations/github/config",
+            json={
+                "repo": "acme/infra",
+                "base_branch": "main",
+                "file_path": "infra/main.tf",
+                "github_token": "ghp_shouldBeRejected1234567890",
+            },
+        )
+        assert res.status_code == 503
+
+        # Saving repository defaults WITHOUT a token still succeeds
+        defaults_res = tc.put(
+            "/api/integrations/github/config",
+            json={
+                "repo": "acme/infra",
+                "base_branch": "main",
+                "file_path": "infra/main.tf",
+            },
+        )
+        assert defaults_res.status_code == 200
+        assert defaults_res.json()["config"]["has_token"] is False
+
     def test_audit_report_html_escapes_untrusted_fields(self, isolated_api):
         tc = isolated_api["client"]
         uid = isolated_api["uid"]

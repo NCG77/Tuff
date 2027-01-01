@@ -70,6 +70,7 @@ from db import (
     AwsWebhookEvent,
     BillingPlan,
     ExecutionLog,
+    GitHubIntegration,
     InfrastructureLog,
     NotificationChannel,
     PaymentOrder,
@@ -741,10 +742,20 @@ class NotificationChannelRequest(BaseModel):
     connection_id: Optional[int] = None
 
 
+class GitHubConfigRequest(BaseModel):
+    connection_id: Optional[int] = None
+    repo: str = Field(default="", max_length=256)
+    base_branch: str = Field(default="main", max_length=128)
+    file_path: str = Field(default="", max_length=512)
+    github_token: Optional[str] = Field(default=None, max_length=512)
+    revoke_token: bool = False
+
+
 class GitHubPRRequest(BaseModel):
+    connection_id: Optional[int] = None
     repo: str = Field(default="", max_length=256)
     file_path: str = Field(default="", max_length=512)
-    base_branch: str = Field(default="main", max_length=128)
+    base_branch: Optional[str] = Field(default=None, max_length=128)
     terraform_diff: str = Field(default="", max_length=100_000)
     github_token: str = Field(default="", max_length=512)
     title: Optional[str] = Field(default=None, max_length=200)
@@ -2690,6 +2701,10 @@ def delete_aws_connection(
             raise HTTPException(status_code=404, detail="AWS connection not found.")
 
         was_default = bool(conn.is_default)
+        db.query(GitHubIntegration).filter(
+            GitHubIntegration.user_id == uid,
+            GitHubIntegration.connection_id == conn.id,
+        ).delete(synchronize_session=False)
         db.delete(conn)
         db.flush()
 
@@ -5006,15 +5021,8 @@ def _markdown_fence(content: str) -> str:
     return "`" * max(3, longest + 1)
 
 
-@app.post("/api/integrations/github/pr")
-def create_github_remediation_pr(
-    request: GitHubPRRequest,
-    current_user: dict = Depends(rate_limit(10, 300, "github_pr")),
-    db: Session = Depends(get_tenant_db),
-):
-    """Open a GitHub PR with a safe remediation proposal under ``.tuff/remediations/*.md``."""
-    _require_feature(db, current_user["uid"], "github_pr")
-    repo = (request.repo or "").strip()
+def _validate_github_repo(raw_repo: Optional[str]) -> str:
+    repo = (raw_repo or "").strip()
     if not _GITHUB_REPO_PATTERN.match(repo):
         raise HTTPException(
             status_code=400,
@@ -5023,8 +5031,11 @@ def create_github_remediation_pr(
     owner_seg, repo_seg = repo.split("/", 1)
     if owner_seg in {".", ".."} or repo_seg in {".", ".."}:
         raise HTTPException(status_code=400, detail="Invalid GitHub repository segments.")
+    return repo
 
-    raw_file_path = (request.file_path or "").strip()
+
+def _validate_github_file_path(raw_path: Optional[str]) -> tuple[str, list[str]]:
+    raw_file_path = (raw_path or "").strip()
     if (
         not raw_file_path
         or raw_file_path.startswith("/")
@@ -5038,11 +5049,221 @@ def create_github_remediation_pr(
         raise HTTPException(status_code=400, detail="Invalid repository file_path segments.")
     if not raw_file_path.lower().endswith((".tf", ".hcl")):
         raise HTTPException(status_code=400, detail="file_path must end with .tf or .hcl.")
+    return raw_file_path, path_segments
+
+
+def _validate_github_branch(raw_branch: Optional[str], *, field_name: str = "base_branch") -> str:
+    branch = (raw_branch or "").strip()
+    if not _GITHUB_BRANCH_PATTERN.match(branch) or ".." in branch:
+        raise HTTPException(status_code=400, detail=f"Invalid {field_name} name.")
+    return branch
+
+
+def _mask_github_token(token: str) -> str:
+    cleaned = (token or "").strip()
+    if not cleaned:
+        return ""
+    prefix = "github_pat_" if cleaned.startswith("github_pat_") else cleaned[:4]
+    if len(cleaned) >= len(prefix) + 8:
+        return f"{prefix}••••{cleaned[-4:]}"
+    if len(cleaned) >= 6:
+        return f"••••{cleaned[-2:]}"
+    return "••••"
+
+
+def _resolve_github_connection(
+    db: Session,
+    uid: str,
+    connection_id: Optional[int],
+) -> Optional[AwsConnection]:
+    if connection_id is not None:
+        return _resolve_owned_connection(db, uid, connection_id)
+    return _active_connection(db, uid)
+
+
+def _get_github_integration(
+    db: Session,
+    uid: str,
+    connection_id: Optional[int],
+) -> Optional[GitHubIntegration]:
+    query = db.query(GitHubIntegration).filter(GitHubIntegration.user_id == uid)
+    if connection_id is None:
+        query = query.filter(GitHubIntegration.connection_id.is_(None))
+    else:
+        query = query.filter(GitHubIntegration.connection_id == connection_id)
+    return query.order_by(GitHubIntegration.updated_at.desc(), GitHubIntegration.id.desc()).first()
+
+
+def _serialize_github_config(cfg: GitHubIntegration) -> dict:
+    has_token = bool((cfg.token_encrypted or "").strip())
+    return {
+        "id": cfg.id,
+        "connection_id": cfg.connection_id,
+        "role_arn": cfg.role_arn,
+        "repo": cfg.repo or "",
+        "base_branch": cfg.base_branch or "main",
+        "file_path": cfg.file_path or "",
+        "has_token": has_token,
+        "token_preview": (cfg.token_preview or "••••") if has_token else None,
+        "created_at": format_datetime(cfg.created_at),
+        "updated_at": format_datetime(cfg.updated_at),
+    }
+
+
+@app.get("/api/integrations/github/config")
+def get_github_integration_config(
+    connection_id: Optional[int] = Query(None),
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_tenant_db),
+):
+    """Return saved GitHub PR defaults and masked credential status for an AWS connection."""
+    uid = current_user["uid"]
+    _require_feature(db, uid, "github_pr")
+    conn = _resolve_github_connection(db, uid, connection_id)
+    target_conn_id = conn.id if conn else None
+    cfg = _get_github_integration(db, uid, target_conn_id)
+    return JSONResponse(content={
+        "status": "success",
+        "connection_id": target_conn_id,
+        "config": _serialize_github_config(cfg) if cfg else None,
+    })
+
+
+@app.put("/api/integrations/github/config")
+def upsert_github_integration_config(
+    request: GitHubConfigRequest,
+    current_user: dict = Depends(rate_limit(20, 300, "github_config")),
+    db: Session = Depends(get_tenant_db),
+):
+    """Save or update per-connection GitHub PR defaults and an optional encrypted token."""
+    uid = current_user["uid"]
+    _require_feature(db, uid, "github_pr")
+    conn = _resolve_github_connection(db, uid, request.connection_id)
+    target_conn_id = conn.id if conn else None
+
+    repo = _validate_github_repo(request.repo)
+    raw_file_path, _ = _validate_github_file_path(request.file_path)
+    base_branch = _validate_github_branch(request.base_branch or "main", field_name="base_branch")
+
+    raw_token = (request.github_token or "").strip()
+    encrypted_token: Optional[str] = None
+    token_preview: Optional[str] = None
+    if raw_token and not request.revoke_token:
+        if not crypto_configured():
+            raise HTTPException(
+                status_code=503,
+                detail="Secret encryption key is not configured for GitHub credentials.",
+            )
+        encrypted_token = encrypt_secret(raw_token)
+        token_preview = _mask_github_token(raw_token)
+
+    try:
+        cfg = _get_github_integration(db, uid, target_conn_id)
+        if cfg is None:
+            cfg = GitHubIntegration(
+                user_id=uid,
+                connection_id=target_conn_id,
+                role_arn=conn.role_arn if conn else None,
+                repo=repo,
+                base_branch=base_branch,
+                file_path=raw_file_path,
+                token_encrypted=None if request.revoke_token else encrypted_token,
+                token_preview=None if request.revoke_token else token_preview,
+            )
+            db.add(cfg)
+        else:
+            cfg.role_arn = conn.role_arn if conn else cfg.role_arn
+            cfg.repo = repo
+            cfg.base_branch = base_branch
+            cfg.file_path = raw_file_path
+            if request.revoke_token:
+                cfg.token_encrypted = None
+                cfg.token_preview = None
+            elif encrypted_token is not None:
+                cfg.token_encrypted = encrypted_token
+                cfg.token_preview = token_preview
+            cfg.updated_at = utcnow()
+        db.commit()
+        db.refresh(cfg)
+        return JSONResponse(content={
+            "status": "success",
+            "config": _serialize_github_config(cfg),
+        })
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Failed to save GitHub integration config for %s", uid)
+        _safe_rollback(db)
+        raise HTTPException(status_code=500, detail="Could not save GitHub integration settings.")
+
+
+@app.delete("/api/integrations/github/config")
+def delete_github_integration_config(
+    connection_id: Optional[int] = Query(None),
+    token_only: bool = Query(False),
+    current_user: dict = Depends(get_current_user),
+    db: Session = Depends(get_tenant_db),
+):
+    """Delete saved GitHub defaults/token (or revoke only the saved token when token_only=true)."""
+    uid = current_user["uid"]
+    _require_feature(db, uid, "github_pr")
+    conn = _resolve_github_connection(db, uid, connection_id)
+    target_conn_id = conn.id if conn else None
+    try:
+        cfg = _get_github_integration(db, uid, target_conn_id)
+        if cfg is None:
+            raise HTTPException(status_code=404, detail="GitHub integration settings not found.")
+        if token_only:
+            cfg.token_encrypted = None
+            cfg.token_preview = None
+            cfg.updated_at = utcnow()
+            db.commit()
+            db.refresh(cfg)
+            return JSONResponse(content={
+                "status": "success",
+                "message": "Saved GitHub token revoked.",
+                "config": _serialize_github_config(cfg),
+            })
+        db.delete(cfg)
+        db.commit()
+        return JSONResponse(content={
+            "status": "success",
+            "message": "GitHub integration settings deleted.",
+        })
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Failed to delete GitHub integration config for %s", uid)
+        _safe_rollback(db)
+        raise HTTPException(status_code=500, detail="Could not delete GitHub integration settings.")
+
+
+@app.post("/api/integrations/github/pr")
+def create_github_remediation_pr(
+    request: GitHubPRRequest,
+    current_user: dict = Depends(rate_limit(10, 300, "github_pr")),
+    db: Session = Depends(get_tenant_db),
+):
+    """Open a GitHub PR with a safe remediation proposal under ``.tuff/remediations/*.md``."""
+    uid = current_user["uid"]
+    _require_feature(db, uid, "github_pr")
+
+    conn = _resolve_github_connection(db, uid, request.connection_id)
+    target_conn_id = conn.id if conn else None
+    saved_cfg = _get_github_integration(db, uid, target_conn_id)
+
+    repo = _validate_github_repo(request.repo or (saved_cfg.repo if saved_cfg else ""))
+    raw_file_path, path_segments = _validate_github_file_path(
+        request.file_path or (saved_cfg.file_path if saved_cfg else "")
+    )
     encoded_file_path = "/".join(quote(seg, safe="") for seg in path_segments)
 
-    base_branch = (request.base_branch or "main").strip()
-    if not _GITHUB_BRANCH_PATTERN.match(base_branch) or ".." in base_branch:
-        raise HTTPException(status_code=400, detail="Invalid base_branch name.")
+    raw_base_branch = (
+        request.base_branch
+        if request.base_branch is not None and request.base_branch.strip()
+        else (saved_cfg.base_branch if saved_cfg and saved_cfg.base_branch else "main")
+    )
+    base_branch = _validate_github_branch(raw_base_branch, field_name="base_branch")
     encoded_base_branch = "/".join(quote(seg, safe="") for seg in base_branch.split("/"))
 
     terraform_diff = (request.terraform_diff or "").strip()
@@ -5050,6 +5271,14 @@ def create_github_remediation_pr(
         raise HTTPException(status_code=400, detail="terraform_diff must not be empty.")
 
     github_token = (request.github_token or "").strip()
+    if not github_token and saved_cfg and (saved_cfg.token_encrypted or "").strip():
+        try:
+            github_token = decrypt_secret(saved_cfg.token_encrypted)
+        except CryptoError:
+            raise HTTPException(
+                status_code=503,
+                detail="Saved GitHub token could not be decrypted. Please re-save or enter a token.",
+            )
     if not github_token:
         raise HTTPException(status_code=400, detail="github_token is required.")
 

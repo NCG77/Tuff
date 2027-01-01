@@ -65,6 +65,20 @@ export interface AwsOnboardingData {
   connections: AwsConnectionItem[];
 }
 
+/** Saved per-connection GitHub PR defaults and masked token status from `/api/integrations/github/config`. */
+export interface GitHubIntegrationConfig {
+  id: number;
+  connection_id?: number | null;
+  role_arn?: string | null;
+  repo: string;
+  base_branch: string;
+  file_path: string;
+  has_token: boolean;
+  token_preview?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
 /** Outbound Slack, Discord, or Email notification channel registered via `/api/integrations/notifications`. */
 export interface NotificationChannel {
   id: string | number;
