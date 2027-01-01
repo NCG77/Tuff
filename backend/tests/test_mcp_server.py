@@ -1820,7 +1820,7 @@ class TestMCPHttpMultiTenantHardening:
         assert call_kwargs["FinalDBSnapshotIdentifier"].startswith("tuff-final-db-idle-")
 
     def test_http_ai_quota_enforced_and_refunded_on_failure(self, http_db):
-        month = mcp_server._utcnow_naive().strftime("%Y-%m")
+        month = mcp_server.utcnow().strftime("%Y-%m")
         self._seed_subscription(http_db, "tenant-ai-free", tier="free", ai_month=month, ai_used=15)
 
         with patch("mcp_server.ai_insights.ai_configured", return_value=True), \
@@ -1849,7 +1849,7 @@ class TestMCPHttpMultiTenantHardening:
 
     @patch("mcp_server.AWSEngine")
     def test_http_audit_ai_quota_exhausted_returns_402(self, mock_engine_cls, http_db):
-        month = mcp_server._utcnow_naive().strftime("%Y-%m")
+        month = mcp_server.utcnow().strftime("%Y-%m")
         self._seed_connection(
             http_db,
             user_id="tenant-audit-ai",
@@ -1910,7 +1910,7 @@ class TestMCPHttpMultiTenantHardening:
         assert res["error"] == "Remediation failed. Verify resource state and permissions."
 
     def test_pro_tier_maps_to_startup_ai_limit(self, http_db):
-        month = mcp_server._utcnow_naive().strftime("%Y-%m")
+        month = mcp_server.utcnow().strftime("%Y-%m")
         self._seed_subscription(http_db, "tenant-pro", tier="pro", ai_month=month, ai_used=49_999)
         reserved, _ = mcp_server._reserve_ai_quota("tenant-pro", 2, partial=True)
         assert reserved == 1

@@ -502,14 +502,17 @@ class AwsPriceCache(Base):
     fetched_at = Column(DateTime, nullable=False, default=utcnow)
 
 
-def _get_session_dialect_name(db: Session) -> str | None:
+def get_session_dialect_name(db: Session) -> str | None:
     bind = getattr(db, "bind", None)
-    if bind is None:
-        try:
-            bind = db.get_bind()
-        except Exception:
-            bind = None
-    return bind.dialect.name if bind is not None else None
+    name = getattr(getattr(bind, "dialect", None), "name", None)
+    if isinstance(name, str):
+        return name
+    try:
+        bind = db.get_bind()
+    except Exception:
+        bind = None
+    name = getattr(getattr(bind, "dialect", None), "name", None)
+    return name if isinstance(name, str) else None
 
 
 def set_rls_user_context(db: Session, user_id: str) -> None:
@@ -517,7 +520,7 @@ def set_rls_user_context(db: Session, user_id: str) -> None:
 
     Safe no-op on SQLite and other non-PostgreSQL backends.
     """
-    if _get_session_dialect_name(db) == "postgresql":
+    if get_session_dialect_name(db) == "postgresql":
         db.execute(
             text("SELECT set_config('app.current_user_id', :uid, true)"),
             {"uid": user_id},
@@ -531,7 +534,7 @@ def clear_rls_user_context(db: Session) -> None:
     """
     if hasattr(db, "info"):
         db.info.pop("rls_user_id", None)
-    if _get_session_dialect_name(db) == "postgresql":
+    if get_session_dialect_name(db) == "postgresql":
         in_tx = True
         in_transaction = getattr(db, "in_transaction", None)
         if callable(in_transaction):

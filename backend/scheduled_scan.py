@@ -20,6 +20,7 @@ from db import (
     SessionLocal,
     UserSubscription,
     bind_rls_user,
+    get_session_dialect_name,
     init_db,
     utcnow,
 )
@@ -59,14 +60,6 @@ def _get_lease_seconds(override: Optional[int] = None) -> int:
     if override is not None:
         return max(1, int(override))
     return _get_positive_int_env("SCHEDULED_SCAN_LEASE_SECONDS", _DEFAULT_LEASE_SECONDS)
-
-
-def _session_dialect_name(db: Session) -> Optional[str]:
-    try:
-        bind = db.get_bind()
-    except Exception:
-        bind = getattr(db, "bind", None)
-    return bind.dialect.name if bind is not None else None
 
 
 def _uses_static_pool(factory) -> bool:
@@ -169,7 +162,7 @@ def _claim_due_schedules(
         (ScanSchedule.lease_expires_at.is_(None)) | (ScanSchedule.lease_expires_at <= now),
     )
 
-    if _session_dialect_name(db) == "postgresql":
+    if get_session_dialect_name(db) == "postgresql":
         rows = (
             db.query(ScanSchedule)
             .filter(*due_conditions)

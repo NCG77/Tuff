@@ -344,8 +344,8 @@ def test_restricted_features_require_upgrade(isolated_api, tier):
 def test_monthly_allowance_resets_and_includes_paid_plans():
     for tier, limit in (("free", 15), ("indie", 10000), ("pro", 50000), ("agency", 200000)):
         user = UserSubscription(subscription_tier=tier, ai_used=limit, ai_month="2026-12")
-        assert app_module._monthly_remaining(user, "2026-12") == 0
-        assert app_module._monthly_remaining(user, "2027-01") == limit
+        assert app_module.monthly_ai_remaining(user, "2026-12") == 0
+        assert app_module.monthly_ai_remaining(user, "2027-01") == limit
 
 
 def test_scan_budget_counts_only_ai_and_preserves_deferred_findings(isolated_api):

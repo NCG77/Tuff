@@ -166,7 +166,7 @@ def monthly_ai_remaining(record: UserSubscription, month: str) -> int:
     return max(0, limit - used)
 
 
-def _lock_subscription(db: Session, uid: str) -> UserSubscription:
+def lock_subscription(db: Session, uid: str) -> UserSubscription:
     return (
         db.query(UserSubscription)
         .filter_by(user_id=uid)
@@ -192,7 +192,7 @@ def reserve_ai_quota(
     if requested <= 0:
         return 0, active_month
 
-    record = _lock_subscription(db, uid)
+    record = lock_subscription(db, uid)
     if record.ai_month != active_month:
         record.ai_month = active_month
         record.ai_used = 0
@@ -216,7 +216,7 @@ def refund_ai_quota(
     if amount <= 0:
         return
     try:
-        record = _lock_subscription(db, uid)
+        record = lock_subscription(db, uid)
         if record.ai_month == month:
             record.ai_used = max(0, (record.ai_used or 0) - int(amount))
         db.commit()
@@ -230,14 +230,14 @@ def refund_ai_quota(
 
 def deduct_credits(db: Session, uid: str, amount: int) -> int:
     """Atomically deduct ``amount`` credits under a short row lock."""
-    record = _lock_subscription(db, uid)
+    record = lock_subscription(db, uid)
     if amount > 0:
         record.credits = max(0, (record.credits or 0) - int(amount))
     db.commit()
     return record.credits or 0
 
 
-def _aws_error_code(exc: Exception) -> str:
+def aws_error_code(exc: Exception) -> str:
     resp = getattr(exc, "response", None)
     if isinstance(resp, dict):
         err = resp.get("Error") or {}
@@ -252,7 +252,7 @@ def is_fatal_aws_auth_error(exc: Exception) -> bool:
 
     if isinstance(exc, (NoCredentialsError, PartialCredentialsError)):
         return True
-    code = _aws_error_code(exc)
+    code = aws_error_code(exc)
     if code in {
         "InvalidClientTokenId",
         "SignatureDoesNotMatch",

@@ -16,7 +16,7 @@ import logging
 import os
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta, timezone
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -175,10 +175,6 @@ def get_pricing_location(region: str) -> Optional[str]:
     return _REGION_TO_LOCATION.get(_normalize_region(region))
 
 
-def _utcnow_naive() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
-
-
 def _get_cached_memory(
     service: str, region: str, sku_key: str
 ) -> Optional[tuple[Optional[float], Optional[float]]]:
@@ -240,7 +236,9 @@ def _get_cached_db(
         fetched = row.fetched_at
         if fetched.tzinfo is not None:
             fetched = fetched.astimezone(timezone.utc).replace(tzinfo=None)
-        if (_utcnow_naive() - fetched) > timedelta(days=CACHE_TTL_DAYS):
+        from db import utcnow  # type: ignore
+
+        if (utcnow() - fetched) > timedelta(days=CACHE_TTL_DAYS):
             return None
         return row.hourly_usd, row.monthly_usd
     except Exception as exc:
@@ -262,7 +260,9 @@ def _set_cached_db(
     if model is None:
         return
     try:
-        now = _utcnow_naive()
+        from db import utcnow  # type: ignore
+
+        now = utcnow()
         row = (
             db.query(model)
             .filter(
