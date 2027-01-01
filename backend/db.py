@@ -220,6 +220,19 @@ class UserSubscription(Base):
     paid_cycles = Column(Integer)
     paid_until = Column(DateTime)
     cancel_requested = Column(Boolean)
+    pending_upgrade_provider = Column(String, nullable=True)
+    pending_upgrade_subscription_id = Column(String, nullable=True, index=True)
+    pending_upgrade_plan_id = Column(String, nullable=True)
+    pending_upgrade_tier = Column(String, nullable=True)
+    pending_upgrade_cycle = Column(String, nullable=True)
+    pending_upgrade_currency = Column(String, nullable=True)
+    pending_upgrade_approval_url = Column(String, nullable=True)
+    pending_upgrade_prior_provider = Column(String, nullable=True)
+    pending_upgrade_prior_subscription_id = Column(String, nullable=True)
+    pending_upgrade_created_at = Column(DateTime, nullable=True)
+    prior_subscription_provider = Column(String, nullable=True)
+    prior_subscription_id = Column(String, nullable=True)
+    prior_subscription_cancel_status = Column(String, nullable=True)
 
     @property
     def effective_tier(self):
@@ -627,6 +640,19 @@ def _upgrade_scan_schema(connection):
             "paid_until": "TIMESTAMP", "cancel_requested": "BOOLEAN",
             "razorpay_subscription_id": "VARCHAR", "razorpay_customer_id": "VARCHAR",
             "paypal_subscription_id": "VARCHAR", "paypal_approval_url": "VARCHAR",
+            "pending_upgrade_provider": "VARCHAR",
+            "pending_upgrade_subscription_id": "VARCHAR",
+            "pending_upgrade_plan_id": "VARCHAR",
+            "pending_upgrade_tier": "VARCHAR",
+            "pending_upgrade_cycle": "VARCHAR",
+            "pending_upgrade_currency": "VARCHAR",
+            "pending_upgrade_approval_url": "VARCHAR",
+            "pending_upgrade_prior_provider": "VARCHAR",
+            "pending_upgrade_prior_subscription_id": "VARCHAR",
+            "pending_upgrade_created_at": "TIMESTAMP",
+            "prior_subscription_provider": "VARCHAR",
+            "prior_subscription_id": "VARCHAR",
+            "prior_subscription_cancel_status": "VARCHAR",
         }),
         ("scan_schedules", {
             "lease_owner": "VARCHAR",
