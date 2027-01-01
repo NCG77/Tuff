@@ -14,24 +14,24 @@
     "check:public-bundles": "node scripts/check-public-bundles.mjs"
   },
   "dependencies": {
-    "@firebase/app": "^0.14.12",
-    "@tanstack/react-virtual": "^3.14.32",
+    "@firebase/app": "^0.16.8",
+    "@tanstack/react-virtual": "^3.15.5",
     "firebase": "^12.13.0",
-    "lucide-react": "^1.17.0",
-    "next": "16.4.5",
-    "react": "19.2.4",
-    "react-dom": "19.2.4"
+    "lucide-react": "^1.96.0",
+    "next": "16.5.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
   },
   "devDependencies": {
-    "@neon/config": "^1.14.17",
-    "@neon/env": "^2.1.20",
+    "@neon/config": "^1.20.1",
+    "@neon/env": "^2.2.2",
     "@next/bundle-analyzer": "^16.4.5",
     "@tailwindcss/postcss": "^4",
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9",
-    "eslint-config-next": "16.4.5",
+    "eslint-config-next": "16.5.3",
     "tailwindcss": "^4",
     "typescript": "^5",
     "vitest": "^4.1.12"
