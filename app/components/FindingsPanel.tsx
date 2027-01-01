@@ -1,11 +1,25 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useVirtualizer } from "@tanstack/react-virtual";
-import styles from "@/app/src/main_page/page.module.css";
+"use client";
+
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import dynamic from "next/dynamic";
+import styles from "@/app/src/(auth)/main_page/page.module.css";
+import { getAccessibleTabId } from "@/app/components/AccessibleTabs";
 import TabFilters from "@/app/components/TabFilters";
-import CodeDrawer, { generateTerraformFallback } from "@/app/components/CodeDrawer";
-import ReportBuilderModal from "@/app/components/ReportBuilderModal";
-import DriftDrawer from "@/app/components/DriftDrawer";
+import AccessibleDialog from "@/app/components/AccessibleDialog";
+import { useFocusTrap } from "@/app/components/useFocusTrap";
+import DataTable, { type DataTableColumn } from "@/app/components/DataTable";
+
+const CodeDrawer = dynamic(() => import("@/app/components/CodeDrawer"), {
+  ssr: false,
+});
+const ReportBuilderModal = dynamic(() => import("@/app/components/ReportBuilderModal"), {
+  ssr: false,
+});
+const DriftDrawer = dynamic(() => import("@/app/components/DriftDrawer"), {
+  ssr: false,
+});
 import { useAuth } from "@/app/context/AuthContext";
+import { useLiveAnnouncer } from "@/app/context/LiveAnnouncerContext";
 import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
 import { formatCurrency } from "@/app/lib/format";
 import {
@@ -162,10 +176,11 @@ const DESTRUCTIVE_TYPE_MARKERS = [
 ] as const;
 
 const EMPTY_BLOCKERS: readonly string[] = [];
+export const VIRTUALIZATION_THRESHOLD = 50;
 const VIRTUAL_ROW_ESTIMATE_PX = 68;
 const VIRTUAL_ROW_OVERSCAN = 6;
-const VIRTUAL_ROW_GAP = 8;
-const INITIAL_VIEWPORT_RECT = { width: 1000, height: 600 } as const;
+const FINDINGS_VIRTUAL_GRID_COLUMNS =
+  "minmax(180px, 2.2fr) minmax(140px, 1.4fr) minmax(95px, 0.9fr) minmax(80px, 0.8fr) minmax(85px, 0.8fr) minmax(65px, 0.6fr) minmax(160px, 1.6fr)";
 
 export function isDestructive(finding: Finding): boolean {
   if (finding.reversible === false) return true;
@@ -240,11 +255,6 @@ function approveButtonLabel(finding: Finding): string {
   return "Approve";
 }
 
-function buildFallbackPrDiff(finding: Finding): string {
-  if (finding.terraform_diff?.trim()) return finding.terraform_diff.trim();
-  return generateTerraformFallback(finding);
-}
-
 type AuthUser = ReturnType<typeof useAuth>["user"];
 
 export interface ConfirmationState {
@@ -257,141 +267,133 @@ export interface ConfirmationState {
   preflight: ExecuteConfirmation | null;
 }
 
-export interface FindingRowProps {
+export interface FindingIdCellProps {
+  finding: Finding;
+  isSelected: boolean;
+  onSelect: (finding: Finding) => void;
+}
+
+export const FindingIdCell = memo(function FindingIdCell({
+  finding,
+  isSelected,
+  onSelect,
+}: FindingIdCellProps) {
+  return (
+    <div className={styles.findingIdCell}>
+      <button
+        type="button"
+        className={styles.findingIdBtn}
+        onClick={() => onSelect(finding)}
+        aria-label={`Inspect ${finding.type} on ${finding.id}`}
+        aria-expanded={isSelected}
+      >
+        {finding.id}
+      </button>
+      <div className={styles.findingInst}>{finding.inst}</div>
+    </div>
+  );
+});
+
+export interface FindingActionCellProps {
   finding: Finding;
   activeJob?: RemediationJob;
   isApproved: boolean;
   canRunDestructive: boolean;
-  onSelect: (finding: Finding) => void;
   onRequestApproval: (finding: Finding, actionType?: string, targetType?: string) => void;
   onDismiss: (uid: string, finding: Finding) => void;
 }
 
-export const FindingRow = memo(function FindingRow({
+export const FindingActionCell = memo(function FindingActionCell({
   finding,
   activeJob,
   isApproved,
   canRunDestructive,
-  onSelect,
   onRequestApproval,
   onDismiss,
-}: FindingRowProps) {
+}: FindingActionCellProps) {
   const actionable = isActionable(finding);
   const destructive = actionable ? isDestructive(finding) : false;
   const snapshot = actionable ? false : isSnapshotFinding(finding);
   const blockers = actionable || snapshot ? EMPTY_BLOCKERS : blockerLines(finding);
 
   return (
-    <div
-      className={styles.findingRow}
-      onClick={() => onSelect(finding)}
-      role="button"
-      tabIndex={0}
-      onKeyDown={(e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          onSelect(finding);
-        }
-      }}
-      aria-label={`${finding.type} on ${finding.id}`}
-    >
-      <div className={styles.findingIdWrapper}>
-        <div className={styles.findingId}>{finding.id}</div>
-        <div className={styles.findingInst}>{finding.inst}</div>
-      </div>
-      <div>
-        <span className={styles.badge}>{finding.type}</span>
-      </div>
-      <div className={styles.findingRegion} data-label="Region">
-        {finding.region}
-      </div>
-      <div className={styles.findingCost} data-label="Cost">
-        {finding.cur}
-      </div>
-      <div className={styles.findingSave} data-label="Savings">
-        {finding.save}
-      </div>
-      <div className={styles.findingCpu} data-label="CPU">
-        {finding.cpu}
-      </div>
-      <div className={styles.actionButtons} onClick={(e) => e.stopPropagation()}>
-        {activeJob ? (
-          <span className={styles.executingStatus}>
-            ⚙ {activeJob.status.toUpperCase()}…
-          </span>
-        ) : isApproved ? (
-          <span className={styles.executingStatus}>⚙ EXECUTING...</span>
-        ) : (
-          <>
-            {actionable ? (
-              <button
-                type="button"
-                className={styles.approveBtn}
-                onClick={() => onRequestApproval(finding)}
-                title={
-                  destructive && !canRunDestructive
-                    ? "Requires Startup or Agency plan"
-                    : `Tuff will ${actionSummary(finding)}`
-                }
-              >
-                {approveButtonLabel(finding)}
-                {destructive && !canRunDestructive ? " (Startup+)" : ""}
-              </button>
-            ) : (
-              <span
-                title={
-                  snapshot
-                    ? "Manual review only — verify AMI/backup dependencies before deleting snapshots"
-                    : blockers.length
-                      ? `Blocked: ${blockers.join(", ")}`
-                      : "Informational only — Tuff will not change this resource"
-                }
-                className={styles.statusLabel}
-              >
-                {snapshot
-                  ? "Manual review"
-                  : finding.metrics?.is_default || finding.remediation_mode === "informational"
-                    ? "Info only"
-                    : "Blocked"}
-              </span>
-            )}
-            {actionable && finding.type.includes("EC2") && (
-              <select
-                aria-label={`Choose another action for ${finding.id}`}
-                className={styles.moreActionsSelect}
-                defaultValue=""
-                onChange={(e) => {
-                  const val = e.target.value;
-                  e.target.value = "";
-                  if (!val) return;
-                  if (val === "delete") {
-                    onRequestApproval(finding, "delete_instance");
-                  } else {
-                    onRequestApproval(finding, "scale_instance", val);
-                  }
-                }}
-              >
-                <option value="">More actions…</option>
-                <option value="t3.nano">Resize to t3.nano</option>
-                <option value="t3.micro">Resize to t3.micro</option>
-                <option value="t3.small">Resize to t3.small</option>
-                <option value="t3.medium">Resize to t3.medium</option>
-                <option value="t3.large">Resize to t3.large</option>
-                <option value="delete">Terminate instance</option>
-              </select>
-            )}
+    <div className={styles.actionButtons}>
+      {activeJob ? (
+        <span className={styles.executingStatus}>
+          ⚙ {activeJob.status.toUpperCase()}…
+        </span>
+      ) : isApproved ? (
+        <span className={styles.executingStatus}>⚙ EXECUTING...</span>
+      ) : (
+        <>
+          {actionable ? (
             <button
               type="button"
-              className={styles.dismissBtn}
-              onClick={() => onDismiss(finding.uid, finding)}
-              aria-label={`Dismiss finding for ${finding.id}`}
-              title="Dismiss this finding"
+              className={styles.approveBtn}
+              onClick={() => onRequestApproval(finding)}
+              title={
+                destructive && !canRunDestructive
+                  ? "Requires Startup or Agency plan"
+                  : `Tuff will ${actionSummary(finding)}`
+              }
             >
-              ✕
+              {approveButtonLabel(finding)}
+              {destructive && !canRunDestructive ? " (Startup+)" : ""}
             </button>
-          </>
-        )}
-      </div>
+          ) : (
+            <span
+              title={
+                snapshot
+                  ? "Manual review only — verify AMI/backup dependencies before deleting snapshots"
+                  : blockers.length
+                    ? `Blocked: ${blockers.join(", ")}`
+                    : "Informational only — Tuff will not change this resource"
+              }
+              className={styles.statusLabel}
+            >
+              {snapshot
+                ? "Manual review"
+                : finding.metrics?.is_default || finding.remediation_mode === "informational"
+                  ? "Info only"
+                  : "Blocked"}
+            </span>
+          )}
+          {actionable && finding.type.includes("EC2") && (
+            <select
+              aria-label={`Choose another action for ${finding.id}`}
+              className={styles.moreActionsSelect}
+              defaultValue=""
+              onChange={(e) => {
+                const val = e.target.value;
+                e.target.value = "";
+                if (!val) return;
+                if (val === "delete") {
+                  onRequestApproval(finding, "delete_instance");
+                } else {
+                  onRequestApproval(finding, "scale_instance", val);
+                }
+              }}
+            >
+              <option value="">More actions…</option>
+              <option value="t3.nano">Resize to t3.nano</option>
+              <option value="t3.micro">Resize to t3.micro</option>
+              <option value="t3.small">Resize to t3.small</option>
+              <option value="t3.medium">Resize to t3.medium</option>
+              <option value="t3.large">Resize to t3.large</option>
+              <option value="delete">Terminate instance</option>
+            </select>
+          )}
+          <button
+            type="button"
+            className={styles.dismissBtn}
+            onClick={() => onDismiss(finding.uid, finding)}
+            aria-label={`Dismiss finding for ${finding.id}`}
+            title="Dismiss this finding"
+          >
+            ✕
+          </button>
+        </>
+      )}
     </div>
   );
 });
@@ -415,16 +417,6 @@ export const ConfirmationModal = memo(function ConfirmationModal({
 }: ConfirmationModalProps) {
   const [typedResourceId, setTypedResourceId] = useState("");
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
-
   const preflight = confirmation.preflight;
   const requiresTypedId = Boolean(preflight?.is_destructive);
   const matchesTypedId =
@@ -436,107 +428,102 @@ export const ConfirmationModal = memo(function ConfirmationModal({
     matchesTypedId;
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="confirm-title"
-      className={styles.confirmOverlay}
-      onClick={onClose}
+    <AccessibleDialog
+      isOpen
+      onClose={onClose}
+      ariaLabelledBy="confirm-title"
+      backdropClassName={styles.confirmOverlay}
+      dialogClassName={styles.confirmDialog}
     >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className={styles.confirmDialog}
-      >
-        <h3 id="confirm-title" className={styles.confirmTitle}>
-          {requiresTypedId ? "Confirm Destructive Action" : "Confirm Remediation"}
-        </h3>
-        <p className={styles.confirmMessage}>{confirmation.message}</p>
+      <h3 id="confirm-title" className={styles.confirmTitle}>
+        {requiresTypedId ? "Confirm Destructive Action" : "Confirm Remediation"}
+      </h3>
+      <p className={styles.confirmMessage}>{confirmation.message}</p>
 
-        {confirmation.loading && (
-          <p role="status" className={styles.statMuted}>
-            Running read-only preflight check…
-          </p>
-        )}
+      {confirmation.loading && (
+        <p role="status" className={styles.statMuted}>
+          Running read-only preflight check…
+        </p>
+      )}
 
-        {confirmation.error && (
-          <p role="alert" className={styles.awsError}>
-            {confirmation.error}
-          </p>
-        )}
+      {confirmation.error && (
+        <p role="alert" className={styles.awsError}>
+          {confirmation.error}
+        </p>
+      )}
 
-        {preflight && (
-          <div style={{ display: "flex", flexDirection: "column", gap: "0.65rem", marginBottom: "1rem" }}>
-            <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
-              <span className={styles.badge}>
-                {preflight.is_destructive ? "Destructive" : "Reversible"}
-              </span>
-              <span className={styles.badge}>
-                {preflight.snapshot_available ? "Snapshot available" : "No automatic snapshot"}
-              </span>
-            </div>
-
-            {preflight.warning && (
-              <div className={`${styles.insightBox} ${styles.insightBoxDanger}`} style={{ margin: 0 }}>
-                <div className={`${styles.insightLabel} ${styles.insightLabelDanger}`}>Warning</div>
-                <p className={styles.insightText}>{preflight.warning}</p>
-              </div>
-            )}
-
-            {preflight.rollback_note && (
-              <div className={styles.insightBox} style={{ margin: 0 }}>
-                <div className={styles.insightLabel}>Rollback Note</div>
-                <p className={styles.insightText}>{preflight.rollback_note}</p>
-              </div>
-            )}
-
-            {requiresTypedId && (
-              <div className={styles.formGroup}>
-                <label htmlFor="confirm-resource-id-input">
-                  Type <code>{confirmation.finding.id}</code> to confirm
-                </label>
-                <input
-                  id="confirm-resource-id-input"
-                  type="text"
-                  autoComplete="off"
-                  spellCheck={false}
-                  value={typedResourceId}
-                  onChange={(e) => setTypedResourceId(e.target.value)}
-                  placeholder={confirmation.finding.id}
-                  className={styles.formInput}
-                />
-              </div>
-            )}
+      {preflight && (
+        <div style={{ display: "flex", flexDirection: "column", gap: "0.65rem", marginBottom: "1rem" }}>
+          <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+            <span className={styles.badge}>
+              {preflight.is_destructive ? "Destructive" : "Reversible"}
+            </span>
+            <span className={styles.badge}>
+              {preflight.snapshot_available ? "Snapshot available" : "No automatic snapshot"}
+            </span>
           </div>
-        )}
 
-        <div className={styles.confirmActions}>
-          <button
-            type="button"
-            onClick={onClose}
-            className={styles.confirmCancelBtn}
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            disabled={!canProceed}
-            onClick={() => {
-              if (!preflight?.confirmation_token) return;
-              onConfirm(
-                confirmation.finding.uid,
-                confirmation.actionType,
-                confirmation.targetType,
-                preflight.confirmation_token,
-                requiresTypedId ? typedResourceId.trim() : undefined,
-              );
-            }}
-            className={styles.confirmProceedBtn}
-          >
-            {requiresTypedId ? "Confirm & Execute" : "Yes, continue"}
-          </button>
+          {preflight.warning && (
+            <div className={`${styles.insightBox} ${styles.insightBoxDanger}`} style={{ margin: 0 }}>
+              <div className={`${styles.insightLabel} ${styles.insightLabelDanger}`}>Warning</div>
+              <p className={styles.insightText}>{preflight.warning}</p>
+            </div>
+          )}
+
+          {preflight.rollback_note && (
+            <div className={styles.insightBox} style={{ margin: 0 }}>
+              <div className={styles.insightLabel}>Rollback Note</div>
+              <p className={styles.insightText}>{preflight.rollback_note}</p>
+            </div>
+          )}
+
+          {requiresTypedId && (
+            <div className={styles.formGroup}>
+              <label htmlFor="confirm-resource-id-input">
+                Type <code>{confirmation.finding.id}</code> to confirm
+              </label>
+              <input
+                id="confirm-resource-id-input"
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                value={typedResourceId}
+                onChange={(e) => setTypedResourceId(e.target.value)}
+                placeholder={confirmation.finding.id}
+                className={styles.formInput}
+              />
+            </div>
+          )}
         </div>
+      )}
+
+      <div className={styles.confirmActions}>
+        <button
+          type="button"
+          onClick={onClose}
+          className={styles.confirmCancelBtn}
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          disabled={!canProceed}
+          onClick={() => {
+            if (!preflight?.confirmation_token) return;
+            onConfirm(
+              confirmation.finding.uid,
+              confirmation.actionType,
+              confirmation.targetType,
+              preflight.confirmation_token,
+              requiresTypedId ? typedResourceId.trim() : undefined,
+            );
+          }}
+          className={styles.confirmProceedBtn}
+        >
+          {requiresTypedId ? "Confirm & Execute" : "Yes, continue"}
+        </button>
       </div>
-    </div>
+    </AccessibleDialog>
   );
 });
 
@@ -584,6 +571,9 @@ export const GithubPrDrawer = memo(function GithubPrDrawer({
 
     try {
       const token = await user.getIdToken();
+      const terraformDiff =
+        finding.terraform_diff?.trim() ||
+        (await import("@/app/components/CodeDrawer")).generateTerraformFallback(finding);
       const res = await fetch(api.endpoints.githubPr, {
         method: "POST",
         headers: {
@@ -594,7 +584,7 @@ export const GithubPrDrawer = memo(function GithubPrDrawer({
           repo: prRepo.trim(),
           base_branch: prBaseBranch.trim() || "main",
           file_path: prFilePath.trim(),
-          terraform_diff: buildFallbackPrDiff(finding),
+          terraform_diff: terraformDiff,
           title: prTitle.trim() || `chore(tuff): remediate ${finding.id}`,
           github_token: prToken.trim(),
         }),
@@ -730,6 +720,7 @@ export const CloudTrailIamModal = memo(function CloudTrailIamModal({
   user,
   onClose,
 }: CloudTrailIamModalProps) {
+  const { announce } = useLiveAnnouncer();
   const [iamPrincipal, setIamPrincipal] = useState("");
   const [iamLookbackDays, setIamLookbackDays] = useState(30);
   const [generatingIam, setGeneratingIam] = useState(false);
@@ -739,19 +730,12 @@ export const CloudTrailIamModal = memo(function CloudTrailIamModal({
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
     return () => {
-      window.removeEventListener("keydown", onKeyDown);
       if (copyTimerRef.current) {
         clearTimeout(copyTimerRef.current);
       }
     };
-  }, [onClose]);
+  }, []);
 
   const handleGenerateLeastPrivilege = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -816,6 +800,7 @@ export const CloudTrailIamModal = memo(function CloudTrailIamModal({
     try {
       await navigator.clipboard.writeText(JSON.stringify(iamResult.policy, null, 2));
       setIamCopied(true);
+      announce("IAM policy JSON copied to clipboard");
       if (copyTimerRef.current) {
         clearTimeout(copyTimerRef.current);
       }
@@ -826,17 +811,13 @@ export const CloudTrailIamModal = memo(function CloudTrailIamModal({
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="iam-modal-title"
-      className={styles.confirmOverlay}
-      onClick={onClose}
+    <AccessibleDialog
+      isOpen
+      onClose={onClose}
+      ariaLabelledBy="iam-modal-title"
+      backdropClassName={styles.confirmOverlay}
+      dialogClassName={styles.iamModalDialog}
     >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className={styles.iamModalDialog}
-      >
         <div className={styles.iamModalHeader}>
           <div>
             <h3 id="iam-modal-title" className={styles.iamModalTitle}>
@@ -943,8 +924,7 @@ export const CloudTrailIamModal = memo(function CloudTrailIamModal({
               )}
           </div>
         )}
-      </div>
-    </div>
+    </AccessibleDialog>
   );
 });
 
@@ -969,6 +949,9 @@ export default function FindingsPanel({
   onDriftItemSnoozed,
 }: FindingsPanelProps) {
   const { user } = useAuth();
+  const { announce } = useLiveAnnouncer();
+  const filterTabsId = useId();
+  const findingsPanelId = `${filterTabsId}-panel`;
   const [regionFilter, setRegionFilter] = useState<string>("all");
 
   // Feature entitlement gates (stay unlocked while entitlements are still loading)
@@ -986,7 +969,53 @@ export default function FindingsPanel({
   const [showPrDrawer, setShowPrDrawer] = useState(false);
   const [showIamModal, setShowIamModal] = useState(false);
 
-  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const findingsListRef = useRef<HTMLDivElement | null>(null);
+  const detailPanelRef = useRef<HTMLDivElement | null>(null);
+
+  // Announce remediation execution state transitions (activeJobs and approved sets).
+  const hasMountedExecutionRef = useRef(false);
+  const prevJobStatusesRef = useRef<Record<string, string>>({});
+  const prevApprovedRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const nextJobStatuses: Record<string, string> = {};
+    if (activeJobs) {
+      for (const [uid, job] of Object.entries(activeJobs)) {
+        nextJobStatuses[uid] = job.status;
+      }
+    }
+
+    if (!hasMountedExecutionRef.current) {
+      hasMountedExecutionRef.current = true;
+      prevJobStatusesRef.current = nextJobStatuses;
+      prevApprovedRef.current = new Set(approved);
+      return;
+    }
+
+    const findResourceLabel = (uid: string) =>
+      findings.find((item) => item.uid === uid)?.id ?? uid;
+
+    const announcements: string[] = [];
+
+    for (const [uid, status] of Object.entries(nextJobStatuses)) {
+      if (prevJobStatusesRef.current[uid] !== status) {
+        announcements.push(`Remediation for ${findResourceLabel(uid)} is ${status}.`);
+      }
+    }
+
+    for (const uid of approved) {
+      if (!prevApprovedRef.current.has(uid) && !nextJobStatuses[uid]) {
+        announcements.push(`Executing remediation for ${findResourceLabel(uid)}.`);
+      }
+    }
+
+    prevJobStatusesRef.current = nextJobStatuses;
+    prevApprovedRef.current = new Set(approved);
+
+    if (announcements.length > 0) {
+      announce(announcements[announcements.length - 1]);
+    }
+  }, [activeJobs, approved, findings, announce]);
 
   const onDismissRef = useRef(onDismiss);
   useEffect(() => {
@@ -1005,6 +1034,13 @@ export default function FindingsPanel({
     },
     [onSelectFinding],
   );
+
+  useFocusTrap({
+    isOpen: Boolean(selectedFinding),
+    containerRef: detailPanelRef,
+    onEscape: () => handleSelectFinding(null),
+    fallbackFocusRef: findingsListRef,
+  });
 
   const handleCloseConfirmation = useCallback(() => {
     setConfirmation(null);
@@ -1031,6 +1067,7 @@ export default function FindingsPanel({
   const handleHumanize = async () => {
     if (!selectedFinding || !user) return;
     setIsHumanizing(true);
+    announce("Generating plain-English summary.");
     try {
       const token = await user.getIdToken();
       const res = await fetch(api.endpoints.humanize, {
@@ -1045,11 +1082,14 @@ export default function FindingsPanel({
       if (res.ok) {
         const data = await res.json();
         setHumanizedText(data.humanized_text);
+        announce("Plain-English summary ready.");
       } else {
         setHumanizedText(await extractErrorMessage(res, "Could not generate a plain-English summary."));
+        announce("Could not generate plain-English summary.");
       }
     } catch {
       setHumanizedText(networkErrorMessage());
+      announce("Could not generate plain-English summary.");
     } finally {
       setIsHumanizing(false);
     }
@@ -1167,23 +1207,6 @@ export default function FindingsPanel({
     [visibleFindings],
   );
 
-  // eslint-disable-next-line react-hooks/incompatible-library
-  const rowVirtualizer = useVirtualizer({
-    count: filteredFindings.length,
-    getScrollElement: () => scrollContainerRef.current,
-    estimateSize: () => VIRTUAL_ROW_ESTIMATE_PX,
-    overscan: VIRTUAL_ROW_OVERSCAN,
-    gap: VIRTUAL_ROW_GAP,
-    getItemKey: (index) => filteredFindings[index]?.uid ?? index,
-    initialRect: INITIAL_VIEWPORT_RECT,
-  });
-
-  useEffect(() => {
-    if (scrollContainerRef.current) {
-      scrollContainerRef.current.scrollTop = 0;
-    }
-  }, [regionFilter, effectiveTableFilter]);
-
   const requestApproval = useCallback(
     (finding: Finding, actionType?: string, targetType?: string) => {
       if (!isActionable(finding) && !actionType) {
@@ -1211,11 +1234,84 @@ export default function FindingsPanel({
     [defaultActionForFinding, canRunDestructive, onUpgradeClick, requestConfirmationPreflight],
   );
 
+  const selectedFindingUid = selectedFinding?.uid ?? null;
+
+  const tableColumns = useMemo<DataTableColumn<Finding>[]>(
+    () => [
+      {
+        id: "resource-id",
+        header: "Resource ID",
+        isRowHeader: true,
+        renderCell: (f) => (
+          <FindingIdCell
+            finding={f}
+            isSelected={selectedFindingUid === f.uid}
+            onSelect={handleSelectFinding}
+          />
+        ),
+      },
+      {
+        id: "type",
+        header: "Type",
+        renderCell: (f) => <span className={styles.badge}>{f.type}</span>,
+      },
+      {
+        id: "region",
+        header: "Region",
+        className: styles.findingRegion,
+        renderCell: (f) => f.region,
+      },
+      {
+        id: "cost",
+        header: "Cost",
+        className: styles.findingCost,
+        renderCell: (f) => f.cur,
+      },
+      {
+        id: "savings",
+        header: "Savings",
+        className: styles.findingSave,
+        renderCell: (f) => f.save,
+      },
+      {
+        id: "cpu",
+        header: "CPU",
+        className: styles.findingCpu,
+        renderCell: (f) => f.cpu,
+      },
+      {
+        id: "action",
+        header: "Action",
+        align: "right",
+        onCellClick: (e) => e.stopPropagation(),
+        renderCell: (f) => (
+          <FindingActionCell
+            finding={f}
+            activeJob={activeJobs?.[f.uid]}
+            isApproved={approved.has(f.uid)}
+            canRunDestructive={canRunDestructive}
+            onRequestApproval={requestApproval}
+            onDismiss={handleDismiss}
+          />
+        ),
+      },
+    ],
+    [
+      selectedFindingUid,
+      handleSelectFinding,
+      activeJobs,
+      approved,
+      canRunDestructive,
+      requestApproval,
+      handleDismiss,
+    ],
+  );
+
   return (
     <div className={`${styles.largeCard} ${styles.findingsCard}`}>
       <div className={`${styles.cardHeader} ${styles.findingsHeader}`}>
         <div className={styles.findingsTopRow}>
-          <h3>Cloud Resources Requiring Action</h3>
+          <h2>Cloud Resources Requiring Action</h2>
           <div className={styles.findingsControls}>
             {availableRegions.length > 1 && (
               <select
@@ -1335,65 +1431,73 @@ export default function FindingsPanel({
           allCount={allCount}
           costCount={costCount}
           securityCount={securityCount}
+          idPrefix={filterTabsId}
+          panelId={findingsPanelId}
         />
       </div>
 
-      <div className={styles.queueCols}>
-        <span className={styles.colLabel}>Resource ID</span>
-        <span className={styles.colLabel}>Type</span>
-        <span className={styles.colLabel}>Region</span>
-        <span className={styles.colLabel}>Cost</span>
-        <span className={styles.colLabel}>Savings</span>
-        <span className={styles.colLabel}>CPU</span>
-        <span className={styles.colLabel}>Action</span>
-      </div>
-
-      <div id="findings" ref={scrollContainerRef} className={styles.findingsContainer}>
-        {findings.length === 0 ? (
-          <div className={styles.emptyState}>
-            No scan results yet. Connect an AWS account and run a scan to see findings here.
-          </div>
-        ) : filteredFindings.length === 0 ? (
-          <div className={styles.emptyStateFiltered}>
-            Nothing matches the current filter.
-          </div>
-        ) : (
-          <div
-            className={styles.virtualListInner}
-            style={{ height: `${rowVirtualizer.getTotalSize()}px` }}
-          >
-            {rowVirtualizer.getVirtualItems().map((virtualRow) => {
-              const finding = filteredFindings[virtualRow.index];
-              if (!finding) return null;
-              return (
-                <div
-                  key={virtualRow.key}
-                  data-index={virtualRow.index}
-                  ref={rowVirtualizer.measureElement}
-                  className={styles.virtualRowItem}
-                  style={{ transform: `translateY(${virtualRow.start}px)` }}
-                >
-                  <FindingRow
-                    finding={finding}
-                    activeJob={activeJobs?.[finding.uid]}
-                    isApproved={approved.has(finding.uid)}
-                    canRunDestructive={canRunDestructive}
-                    onSelect={handleSelectFinding}
-                    onRequestApproval={requestApproval}
-                    onDismiss={handleDismiss}
-                  />
-                </div>
-              );
-            })}
-          </div>
-        )}
+      <div
+        role="tabpanel"
+        id={findingsPanelId}
+        aria-labelledby={getAccessibleTabId(filterTabsId, effectiveTableFilter)}
+        ref={findingsListRef}
+        tabIndex={-1}
+      >
+        <DataTable
+          id="findings"
+          caption="Cloud findings queue"
+          rows={filteredFindings}
+          getRowKey={(f) => f.uid}
+          stickyHeader
+          virtualized={
+            filteredFindings.length > VIRTUALIZATION_THRESHOLD
+              ? {
+                  estimateSize: VIRTUAL_ROW_ESTIMATE_PX,
+                  overscan: VIRTUAL_ROW_OVERSCAN,
+                  maxHeight: 600,
+                  measureElement: true,
+                  scrollResetKey: `${regionFilter}:${effectiveTableFilter}`,
+                  gridTemplateColumns: FINDINGS_VIRTUAL_GRID_COLUMNS,
+                }
+              : false
+          }
+          onRowClick={(f) => handleSelectFinding(f)}
+          emptyState={
+            findings.length === 0 ? (
+              <div className={styles.emptyState}>
+                No scan results yet. Connect an AWS account and run a scan to see findings here.
+              </div>
+            ) : (
+              <div className={styles.emptyStateFiltered}>
+                Nothing matches the current filter.
+              </div>
+            )
+          }
+          classNames={{
+            region: `${styles.tableRegion} ${styles.findingsContainer}`,
+            table: `${styles.dataTable} ${styles.findingsTable}`,
+            thead: styles.tableHead,
+            th: styles.colLabel,
+            row: styles.findingRow,
+            cell: styles.tableCell,
+            rowHeader: styles.findingIdWrapper,
+          }}
+          columns={tableColumns}
+        />
       </div>
 
       {selectedFinding && (
-        <div className={styles.detailPanel}>
+        <div
+          ref={detailPanelRef}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="finding-detail-title"
+          tabIndex={-1}
+          className={styles.detailPanel}
+        >
           <div className={styles.detailHeader}>
             <div>
-              <h2 className={styles.detailTitle}>{selectedFinding.id}</h2>
+              <h2 id="finding-detail-title" className={styles.detailTitle}>{selectedFinding.id}</h2>
               <p className={styles.detailType}>{selectedFinding.type}</p>
             </div>
             <button
@@ -1666,23 +1770,27 @@ export default function FindingsPanel({
         />
       )}
 
-      <ReportBuilderModal
-        isOpen={showReportModal}
-        onClose={() => setShowReportModal(false)}
-        entitlements={entitlements}
-        defaultAccountAlias={defaultAccountAlias}
-        onUpgradeClick={() => {
-          setShowReportModal(false);
-          onUpgradeClick?.();
-        }}
-      />
+      {showReportModal && (
+        <ReportBuilderModal
+          isOpen={showReportModal}
+          onClose={() => setShowReportModal(false)}
+          entitlements={entitlements}
+          defaultAccountAlias={defaultAccountAlias}
+          onUpgradeClick={() => {
+            setShowReportModal(false);
+            onUpgradeClick?.();
+          }}
+        />
+      )}
 
-      <DriftDrawer
-        isOpen={showDriftDrawer}
-        onClose={() => setShowDriftDrawer(false)}
-        driftSummary={driftSummary ?? null}
-        onItemSnoozed={onDriftItemSnoozed}
-      />
+      {showDriftDrawer && driftSummary && (
+        <DriftDrawer
+          isOpen={showDriftDrawer}
+          onClose={() => setShowDriftDrawer(false)}
+          driftSummary={driftSummary}
+          onItemSnoozed={onDriftItemSnoozed}
+        />
+      )}
 
       {showIamModal && (
         <CloudTrailIamModal user={user} onClose={handleCloseIamModal} />

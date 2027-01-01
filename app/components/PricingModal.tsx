@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useState, useSyncExternalStore } from 'r
 import { Check, Globe, IndianRupee, ShieldCheck, Sparkles, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api, devError, extractErrorMessage, extractSafeErrorMessageFromBody, networkErrorMessage, parseErrorDetail } from '../lib/config';
+import AccessibleDialog from './AccessibleDialog';
 
 interface PricingModalProps {
   isOpen: boolean;
@@ -236,6 +237,7 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
 
   const [billing, setBilling] = useState<BillingInfo | null>(null);
   const [cancelling, setCancelling] = useState(false);
+  const [isRazorpayOpen, setIsRazorpayOpen] = useState(false);
   const isLoading = loadingTier !== null || cancelling;
   const ended = !billing?.status || ['completed', 'cancelled', 'expired'].includes(billing.status);
   const paidThrough = billing?.paid_until ? new Date(billing.paid_until) : null;
@@ -288,25 +290,12 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
 
   const handleClose = useCallback(() => {
     if (isLoading) return;
+    setIsRazorpayOpen(false);
     setUnsupportedCurrency(null);
     setError(null);
     setNotice(null);
     onClose();
   }, [isLoading, onClose]);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') handleClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      document.body.style.overflow = previousOverflow;
-    };
-  }, [isOpen, handleClose]);
 
   if (!isOpen) return null;
 
@@ -370,9 +359,10 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
       prefill: { email: user.email || '' },
       theme: { color: '#745638' },
       modal: {
-        ondismiss: () => { setLoadingTier(null); void refreshBilling(); },
+        ondismiss: () => { setIsRazorpayOpen(false); setLoadingTier(null); void refreshBilling(); },
       },
       handler: async (response: RazorpayPaymentResponse) => {
+        setIsRazorpayOpen(false);
         try {
           const verifyRes = await fetch(api.endpoints.verifyPayment, {
             method: 'POST',
@@ -414,6 +404,7 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
       },
     });
 
+    setIsRazorpayOpen(true);
     paymentObject.open();
   };
 
@@ -524,18 +515,17 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
   const periodSuffix = billingCycle === 'monthly' ? '/mo' : '/yr';
 
   return (
-    <div
-      className="tuff-pricing-overlay"
-      onClick={handleClose}
-      role="presentation"
+    <AccessibleDialog
+      isOpen={isOpen}
+      onClose={handleClose}
+      ariaLabelledBy="pricing-title"
+      backdropClassName="tuff-pricing-overlay"
+      dialogClassName="tuff-pricing-modal"
+      closeOnBackdropClick={!isLoading}
+      closeOnEscape={!isLoading}
+      pauseFocusTrap={isRazorpayOpen}
+      lockBodyScroll
     >
-      <div
-        className="tuff-pricing-modal"
-        onClick={(e) => e.stopPropagation()}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="pricing-title"
-      >
         <button
           type="button"
           onClick={handleClose}
@@ -737,7 +727,6 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
             cancelled. Cancel or manage renewal anytime here.
           </span>
         </div>
-      </div>
 
       <style>{`
         @keyframes tuffFadeIn {
@@ -1067,6 +1056,6 @@ export default function PricingModal({ isOpen, onClose, onSuccess }: PricingModa
           }
         }
       `}</style>
-    </div>
+    </AccessibleDialog>
   );
 }
