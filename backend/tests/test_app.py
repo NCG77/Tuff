@@ -1062,6 +1062,113 @@ class TestAnalyzeExecuteAndIamRoutes:
         )
         assert replay_res.status_code == 400
 
+    def test_execute_rejects_cross_connection_and_switched_default_token_replay(self, isolated_api):
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+
+        staging_role = "arn:aws:iam::111111111111:role/TuffStagingRole"
+        prod_role = "arn:aws:iam::222222222222:role/TuffProdRole"
+        with SessionCls() as db:
+            staging_conn = AwsConnection(
+                user_id=uid,
+                external_id="ext-staging-1",
+                role_arn=staging_role,
+                region="us-east-1",
+                is_default=True,
+            )
+            prod_conn = AwsConnection(
+                user_id=uid,
+                external_id="ext-prod-2",
+                role_arn=prod_role,
+                region="us-east-1",
+                is_default=False,
+            )
+            db.add_all([staging_conn, prod_conn])
+            db.commit()
+            staging_id = staging_conn.id
+            prod_id = prod_conn.id
+
+        mock_engine = MagicMock(spec=app_module.AWSEngine)
+        mock_engine.set_log_group_retention.return_value = "Updated log retention to 30 days."
+
+        # 1. Confirm against staging role, attempt replay against prod role -> 400, no AWS mutation.
+        with patch("app.AWSEngine", return_value=mock_engine):
+            confirm_res = tc.post(
+                "/api/execute/confirm",
+                json={
+                    "role_arn": staging_role,
+                    "region": "us-east-1",
+                    "resource_id": "/aws/lambda/shared-service",
+                    "action_type": "set_log_retention",
+                },
+            )
+        assert confirm_res.status_code == 200
+        token = confirm_res.json()["confirmation_token"]
+
+        with patch("app.AWSEngine", return_value=mock_engine):
+            cross_res = tc.post(
+                "/api/execute",
+                json={
+                    "role_arn": prod_role,
+                    "region": "us-east-1",
+                    "resource_id": "/aws/lambda/shared-service",
+                    "action_type": "set_log_retention",
+                    "dry_run": False,
+                    "confirmation_token": token,
+                },
+            )
+        assert cross_res.status_code == 400
+        mock_engine.set_log_group_retention.assert_not_called()
+
+        # Token was NOT consumed by the rejected cross-account attempt, so staging still succeeds.
+        with patch("app.AWSEngine", return_value=mock_engine):
+            ok_res = tc.post(
+                "/api/execute",
+                json={
+                    "role_arn": staging_role,
+                    "region": "us-east-1",
+                    "resource_id": "/aws/lambda/shared-service",
+                    "action_type": "set_log_retention",
+                    "dry_run": False,
+                    "confirmation_token": token,
+                },
+            )
+        assert ok_res.status_code == 200
+        assert mock_engine.set_log_group_retention.call_count == 1
+
+        # 2. Confirm using default connection (staging), switch default to prod, execute without role_arn -> 400.
+        with patch("app.AWSEngine", return_value=mock_engine):
+            default_confirm = tc.post(
+                "/api/execute/confirm",
+                json={
+                    "region": "us-east-1",
+                    "resource_id": "/aws/lambda/default-switch",
+                    "action_type": "set_log_retention",
+                },
+            )
+        assert default_confirm.status_code == 200
+        default_token = default_confirm.json()["confirmation_token"]
+
+        with SessionCls() as db:
+            db.query(AwsConnection).filter_by(id=staging_id).update({"is_default": False})
+            db.query(AwsConnection).filter_by(id=prod_id).update({"is_default": True})
+            db.commit()
+
+        with patch("app.AWSEngine", return_value=mock_engine):
+            switched_res = tc.post(
+                "/api/execute",
+                json={
+                    "region": "us-east-1",
+                    "resource_id": "/aws/lambda/default-switch",
+                    "action_type": "set_log_retention",
+                    "dry_run": False,
+                    "confirmation_token": default_token,
+                },
+            )
+        assert switched_res.status_code == 400
+        assert mock_engine.set_log_group_retention.call_count == 1
+
 
 @pytest.fixture()
 def gateway(monkeypatch):
@@ -2336,3 +2443,499 @@ class TestWave2LaunchFeatures:
         logs = tc.get("/api/action-logs").json()["logs"]
         assert logs[0]["reason"] == "Temporary migration"
         assert logs[0]["expires_at"] == "2027-01-01T00:00:00Z"
+
+    def test_infrastructure_logs_omits_findings_column_from_sql(self, isolated_api):
+        import re
+        from sqlalchemy import event
+
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+
+        with SessionCls() as db:
+            eng = db.get_bind()
+            db.add_all([
+                InfrastructureLog(
+                    scan_id="hist-old",
+                    user_id=uid,
+                    region="us-east-1",
+                    status="completed",
+                    findings=[{"id": "i-1", "explanation": "x" * 1000}],
+                    findings_count=1,
+                    timestamp=now - timedelta(hours=2),
+                    error_message=None,
+                ),
+                InfrastructureLog(
+                    scan_id="hist-new",
+                    user_id=uid,
+                    region="us-west-2",
+                    status="partial",
+                    findings=[{"id": "i-2", "explanation": "y" * 1000}],
+                    findings_count=2,
+                    timestamp=now - timedelta(hours=1),
+                    error_message="partial timeout",
+                ),
+                InfrastructureLog(
+                    scan_id="hist-other-user",
+                    user_id="someone-else",
+                    region="eu-west-1",
+                    status="completed",
+                    findings=[{"id": "i-3"}],
+                    findings_count=1,
+                    timestamp=now,
+                ),
+            ])
+            db.commit()
+
+        executed_sql = []
+
+        def _capture(conn, cursor, statement, parameters, context, executemany):
+            executed_sql.append(statement)
+
+        event.listen(eng, "before_cursor_execute", _capture)
+        try:
+            resp = tc.get("/api/logs/infrastructure", params={"limit": 50})
+        finally:
+            event.remove(eng, "before_cursor_execute", _capture)
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "success"
+        assert [row["scan_id"] for row in body["logs"]] == ["hist-new", "hist-old"]
+        assert body["logs"][0]["region"] == "us-west-2"
+        assert body["logs"][0]["findings_count"] == 2
+        assert body["logs"][0]["status"] == "partial"
+        assert body["logs"][0]["error"] == "partial timeout"
+        assert body["logs"][1]["error"] is None
+
+        infra_queries = [q for q in executed_sql if "infrastructure_logs" in q.lower()]
+        assert len(infra_queries) == 1
+        select_clause = infra_queries[0].lower().split("from")[0]
+        assert re.search(r"\bfindings\b", select_clause) is None
+
+    def test_portfolio_summary_batched_query_count_and_edge_cases(self, isolated_api):
+        from sqlalchemy import event
+
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+
+        roles = [f"arn:aws:iam::11111111110{i}:role/Role{i}" for i in range(1, 6)]
+        with SessionCls() as db:
+            eng = db.get_bind()
+            db.add(UserSubscription(user_id=uid, subscription_tier="agency"))
+            for idx, role in enumerate(roles):
+                db.add(
+                    AwsConnection(
+                        user_id=uid,
+                        role_arn=role,
+                        external_id=f"ext-{idx}",
+                        account_alias=f"acct-{idx + 1}",
+                        region="us-east-1",
+                        is_default=(idx == 0),
+                    )
+                )
+            # Account 1: older completed, newer partial with edge-case findings, newest failed (ignored)
+            db.add_all([
+                InfrastructureLog(
+                    scan_id="a1-old",
+                    user_id=uid,
+                    role_arn=roles[0],
+                    region="us-east-1",
+                    status="completed",
+                    findings=[{"id": "old", "severity": "critical", "cost": 999, "save": 999}],
+                    findings_count=1,
+                    timestamp=now - timedelta(hours=3),
+                ),
+                InfrastructureLog(
+                    scan_id="a1-win",
+                    user_id=uid,
+                    role_arn=roles[0],
+                    region="us-east-1",
+                    status="partial",
+                    findings=[
+                        {"id": "f1", "severity": "  CrItIcAl ", "cost": 10.556, "save": None},
+                        {"id": "f2", "severity": None, "cost": None, "save": "4.25"},
+                        "non-object-string",
+                        123,
+                        None,
+                    ],
+                    findings_count=5,
+                    timestamp=now - timedelta(hours=2),
+                ),
+                InfrastructureLog(
+                    scan_id="a1-failed",
+                    user_id=uid,
+                    role_arn=roles[0],
+                    region="us-east-1",
+                    status="failed",
+                    findings=[{"id": "bad", "severity": "critical", "cost": 500, "save": 500}],
+                    findings_count=1,
+                    timestamp=now - timedelta(hours=1),
+                ),
+                # Account 2: same timestamp tie-breaker should pick higher id
+                InfrastructureLog(
+                    scan_id="a2-first",
+                    user_id=uid,
+                    role_arn=roles[1],
+                    region="us-east-1",
+                    status="completed",
+                    findings=[{"id": "t1", "severity": "low", "cost": 1, "save": 1}],
+                    findings_count=1,
+                    timestamp=now - timedelta(hours=1),
+                ),
+                InfrastructureLog(
+                    scan_id="a2-second",
+                    user_id=uid,
+                    role_arn=roles[1],
+                    region="us-east-1",
+                    status="completed",
+                    findings=[{"id": "t2", "severity": "CRITICAL", "cost": 30, "save": 15}],
+                    findings_count=1,
+                    timestamp=now - timedelta(hours=1),
+                ),
+                # Account 3: empty findings array preserves scan metadata with zero totals
+                InfrastructureLog(
+                    scan_id="a3-empty",
+                    user_id=uid,
+                    role_arn=roles[2],
+                    region="us-east-1",
+                    status="completed",
+                    findings=[],
+                    findings_count=0,
+                    timestamp=now - timedelta(hours=1),
+                ),
+                # Account 4: only failed scan -> None metadata and zero totals
+                InfrastructureLog(
+                    scan_id="a4-failed",
+                    user_id=uid,
+                    role_arn=roles[3],
+                    region="us-east-1",
+                    status="failed",
+                    findings=[{"id": "x", "severity": "critical", "cost": 100, "save": 100}],
+                    findings_count=1,
+                    timestamp=now - timedelta(hours=1),
+                ),
+                # Account 5: no scans at all
+            ])
+            db.commit()
+
+        executed_sql = []
+
+        def _capture(conn, cursor, statement, parameters, context, executemany):
+            executed_sql.append(statement)
+
+        event.listen(eng, "before_cursor_execute", _capture)
+        try:
+            resp = tc.get("/api/portfolio/summary")
+        finally:
+            event.remove(eng, "before_cursor_execute", _capture)
+
+        assert resp.status_code == 200
+        summary = resp.json()
+        assert summary["total_accounts"] == 5
+        assert summary["total_findings"] == 3
+        assert summary["total_monthly_cost"] == 40.56
+        assert summary["total_monthly_savings"] == 19.25
+        assert summary["critical_findings"] == 2
+
+        by_alias = {acct["account_alias"]: acct for acct in summary["accounts"]}
+        assert by_alias["acct-1"]["latest_scan_id"] == "a1-win"
+        assert by_alias["acct-1"]["latest_status"] == "partial"
+        assert by_alias["acct-1"]["findings_count"] == 2
+        assert by_alias["acct-1"]["monthly_cost"] == 10.56
+        assert by_alias["acct-1"]["monthly_savings"] == 4.25
+        assert by_alias["acct-1"]["critical_count"] == 1
+
+        assert by_alias["acct-2"]["latest_scan_id"] == "a2-second"
+        assert by_alias["acct-2"]["findings_count"] == 1
+        assert by_alias["acct-2"]["monthly_cost"] == 30.0
+        assert by_alias["acct-2"]["monthly_savings"] == 15.0
+        assert by_alias["acct-2"]["critical_count"] == 1
+
+        assert by_alias["acct-3"]["latest_scan_id"] == "a3-empty"
+        assert by_alias["acct-3"]["latest_status"] == "completed"
+        assert by_alias["acct-3"]["findings_count"] == 0
+        assert by_alias["acct-3"]["monthly_cost"] == 0.0
+        assert by_alias["acct-3"]["monthly_savings"] == 0.0
+        assert by_alias["acct-3"]["critical_count"] == 0
+
+        for alias in ("acct-4", "acct-5"):
+            assert by_alias[alias]["latest_scan_id"] is None
+            assert by_alias[alias]["latest_scan_at"] is None
+            assert by_alias[alias]["latest_status"] is None
+            assert by_alias[alias]["findings_count"] == 0
+            assert by_alias[alias]["monthly_cost"] == 0.0
+            assert by_alias[alias]["monthly_savings"] == 0.0
+            assert by_alias[alias]["critical_count"] == 0
+
+        infra_queries = [q for q in executed_sql if "infrastructure_logs" in q.lower()]
+        assert len(infra_queries) == 1
+
+    def test_portfolio_summary_empty_connections_skips_infrastructure_logs_query(self, isolated_api):
+        from sqlalchemy import event
+
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+
+        with SessionCls() as db:
+            eng = db.get_bind()
+            db.add(UserSubscription(user_id=uid, subscription_tier="agency"))
+            db.commit()
+
+        executed_sql = []
+
+        def _capture(conn, cursor, statement, parameters, context, executemany):
+            executed_sql.append(statement)
+
+        event.listen(eng, "before_cursor_execute", _capture)
+        try:
+            resp = tc.get("/api/portfolio/summary")
+        finally:
+            event.remove(eng, "before_cursor_execute", _capture)
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["total_accounts"] == 0
+        assert body["total_findings"] == 0
+        assert body["total_monthly_cost"] == 0.0
+        assert body["total_monthly_savings"] == 0.0
+        assert body["critical_findings"] == 0
+        assert body["accounts"] == []
+        assert not any("infrastructure_logs" in q.lower() for q in executed_sql)
+
+    def test_postgres_portfolio_rollup_sql_compiles_without_returning_findings_blob(self):
+        import re
+        from sqlalchemy.dialects import postgresql
+        from app import _POSTGRES_PORTFOLIO_ROLLUP_SQL
+
+        compiled = str(
+            _POSTGRES_PORTFOLIO_ROLLUP_SQL.compile(dialect=postgresql.dialect())
+        )
+        lowered = compiled.lower()
+        assert "row_number()" in lowered
+        assert "json_array_elements" in lowered
+        assert "json_typeof" in lowered
+        outer_select = lowered.split("from latest l")[0].rsplit("select", 1)[-1]
+        assert re.search(r"\bl\.findings\b", outer_select) is None
+
+class TestBootstrapHydration:
+    def test_bootstrap_backwards_compatibility_and_validation(self, isolated_api):
+        tc = isolated_api["client"]
+
+        default_res = tc.get("/api/me/bootstrap")
+        assert default_res.status_code == 200
+        default_body = default_res.json()
+        assert default_body["include"] == ["profile"]
+        assert "profile" in default_body
+        assert "alerts" not in default_body
+        assert "latest_scan" not in default_body
+        assert "drift" not in default_body
+
+        all_res = tc.get("/api/me/bootstrap", params={"include": "all"})
+        assert all_res.status_code == 200
+        all_body = all_res.json()
+        assert all_body["include"] == ["alerts", "logs", "profile"]
+        assert "profile" in all_body and "alerts" in all_body and "logs" in all_body
+        assert "latest_scan" not in all_body
+        assert "drift" not in all_body
+
+        bad_res = tc.get("/api/me/bootstrap", params={"include": "profile,bogus"})
+        assert bad_res.status_code == 400
+
+    def test_bootstrap_free_tier_zero_one_and_two_scans_returns_null_drift(self, isolated_api):
+        tc = isolated_api["client"]
+        uid = isolated_api["uid"]
+        SessionCls = isolated_api["session_cls"]
+
+        # 0 scans: HTTP 200, latest_scan=None, drift=None (no 403)
+        res0 = tc.get(
+            "/api/me/bootstrap",
+            params={"include": "profile,alerts,latest_scan,drift"},
+        )
+        assert res0.status_code == 200
+        body0 = res0.json()
+        assert body0["profile"]["tier"] == "free"
+        assert body0["profile"]["entitlements"]["drift_history"] is False
+        assert body0["alerts"] == {"configs": [], "triggered": []}
+        assert body0["latest_scan"] is None
+        assert body0["drift"] is None
+
+        # Drift-only slice without profile still returns 200 and drift=None for free tier
+        drift_only = tc.get("/api/me/bootstrap", params={"include": "drift"})
+        assert drift_only.status_code == 200
+        assert drift_only.json()["drift"] is None
+        assert "profile" not in drift_only.json()
+
+        # 1 partial scan + 1 newer failed scan -> latest_scan returns partial scan, drift stays None
+        t0 = datetime(2026, 12, 1, 10, 0, 0)
+        with SessionCls() as db:
+            db.add_all([
+                InfrastructureLog(
+                    scan_id="free-scan-1",
+                    user_id=uid,
+                    region="us-east-1",
+                    findings=[{"id": "i-free-1", "res_type": "EC2", "save": 25.0}],
+                    findings_count=1,
+                    timestamp=t0,
+                    status="partial",
+                ),
+                InfrastructureLog(
+                    scan_id="free-scan-failed",
+                    user_id=uid,
+                    region="us-east-1",
+                    findings=[],
+                    findings_count=0,
+                    timestamp=t0 + timedelta(hours=1),
+                    status="failed",
+                ),
+            ])
+            db.commit()
+
+        res1 = tc.get(
+            "/api/me/bootstrap",
+            params={"include": "profile,alerts,latest_scan,drift"},
+        )
+        assert res1.status_code == 200
+        body1 = res1.json()
+        assert body1["latest_scan"]["scan_id"] == "free-scan-1"
+        assert body1["latest_scan"]["status"] == "partial"
+        assert body1["latest_scan"]["findings_count"] == 1
+        assert body1["latest_scan"]["findings"] == [{"id": "i-free-1", "res_type": "EC2", "save": 25.0}]
+        assert body1["drift"] is None
+
+        # 2+ scans on free tier: latest_scan updates, drift still None (no comparison fields leaked)
+        with SessionCls() as db:
+            db.add(
+                InfrastructureLog(
+                    scan_id="free-scan-2",
+                    user_id=uid,
+                    region="us-west-2",
+                    findings=[
+                        {"id": "i-free-1", "res_type": "EC2", "save": 25.0},
+                        {"id": "vol-free-2", "res_type": "EBS_Volume", "save": 10.0},
+                    ],
+                    findings_count=2,
+                    timestamp=t0 + timedelta(hours=2),
+                    status="completed",
+                )
+            )
+            db.commit()
+
+        res2 = tc.get(
+            "/api/me/bootstrap",
+            params={"include": "profile,alerts,latest_scan,drift"},
+        )
+        assert res2.status_code == 200
+        body2 = res2.json()
+        assert body2["latest_scan"]["scan_id"] == "free-scan-2"
+        assert body2["latest_scan"]["region"] == "us-west-2"
+        assert len(body2["latest_scan"]["findings"]) == 2
+        assert body2["drift"] is None
+
+    def test_bootstrap_entitled_tier_zero_one_and_two_scans_matches_legacy_endpoints(self, startup_api):
+        tc = startup_api["client"]
+        uid = startup_api["uid"]
+        SessionCls = startup_api["session_cls"]
+
+        # 0 scans
+        res0 = tc.get(
+            "/api/me/bootstrap",
+            params={"include": "profile,alerts,latest_scan,drift"},
+        )
+        assert res0.status_code == 200
+        body0 = res0.json()
+        assert body0["profile"]["entitlements"]["drift_history"] is True
+        assert body0["latest_scan"] is None
+        assert body0["drift"]["has_comparison"] is False
+        assert body0["drift"]["latest_scan_id"] is None
+        assert body0["drift"]["waste_delta"] == 0.0
+
+        # 1 scan
+        t0 = datetime(2026, 12, 2, 10, 0, 0)
+        with SessionCls() as db:
+            db.add(
+                InfrastructureLog(
+                    scan_id="ent-scan-1",
+                    user_id=uid,
+                    region="us-east-1",
+                    findings=[
+                        {"id": "i-old", "res_type": "EC2", "issue": "Idle Instance", "save": 50.0},
+                        {"id": "vol-kept", "res_type": "EBS_Volume", "issue": "Unattached Volume", "save": 20.0},
+                    ],
+                    findings_count=2,
+                    timestamp=t0,
+                    status="completed",
+                )
+            )
+            db.commit()
+
+        res1 = tc.get(
+            "/api/me/bootstrap",
+            params={"include": "profile,alerts,latest_scan,drift"},
+        )
+        assert res1.status_code == 200
+        body1 = res1.json()
+        assert body1["latest_scan"]["scan_id"] == "ent-scan-1"
+        assert body1["drift"]["has_comparison"] is False
+        assert body1["drift"]["latest_scan_id"] == "ent-scan-1"
+        assert body1["drift"]["previous_scan_id"] is None
+        assert body1["drift"]["latest_monthly_waste"] == 70.0
+
+        # 2+ scans (with interleaved failed scan) + verify exact equivalence with legacy endpoints
+        with SessionCls() as db:
+            db.add_all([
+                InfrastructureLog(
+                    scan_id="ent-scan-failed",
+                    user_id=uid,
+                    region="us-east-1",
+                    findings=[],
+                    findings_count=0,
+                    timestamp=t0 + timedelta(hours=1),
+                    status="failed",
+                ),
+                InfrastructureLog(
+                    scan_id="ent-scan-2",
+                    user_id=uid,
+                    region="us-east-1",
+                    findings=[
+                        {"id": "vol-kept", "res_type": "EBS_Volume", "issue": "Unattached Volume", "save": 20.0},
+                        {"id": "sg-open", "res_type": "security_group", "issue": "Open SG", "save": 0.0},
+                        {"id": "nat-new", "res_type": "nat_gateway", "issue": "Idle NAT", "save": 32.40},
+                    ],
+                    findings_count=3,
+                    timestamp=t0 + timedelta(hours=2),
+                    status="completed",
+                ),
+            ])
+            db.commit()
+
+        res2 = tc.get(
+            "/api/me/bootstrap",
+            params={"include": "profile,alerts,latest_scan,drift"},
+        )
+        assert res2.status_code == 200
+        body2 = res2.json()
+
+        legacy_scan = tc.get("/api/logs/infrastructure/ent-scan-2").json()["scan"]
+        legacy_drift = tc.get("/api/scans/drift").json()
+        legacy_drift.pop("status", None)
+
+        assert body2["latest_scan"] == legacy_scan
+        assert body2["drift"] == legacy_drift
+        assert body2["drift"]["has_comparison"] is True
+        assert body2["drift"]["latest_scan_id"] == "ent-scan-2"
+        assert body2["drift"]["previous_scan_id"] == "ent-scan-1"
+        assert body2["drift"]["new_findings_count"] == 2
+        assert body2["drift"]["resolved_findings_count"] == 1
+        assert body2["drift"]["new_security_drift_count"] == 1
+        assert body2["drift"]["waste_delta"] == -17.6
+
+        # Drift-only slice without profile works for entitled users too
+        drift_only = tc.get("/api/me/bootstrap", params={"include": "drift"})
+        assert drift_only.status_code == 200
+        assert drift_only.json()["drift"] == legacy_drift
+

@@ -408,7 +408,7 @@ describe("CSS table accessibility guardrails", () => {
       "utf8",
     );
     const dashboardCss = readFileSync(
-      path.resolve(process.cwd(), "app/src/main_page/page.module.css"),
+      path.resolve(process.cwd(), "app/src/(auth)/main_page/page.module.css"),
       "utf8",
     );
 

@@ -1,11 +1,12 @@
 "use client"
 
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
+import FormField from "@/app/components/FormField";
 import ThemeToggle from "@/app/components/ThemeToggle";
-import { useAuth } from "../../context/AuthContext";
-import { logErrorForDebug } from "../../lib/errorHandler";
+import { useAuth } from "@/app/context/AuthContext";
+import { logErrorForDebug } from "@/app/lib/errorHandler";
 import styles from "./login.module.css";
 
 export default function Login() {
@@ -13,6 +14,7 @@ export default function Login() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const formErrorId = useId();
   const { signIn, signInWithGoogle, user, loading: authLoading } = useAuth();
   const router = useRouter();
 
@@ -57,53 +59,66 @@ export default function Login() {
 
   return (
     <div className={styles.page}>
-      <div className={styles.topBar}>
+      <header className={styles.topBar}>
         <Link href="/src/landing_page" className={styles.logoLink} aria-label="Back to Tuff">
           ← Back
         </Link>
         <ThemeToggle />
-      </div>
-      <div className={styles.left}>
+      </header>
+      <main id="main-content" tabIndex={-1} className={styles.main}>
+        <div className={styles.left}>
         <div className={styles.card}>
           <h1 className={styles.title}>Welcome Back</h1>
           <p className={styles.subtitle}>Sign in to continue to Tuff</p>
 
           {error && (
-            <div className={styles.error} role="alert" aria-live="assertive">
+            <div id={formErrorId} className={styles.error} role="alert" aria-live="assertive">
               {error}
             </div>
           )}
 
           <form onSubmit={handleSubmit} className={styles.form}>
-            <div className={styles.inputGroup}>
-              <label htmlFor="email" className={styles.label}>
-                Email
-              </label>
-              <input
-                id="email"
-                type="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className={styles.input}
-                placeholder="Enter your email"
-                required
-              />
-            </div>
+            <FormField
+              label="Email"
+              className={styles.inputGroup}
+              labelClassName={styles.label}
+              invalid={Boolean(error)}
+              externalErrorId={error ? formErrorId : undefined}
+            >
+              {(fieldProps) => (
+                <input
+                  {...fieldProps}
+                  type="email"
+                  autoComplete="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  className={styles.input}
+                  placeholder="Enter your email"
+                  required
+                />
+              )}
+            </FormField>
 
-            <div className={styles.inputGroup}>
-              <label htmlFor="password" className={styles.label}>
-                Password
-              </label>
-              <input
-                id="password"
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className={styles.input}
-                placeholder="Enter your password"
-                required
-              />
-            </div>
+            <FormField
+              label="Password"
+              className={styles.inputGroup}
+              labelClassName={styles.label}
+              invalid={Boolean(error)}
+              externalErrorId={error ? formErrorId : undefined}
+            >
+              {(fieldProps) => (
+                <input
+                  {...fieldProps}
+                  type="password"
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className={styles.input}
+                  placeholder="Enter your password"
+                  required
+                />
+              )}
+            </FormField>
 
             <button
               type="submit"
@@ -153,16 +168,17 @@ export default function Login() {
         </div>
       </div>
 
-      <div className={styles.right}>
-        <div className={styles.brand}>
-          <span>KNOW ABOUT WHERE YOU SPEND</span>
-          <h1>Tuff: Your AI-Powered Cloud Cost Optimizer</h1>
-          <p>
-            Tuff analyzes and provides insights into your cloud spending, helping you optimize
-            costs and improve efficiency.
-          </p>
+        <div className={styles.right}>
+          <div className={styles.brand}>
+            <span>KNOW ABOUT WHERE YOU SPEND</span>
+            <h2>Tuff: Your AI-Powered Cloud Cost Optimizer</h2>
+            <p>
+              Tuff analyzes and provides insights into your cloud spending, helping you optimize
+              costs and improve efficiency.
+            </p>
+          </div>
         </div>
-      </div>
+      </main>
     </div>
   );
 }

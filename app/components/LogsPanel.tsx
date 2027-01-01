@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
-import styles from "@/app/src/main_page/page.module.css";
+import AccessibleTabs, { type AccessibleTabItem } from "@/app/components/AccessibleTabs";
+import styles from "@/app/src/(auth)/main_page/page.module.css";
 import DataTable from "@/app/components/DataTable";
 import { useAuth } from "@/app/context/AuthContext";
+import { useLiveAnnouncer } from "@/app/context/LiveAnnouncerContext";
 import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
 import { formatRelativeTime, formatTimestamp } from "@/app/lib/format";
 import type { ActionRecord, ExecutionLogItem, InfrastructureLogItem } from "@/app/lib/types";
@@ -63,6 +65,7 @@ export default function LogsPanel({
   initialExecutionLogs = [],
 }: LogsPanelProps) {
   const { user } = useAuth();
+  const { announce } = useLiveAnnouncer();
   const [subTab, setSubTab] = useState<LogTab>(initialSubTab);
   const [scanLogs, setScanLogs] = useState<InfrastructureLogItem[]>(initialScanLogs);
   const [executionLogs, setExecutionLogs] = useState<ExecutionLogItem[]>(initialExecutionLogs);
@@ -81,6 +84,11 @@ export default function LogsPanel({
     const loadTabData = async () => {
       setLoadingTab(subTab);
       setTabError(null);
+      announce(
+        subTab === "scans"
+          ? "Loading scan history."
+          : "Loading remediation audit log.",
+      );
       try {
         const token = await user.getIdToken();
         if (cancelled) return;
@@ -108,9 +116,19 @@ export default function LogsPanel({
         if (subTab === "scans") {
           setScanLogs(list as InfrastructureLogItem[]);
           setLoadedScans(true);
+          announce(
+            list.length === 0
+              ? "Scan history loaded. No infrastructure scans recorded."
+              : `Scan history loaded. ${list.length} scan${list.length === 1 ? "" : "s"} found.`,
+          );
         } else {
           setExecutionLogs(list as ExecutionLogItem[]);
           setLoadedExecutions(true);
+          announce(
+            list.length === 0
+              ? "Remediation audit log loaded. No executions recorded."
+              : `Remediation audit log loaded. ${list.length} record${list.length === 1 ? "" : "s"} found.`,
+          );
         }
       } catch {
         if (!cancelled) setTabError(networkErrorMessage());
@@ -123,7 +141,7 @@ export default function LogsPanel({
     return () => {
       cancelled = true;
     };
-  }, [user, subTab, loadedScans, loadedExecutions]);
+  }, [user, subTab, loadedScans, loadedExecutions, announce]);
 
   const handleExportCsv = () => {
     const dateStamp = new Date().toISOString().slice(0, 10);
@@ -181,7 +199,7 @@ export default function LogsPanel({
     <div className={`${styles.largeCard} ${styles.logsCard}`}>
       <div className={styles.cardHeader}>
         <div>
-          <h3>Audit Trail &amp; Scan History</h3>
+          <h2>Audit Trail &amp; Scan History</h2>
           {currentCount > 0 && (
             <span className={styles.headerMetaText}>
               {currentCount} record{currentCount === 1 ? "" : "s"} · newest first
@@ -198,216 +216,203 @@ export default function LogsPanel({
         </button>
       </div>
 
-      <div className={styles.tabFiltersBar} role="tablist" aria-label="Log categories">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === "actions"}
-          className={`${styles.tabFilterBtn} ${subTab === "actions" ? styles.tabFilterBtnActive : ""}`}
-          onClick={() => {
-            setTabError(null);
-            setSubTab("actions");
-          }}
-        >
-          Action History ({actionHistory.length})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === "scans"}
-          className={`${styles.tabFilterBtn} ${subTab === "scans" ? styles.tabFilterBtnActive : ""}`}
-          onClick={() => {
-            setTabError(null);
-            setSubTab("scans");
-          }}
-        >
-          Scan History{loadedScans ? ` (${scanLogs.length})` : ""}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === "executions"}
-          className={`${styles.tabFilterBtn} ${subTab === "executions" ? styles.tabFilterBtnActive : ""}`}
-          onClick={() => {
-            setTabError(null);
-            setSubTab("executions");
-          }}
-        >
-          Remediation Audit{loadedExecutions ? ` (${executionLogs.length})` : ""}
-        </button>
-      </div>
-
-      {tabError && (
-        <p role="alert" className={styles.awsError}>
-          {tabError}
-        </p>
-      )}
-
-      {subTab === "actions" && (
-        <DataTable
-          caption="Action history"
-          rows={actionHistory}
-          getRowKey={(record) => record.id}
-          stickyHeader
-          emptyState={
-            <div className={styles.emptyState}>
-              No actions recorded yet. Approve, snooze, or dismiss resources to see history.
-            </div>
-          }
-          classNames={{
-            region: `${styles.tableRegion} ${styles.logsContainer}`,
-            table: `${styles.dataTable} ${styles.logsTable}`,
-            thead: styles.tableHead,
-            th: styles.logCol,
-            row: styles.logRow,
-            cell: styles.logCell,
-          }}
-          columns={[
+      <AccessibleTabs
+        tabs={
+          [
             {
-              id: "timestamp",
-              header: "Timestamp",
-              cellTitle: (record) => formatTimestamp(record.timestamp),
-              renderCell: (record) =>
-                formatRelativeTime(record.timestamp) || formatTimestamp(record.timestamp),
-            },
-            {
-              id: "resource-id",
-              header: "Resource ID",
-              isRowHeader: true,
-              renderCell: (record) => (
-                <>
-                  {record.resourceId}
-                  {record.reason && (
-                    <div className={styles.statMuted} style={{ fontSize: "0.75rem" }}>
-                      {record.reason}
-                      {record.expires_at ? ` · until ${formatTimestamp(record.expires_at)}` : ""}
+              id: "actions",
+              label: `Action History (${actionHistory.length})`,
+              panel: (
+                <DataTable
+                  caption="Action history"
+                  rows={actionHistory}
+                  getRowKey={(record) => record.id}
+                  stickyHeader
+                  emptyState={
+                    <div className={styles.emptyState}>
+                      No actions recorded yet. Approve, snooze, or dismiss resources to see history.
                     </div>
-                  )}
-                </>
+                  }
+                  classNames={{
+                    region: `${styles.tableRegion} ${styles.logsContainer}`,
+                    table: `${styles.dataTable} ${styles.logsTable}`,
+                    thead: styles.tableHead,
+                    th: styles.logCol,
+                    row: styles.logRow,
+                    cell: styles.logCell,
+                  }}
+                  columns={[
+                    {
+                      id: "timestamp",
+                      header: "Timestamp",
+                      cellTitle: (record) => formatTimestamp(record.timestamp),
+                      renderCell: (record) =>
+                        formatRelativeTime(record.timestamp) || formatTimestamp(record.timestamp),
+                    },
+                    {
+                      id: "resource-id",
+                      header: "Resource ID",
+                      isRowHeader: true,
+                      renderCell: (record) => (
+                        <>
+                          {record.resourceId}
+                          {record.reason && (
+                            <div className={styles.statMuted} style={{ fontSize: "0.75rem" }}>
+                              {record.reason}
+                              {record.expires_at ? ` · until ${formatTimestamp(record.expires_at)}` : ""}
+                            </div>
+                          )}
+                        </>
+                      ),
+                    },
+                    {
+                      id: "type",
+                      header: "Type",
+                      renderCell: (record) => record.type,
+                    },
+                    {
+                      id: "action",
+                      header: "Action",
+                      renderCell: (record) => (
+                        <span className={styles[`status${record.action}`] ?? ""}>
+                          {record.action}
+                        </span>
+                      ),
+                    },
+                  ]}
+                />
               ),
             },
             {
-              id: "type",
-              header: "Type",
-              renderCell: (record) => record.type,
-            },
-            {
-              id: "action",
-              header: "Action",
-              renderCell: (record) => (
-                <span className={styles[`status${record.action}`] ?? ""}>
-                  {record.action}
-                </span>
-              ),
-            },
-          ]}
-        />
-      )}
-
-      {subTab === "scans" &&
-        (loadingTab === "scans" ? (
-          <div className={styles.emptyState}>Loading scan history…</div>
-        ) : (
-          <DataTable
-            caption="Scan history"
-            rows={scanLogs}
-            getRowKey={(scan) => scan.scan_id}
-            stickyHeader
-            emptyState={
-              <div className={styles.emptyState}>No infrastructure scans recorded yet.</div>
-            }
-            classNames={{
-              region: `${styles.tableRegion} ${styles.logsContainer}`,
-              table: `${styles.dataTable} ${styles.logsTable}`,
-              thead: styles.tableHead,
-              th: styles.logCol,
-              row: styles.logRow,
-              cell: styles.logCell,
-            }}
-            columns={[
-              {
-                id: "timestamp",
-                header: "Timestamp",
-                cellTitle: (scan) => formatTimestamp(scan.timestamp),
-                renderCell: (scan) =>
-                  formatRelativeTime(scan.timestamp) || formatTimestamp(scan.timestamp),
-              },
-              {
-                id: "region",
-                header: "Region",
-                isRowHeader: true,
-                renderCell: (scan) => (
-                  <>
-                    {scan.region}
-                    <div className={styles.statMuted} style={{ fontSize: "0.72rem" }}>
-                      {scan.scan_id}
-                    </div>
-                  </>
+              id: "scans",
+              label: `Scan History${loadedScans ? ` (${scanLogs.length})` : ""}`,
+              panel:
+                loadingTab === "scans" ? (
+                  <div className={styles.emptyState}>Loading scan history…</div>
+                ) : (
+                  <DataTable
+                    caption="Scan history"
+                    rows={scanLogs}
+                    getRowKey={(scan) => scan.scan_id}
+                    stickyHeader
+                    emptyState={
+                      <div className={styles.emptyState}>No infrastructure scans recorded yet.</div>
+                    }
+                    classNames={{
+                      region: `${styles.tableRegion} ${styles.logsContainer}`,
+                      table: `${styles.dataTable} ${styles.logsTable}`,
+                      thead: styles.tableHead,
+                      th: styles.logCol,
+                      row: styles.logRow,
+                      cell: styles.logCell,
+                    }}
+                    columns={[
+                      {
+                        id: "timestamp",
+                        header: "Timestamp",
+                        cellTitle: (scan) => formatTimestamp(scan.timestamp),
+                        renderCell: (scan) =>
+                          formatRelativeTime(scan.timestamp) || formatTimestamp(scan.timestamp),
+                      },
+                      {
+                        id: "region",
+                        header: "Region",
+                        isRowHeader: true,
+                        renderCell: (scan) => (
+                          <>
+                            {scan.region}
+                            <div className={styles.statMuted} style={{ fontSize: "0.72rem" }}>
+                              {scan.scan_id}
+                            </div>
+                          </>
+                        ),
+                      },
+                      {
+                        id: "findings",
+                        header: "Findings",
+                        renderCell: (scan) => scan.findings_count,
+                      },
+                      {
+                        id: "status",
+                        header: "Status",
+                        cellTitle: (scan) => scan.error ?? undefined,
+                        renderCell: (scan) => scan.status,
+                      },
+                    ]}
+                  />
                 ),
-              },
-              {
-                id: "findings",
-                header: "Findings",
-                renderCell: (scan) => scan.findings_count,
-              },
-              {
-                id: "status",
-                header: "Status",
-                cellTitle: (scan) => scan.error ?? undefined,
-                renderCell: (scan) => scan.status,
-              },
-            ]}
-          />
-        ))}
-
-      {subTab === "executions" &&
-        (loadingTab === "executions" ? (
-          <div className={styles.emptyState}>Loading remediation audit log…</div>
-        ) : (
-          <DataTable
-            caption="Remediation audit log"
-            rows={executionLogs}
-            getRowKey={(ex) => ex.id}
-            stickyHeader
-            emptyState={
-              <div className={styles.emptyState}>No remediation executions recorded yet.</div>
-            }
-            classNames={{
-              region: `${styles.tableRegion} ${styles.logsContainer}`,
-              table: `${styles.dataTable} ${styles.logsTable}`,
-              thead: styles.tableHead,
-              th: styles.logCol,
-              row: styles.logRow,
-              cell: styles.logCell,
-            }}
-            columns={[
-              {
-                id: "timestamp",
-                header: "Timestamp",
-                cellTitle: (ex) => formatTimestamp(ex.timestamp),
-                renderCell: (ex) =>
-                  formatRelativeTime(ex.timestamp) || formatTimestamp(ex.timestamp),
-              },
-              {
-                id: "resource-id",
-                header: "Resource ID",
-                isRowHeader: true,
-                renderCell: (ex) => ex.resource_id,
-              },
-              {
-                id: "action",
-                header: "Action",
-                renderCell: (ex) => ex.action_type,
-              },
-              {
-                id: "status",
-                header: "Status",
-                cellTitle: (ex) => formatResultPreview(ex.result),
-                renderCell: (ex) => ex.status,
-              },
-            ]}
-          />
-        ))}
+            },
+            {
+              id: "executions",
+              label: `Remediation Audit${loadedExecutions ? ` (${executionLogs.length})` : ""}`,
+              panel:
+                loadingTab === "executions" ? (
+                  <div className={styles.emptyState}>Loading remediation audit log…</div>
+                ) : (
+                  <DataTable
+                    caption="Remediation audit log"
+                    rows={executionLogs}
+                    getRowKey={(ex) => ex.id}
+                    stickyHeader
+                    emptyState={
+                      <div className={styles.emptyState}>No remediation executions recorded yet.</div>
+                    }
+                    classNames={{
+                      region: `${styles.tableRegion} ${styles.logsContainer}`,
+                      table: `${styles.dataTable} ${styles.logsTable}`,
+                      thead: styles.tableHead,
+                      th: styles.logCol,
+                      row: styles.logRow,
+                      cell: styles.logCell,
+                    }}
+                    columns={[
+                      {
+                        id: "timestamp",
+                        header: "Timestamp",
+                        cellTitle: (ex) => formatTimestamp(ex.timestamp),
+                        renderCell: (ex) =>
+                          formatRelativeTime(ex.timestamp) || formatTimestamp(ex.timestamp),
+                      },
+                      {
+                        id: "resource-id",
+                        header: "Resource ID",
+                        isRowHeader: true,
+                        renderCell: (ex) => ex.resource_id,
+                      },
+                      {
+                        id: "action",
+                        header: "Action",
+                        renderCell: (ex) => ex.action_type,
+                      },
+                      {
+                        id: "status",
+                        header: "Status",
+                        cellTitle: (ex) => formatResultPreview(ex.result),
+                        renderCell: (ex) => ex.status,
+                      },
+                    ]}
+                  />
+                ),
+            },
+          ] satisfies AccessibleTabItem<LogTab>[]
+        }
+        activeTab={subTab}
+        onChange={(nextTab) => {
+          setTabError(null);
+          setSubTab(nextTab);
+        }}
+        ariaLabel="Log categories"
+        tabListClassName={styles.tabFiltersBar}
+        tabClassName={styles.tabFilterBtn}
+        activeTabClassName={styles.tabFilterBtnActive}
+        afterTabList={
+          tabError ? (
+            <p role="alert" className={styles.awsError}>
+              {tabError}
+            </p>
+          ) : null
+        }
+      />
     </div>
   );
 }

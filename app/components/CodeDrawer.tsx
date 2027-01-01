@@ -1,7 +1,9 @@
 "use client";
 
 import { useState } from "react";
-import styles from "@/app/src/main_page/page.module.css";
+import AccessibleTabs, { type AccessibleTabItem } from "@/app/components/AccessibleTabs";
+import { useLiveAnnouncer } from "@/app/context/LiveAnnouncerContext";
+import styles from "@/app/src/(auth)/main_page/page.module.css";
 import type { Finding } from "@/app/lib/types";
 
 interface CodeDrawerProps {
@@ -217,6 +219,7 @@ export default function CodeDrawer({
   onClose,
   embedded = false,
 }: CodeDrawerProps) {
+  const { announce } = useLiveAnnouncer();
   const [activeTab, setActiveTab] = useState<CodeTab>("cli");
   const [copiedTab, setCopiedTab] = useState<CodeTab | null>(null);
 
@@ -231,6 +234,11 @@ export default function CodeDrawer({
     try {
       await navigator.clipboard.writeText(activePayload);
       setCopiedTab(activeTab);
+      announce(
+        activeTab === "cli"
+          ? "AWS CLI copied to clipboard"
+          : "Terraform HCL copied to clipboard",
+      );
       setTimeout(() => {
         setCopiedTab((curr) => (curr === activeTab ? null : curr));
       }, 2000);
@@ -238,6 +246,19 @@ export default function CodeDrawer({
       // Clipboard API may be blocked in insecure contexts.
     }
   };
+
+  const tabs: AccessibleTabItem<CodeTab>[] = [
+    {
+      id: "cli",
+      label: "AWS CLI",
+      panel: <pre className={styles.codePre}>{cliPayload}</pre>,
+    },
+    {
+      id: "terraform",
+      label: "Terraform HCL",
+      panel: <pre className={styles.codePre}>{terraformPayload}</pre>,
+    },
+  ];
 
   return (
     <div
@@ -263,43 +284,24 @@ export default function CodeDrawer({
         )}
       </div>
 
-      <div className={styles.codeTabsRow} role="tablist" aria-label="Remediation format">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "cli"}
-          onClick={() => setActiveTab("cli")}
-          className={
-            activeTab === "cli"
-              ? `${styles.codeTabBtn} ${styles.codeTabBtnActive}`
-              : styles.codeTabBtn
-          }
-        >
-          AWS CLI
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "terraform"}
-          onClick={() => setActiveTab("terraform")}
-          className={
-            activeTab === "terraform"
-              ? `${styles.codeTabBtn} ${styles.codeTabBtnActive}`
-              : styles.codeTabBtn
-          }
-        >
-          Terraform HCL
-        </button>
-        <button
-          type="button"
-          onClick={handleCopy}
-          className={styles.codeCopyBtn}
-        >
-          {copiedTab === activeTab ? "Copied ✓" : "Copy"}
-        </button>
-      </div>
-
-      <pre className={styles.codePre}>{activePayload}</pre>
+      <AccessibleTabs
+        tabs={tabs}
+        activeTab={activeTab}
+        onChange={setActiveTab}
+        ariaLabel="Remediation format"
+        tabListClassName={styles.codeTabsRow}
+        tabClassName={styles.codeTabBtn}
+        activeTabClassName={styles.codeTabBtnActive}
+        trailingAction={
+          <button
+            type="button"
+            onClick={handleCopy}
+            className={styles.codeCopyBtn}
+          >
+            {copiedTab === activeTab ? "Copied ✓" : "Copy"}
+          </button>
+        }
+      />
     </div>
   );
 }

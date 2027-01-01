@@ -483,6 +483,8 @@ class ScanSchedule(Base):
     next_run_at = Column(DateTime, index=True, nullable=True)
     last_status = Column(String, nullable=True)
     last_error = Column(Text, nullable=True)
+    lease_owner = Column(String, nullable=True)
+    lease_expires_at = Column(DateTime, index=True, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
@@ -625,6 +627,10 @@ def _upgrade_scan_schema(connection):
             "paid_until": "TIMESTAMP", "cancel_requested": "BOOLEAN",
             "razorpay_subscription_id": "VARCHAR", "razorpay_customer_id": "VARCHAR",
             "paypal_subscription_id": "VARCHAR", "paypal_approval_url": "VARCHAR",
+        }),
+        ("scan_schedules", {
+            "lease_owner": "VARCHAR",
+            "lease_expires_at": "TIMESTAMP",
         }),
     ):
         if not inspector.has_table(table):

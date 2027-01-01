@@ -16,7 +16,7 @@ import ThemeToggle from '@/app/components/ThemeToggle';
 import DataTable, { type DataTableColumn } from '@/app/components/DataTable';
 
 export const metadata: Metadata = {
-  title: 'Security & Trust Pack — Tuff FinOps',
+  title: 'Security & Trust Pack',
   description:
     'Zero credential custody (sts:AssumeRole + ExternalId), read-only defaults, Zero Data Retention (ZDR) LLM routing, sub-processor isolation, and liability terms.',
 };
@@ -62,7 +62,7 @@ const TRUST_PILLARS: TrustCard[] = [
       {
         label: '13+ Read-Only Cloud Checks (12+ Services)',
         detail:
-          'Audits cover EC2, EBS (including gp2→gp3), S3, VPC, RDS, NAT Gateways, Elastic IPs, Snapshots, ELB, CloudWatch Logs, Security Groups (including DB/cache ports), SageMaker, and Bedrock using strictly read-only Describe, List, and GetMetricStatistics calls.',
+          'Audits cover EC2, EBS (including gp2→gp3), S3, VPC, RDS, NAT Gateways, Elastic IPs, Snapshots, ELB, CloudWatch Logs, Security Groups (including DB/cache ports), SageMaker, and Bedrock using strictly read-only Describe, List, GetMetricData, and GetMetricStatistics calls.',
       },
       {
         label: 'Single-Use Confirmation Tokens (5-min TTL)',
@@ -269,35 +269,38 @@ export default function SecurityPage() {
           </div>
 
           <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-            <Link
-              href="/"
-              className="inline-flex items-center gap-1.5 text-xs uppercase tracking-[0.12em] font-medium px-3 py-2 rounded-full border transition-colors no-underline"
-              style={{
-                borderColor: 'var(--border-default)',
-                color: 'var(--text-secondary)',
-                background: 'var(--bg-surface)',
-              }}
-            >
-              <ArrowLeft size={14} aria-hidden="true" />
-              <span className="hidden xs:inline">Home</span>
-            </Link>
-            <Link
-              href="/src/main_page"
-              className="inline-flex items-center gap-1.5 text-xs uppercase tracking-[0.12em] font-semibold px-3.5 py-2 rounded-full no-underline"
-              style={{
-                background: 'var(--accent-gradient)',
-                color: 'var(--accent-contrast)',
-              }}
-            >
-              Dashboard
-            </Link>
+            <nav aria-label="Security page navigation" className="flex items-center gap-2 sm:gap-3">
+              <Link
+                href="/"
+                className="inline-flex items-center gap-1.5 text-xs uppercase tracking-[0.12em] font-medium px-3 py-2 rounded-full border transition-colors no-underline"
+                style={{
+                  borderColor: 'var(--border-default)',
+                  color: 'var(--text-secondary)',
+                  background: 'var(--bg-surface)',
+                }}
+              >
+                <ArrowLeft size={14} aria-hidden="true" />
+                <span className="sr-only sm:not-sr-only">Home</span>
+              </Link>
+              <Link
+                href="/src/main_page"
+                prefetch={false}
+                className="inline-flex items-center gap-1.5 text-xs uppercase tracking-[0.12em] font-semibold px-3.5 py-2 rounded-full no-underline"
+                style={{
+                  background: 'var(--accent-gradient)',
+                  color: 'var(--accent-contrast)',
+                }}
+              >
+                Dashboard
+              </Link>
+            </nav>
             <ThemeToggle />
           </div>
         </div>
       </header>
 
       {/* Main Content */}
-      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-10 sm:py-16 space-y-12">
+      <main id="main-content" tabIndex={-1} className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-10 sm:py-16 space-y-12">
         {/* Hero */}
         <section
           className="rounded-2xl border p-6 sm:p-10 shadow-sm"
@@ -353,6 +356,7 @@ export default function SecurityPage() {
           <div className="flex flex-wrap gap-3">
             <Link
               href="/src/main_page"
+              prefetch={false}
               className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg text-xs uppercase tracking-[0.13em] font-semibold no-underline"
               style={{
                 background: 'var(--accent-gradient)',
@@ -599,6 +603,7 @@ export default function SecurityPage() {
                 </Link>
                 <Link
                   href="/src/main_page"
+                  prefetch={false}
                   className="text-xs font-semibold uppercase tracking-[0.12em] no-underline"
                   style={{ color: 'var(--accent-strong)' }}
                 >
@@ -634,6 +639,7 @@ export default function SecurityPage() {
             </Link>
             <Link
               href="/src/main_page"
+              prefetch={false}
               className="hover:underline no-underline"
               style={{ color: 'inherit' }}
             >

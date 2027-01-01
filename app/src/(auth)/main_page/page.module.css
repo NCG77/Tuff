@@ -160,7 +160,7 @@
   min-height: 44px;
   padding: 10px 14px;
   background: var(--bg-subtle);
-  border: 1.5px solid var(--border-default);
+  border: 1.5px solid var(--border-control);
   color: var(--accent-strong);
   font-family: "Jost", sans-serif;
   font-size: 12px;
@@ -177,7 +177,7 @@
 
 .connectAwsBtn:hover {
   background: var(--bg-subtle-strong);
-  border-color: var(--border-strong);
+  border-color: var(--accent);
   box-shadow: var(--shadow-sm);
 }
 
@@ -214,7 +214,7 @@
   font-size: 14px;
 }
 
-.userCard h4 {
+.userCard .userName {
   font-family: "Jost", sans-serif;
   font-size: 13px;
   font-weight: 600;
@@ -225,7 +225,7 @@
   white-space: nowrap;
 }
 
-.userCard p {
+.userCard p:not(.userName) {
   font-family: "Jost", sans-serif;
   font-size: 11px;
   color: var(--text-muted);
@@ -236,7 +236,7 @@
   white-space: nowrap;
 }
 
-.mainContent {
+.contentColumn {
   flex: 1;
   min-width: 0;
   margin-left: 280px;
@@ -247,6 +247,14 @@
   overflow-x: hidden;
   overflow-y: auto;
   background: transparent;
+}
+
+.mainContent {
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+  width: 100%;
+  min-width: 0;
 }
 
 .topbar {
@@ -415,6 +423,7 @@
 }
 
 .statLabel {
+  display: block;
   font-family: "Jost", sans-serif;
   font-size: 11px;
   color: var(--text-muted);
@@ -425,6 +434,7 @@
 }
 
 .statValue {
+  display: block;
   font-family: "Cormorant Garamond", serif;
   font-size: 34px;
   font-weight: 500;
@@ -467,6 +477,7 @@
   gap: 16px;
 }
 
+.cardHeader h2,
 .cardHeader h3 {
   font-family: "Cormorant Garamond", serif;
   font-weight: 500;
@@ -500,14 +511,13 @@
 
 .regionSelect {
   background: var(--bg-input);
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-control);
   padding: 7px 12px;
   min-height: 36px;
   color: var(--text-primary);
   border-radius: 6px;
   font-size: 12px;
   font-weight: 600;
-  outline: none;
   font-family: "Jost", sans-serif;
 }
 
@@ -582,7 +592,7 @@
 
 .closeBtn {
   background: transparent;
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-control);
   color: var(--text-secondary);
   width: 36px;
   height: 36px;
@@ -695,6 +705,11 @@
   font-weight: 400;
 }
 
+.findingRow:has(.findingRowTrigger:focus-visible) {
+  background: var(--bg-surface-hover);
+  border-color: var(--accent);
+}
+
 .findingIdWrapper {
   font-weight: 600;
 }
@@ -743,6 +758,31 @@
   color: var(--text-primary);
   letter-spacing: 0.01em;
   word-break: break-word;
+}
+
+.findingRowTrigger {
+  background: transparent;
+  border: none;
+  padding: 0;
+  margin: 0;
+  text-align: left;
+  cursor: pointer;
+  align-self: flex-start;
+  max-width: 100%;
+  border-radius: 4px;
+}
+
+.findingRowTrigger::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: 8px;
+}
+
+.findingRowTrigger:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .findingInst {
@@ -795,6 +835,8 @@
 }
 
 .actionButtons {
+  position: relative;
+  z-index: 2;
   display: flex;
   gap: 8px;
   justify-content: flex-end;
@@ -846,7 +888,7 @@
 
 .dismissBtn {
   background: transparent;
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-control);
   color: var(--text-secondary);
   padding: 6px 10px;
   font-family: "Jost", sans-serif;
@@ -866,13 +908,12 @@
 .moreActionsSelect {
   background: var(--bg-input);
   color: var(--text-primary);
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-control);
   padding: 6px 10px;
   border-radius: 6px;
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-  outline: none;
   font-family: "Jost", sans-serif;
 }
 
@@ -907,6 +948,8 @@
   border-left: 1px solid var(--border-default);
   box-shadow: var(--shadow-lg);
   overflow-y: auto;
+  scroll-padding-top: 104px;
+  scroll-padding-bottom: 88px;
   z-index: 1050;
   animation: slideInRight 0.25s ease;
 }
@@ -1164,7 +1207,7 @@
   min-height: 42px;
   padding: 10px 14px;
   background: transparent;
-  border: 1.5px solid var(--border-default);
+  border: 1.5px solid var(--border-control);
   border-radius: 6px;
   color: var(--text-secondary);
   font-weight: 600;
@@ -1250,7 +1293,7 @@
   padding: 10px 20px;
   min-height: 42px;
   background: var(--bg-subtle);
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-control);
   color: var(--text-primary);
   border-radius: 8px;
   cursor: pointer;
@@ -1262,7 +1305,7 @@
   min-height: 42px;
   background: var(--danger);
   border: none;
-  color: #ffffff;
+  color: var(--danger-contrast);
   border-radius: 8px;
   cursor: pointer;
   font-weight: 600;
@@ -1429,6 +1472,7 @@
 .logsContainer {
   max-height: 600px;
   overflow: auto;
+  scroll-padding-top: 48px;
 }
 
 .logRow {
@@ -1550,7 +1594,7 @@
 
 .formInput {
   padding: 10px 12px;
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-control);
   border-radius: 6px;
   font-family: "Jost", sans-serif;
   font-size: 13px;
@@ -1560,7 +1604,6 @@
 }
 
 .formInput:focus {
-  outline: none;
   border-color: var(--accent);
 }
 
@@ -1835,12 +1878,11 @@
 
 .awsInput {
   background: var(--bg-input);
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-control);
   padding: 10px 12px;
   color: var(--text-primary);
   border-radius: 6px;
   font-size: 14px;
-  outline: none;
 }
 
 .awsInput:focus {
@@ -1849,7 +1891,7 @@
 
 .awsSubmitBtn {
   background: var(--success);
-  color: #ffffff;
+  color: var(--success-contrast);
   padding: 12px 16px;
   min-height: 44px;
   border: none;
@@ -1871,7 +1913,7 @@
 .awsPolicyBtn {
   width: 100%;
   background: var(--info);
-  color: #ffffff;
+  color: var(--info-contrast);
   padding: 12px 16px;
   min-height: 44px;
   border: none;
@@ -1928,7 +1970,7 @@
   line-height: 1.45;
   padding: 10px 12px;
   border-radius: 6px;
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-control);
   background: var(--bg-input);
   color: var(--text-primary);
   resize: vertical;
@@ -2191,7 +2233,7 @@
 
 .copyChipBtn {
   background: var(--bg-subtle);
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-control);
   color: var(--accent-strong);
   padding: 10px 14px;
   min-height: 40px;
@@ -2207,7 +2249,7 @@
 
 .copyChipBtn:hover:not(:disabled) {
   background: var(--bg-subtle-strong);
-  border-color: var(--border-strong);
+  border-color: var(--accent);
 }
 
 .copyChipBtn:disabled {
@@ -2293,7 +2335,7 @@
   align-items: center;
   gap: 12px;
   background: var(--bg-subtle);
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-control);
   border-radius: 6px;
   padding: 8px 14px;
   color: var(--text-primary);
@@ -2328,7 +2370,7 @@
 /* Findings Header Action Buttons & CodeDrawer */
 .secondaryActionBtn {
   background: var(--bg-surface-elevated);
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-control);
   color: var(--text-primary);
   padding: 8px 13px;
   min-height: 36px;
@@ -2345,7 +2387,7 @@
 
 .secondaryActionBtn:hover:not(:disabled) {
   background: var(--bg-subtle);
-  border-color: var(--border-strong);
+  border-color: var(--accent);
 }
 
 .secondaryActionBtn:disabled {
@@ -2399,7 +2441,7 @@
 
 .codeTabBtn {
   background: transparent;
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-control);
   color: var(--text-secondary);
   padding: 6px 12px;
   min-height: 34px;
@@ -2413,14 +2455,14 @@
 
 .codeTabBtnActive {
   background: var(--bg-subtle-strong);
-  border-color: var(--border-strong);
+  border-color: var(--accent);
   color: var(--accent-strong);
 }
 
 .codeCopyBtn {
   margin-left: auto;
   background: var(--bg-subtle);
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-control);
   color: var(--accent-strong);
   padding: 6px 12px;
   min-height: 34px;
@@ -2459,7 +2501,7 @@
   padding: 10px 14px;
   border-radius: 6px;
   background: var(--bg-surface);
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-control);
   color: var(--text-primary);
   font-size: 12px;
   font-weight: 600;
@@ -2503,7 +2545,7 @@
   min-height: 42px;
   padding: 10px 12px;
   background: var(--info-bg);
-  border: 1.5px solid var(--border-default);
+  border: 1.5px solid var(--border-control);
   border-radius: 6px;
   color: var(--info);
   font-weight: 600;
@@ -2804,7 +2846,7 @@
   padding: 8px 14px;
   border-radius: 6px;
   background: var(--bg-subtle);
-  border: 1px solid var(--border-default);
+  border: 1px solid var(--border-control);
   color: var(--accent-strong);
   font-family: "Jost", sans-serif;
   font-size: 11.5px;
@@ -2818,7 +2860,7 @@
 
 .connectionSwitchBtn:hover:not(:disabled) {
   background: var(--bg-subtle-strong);
-  border-color: var(--border-strong);
+  border-color: var(--accent);
 }
 
 .connectionSwitchBtn:disabled {
@@ -2985,7 +3027,7 @@
     width: 240px;
   }
 
-  .mainContent {
+  .contentColumn {
     margin-left: 240px;
     padding: 28px 32px;
   }
@@ -3005,7 +3047,7 @@
     flex-shrink: 0;
     border-radius: 8px;
     background: var(--bg-subtle);
-    border: 1px solid var(--border-default);
+    border: 1px solid var(--border-control);
     color: var(--text-primary);
     cursor: pointer;
   }
@@ -3014,13 +3056,16 @@
     width: 100%;
     max-width: 280px;
     left: -290px;
-    transition: left 0.28s ease;
+    visibility: hidden;
+    transition: left 0.28s ease, visibility 0s linear 0.28s;
     background: var(--bg-sidebar-mobile);
     box-shadow: var(--shadow-lg);
   }
 
   .sidebar.active {
     left: 0;
+    visibility: visible;
+    transition: left 0.28s ease, visibility 0s linear 0s;
   }
 
   .sidebarCloseBtn {
@@ -3032,7 +3077,7 @@
     height: 36px;
     border-radius: 6px;
     background: transparent;
-    border: 1px solid var(--border-default);
+    border: 1px solid var(--border-control);
     color: var(--text-primary);
     cursor: pointer;
   }
@@ -3046,9 +3091,13 @@
     z-index: 999;
   }
 
-  .mainContent {
+  .contentColumn {
     margin-left: 0;
     padding: 18px 16px 28px;
+    gap: 18px;
+  }
+
+  .mainContent {
     gap: 18px;
   }
 
@@ -3119,6 +3168,8 @@
     width: 100%;
     z-index: 1100;
     border-left: none;
+    scroll-padding-top: 88px;
+    scroll-padding-bottom: 96px;
   }
 
   .detailHeader {
@@ -3161,6 +3212,9 @@
     font-size: 16px;
   }
 
+  .logsContainer {
+    scroll-padding-top: 0;
+  }
   .removeAlertBtn {
     min-height: 38px;
     padding: 6px 14px;
