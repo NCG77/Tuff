@@ -1,10 +1,12 @@
-import { useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import styles from "@/app/src/(auth)/main_page/page.module.css";
 import CheckboxGroup from "@/app/components/CheckboxGroup";
 import FormField from "@/app/components/FormField";
 import DataTable from "@/app/components/DataTable";
+import InlineErrorState from "@/app/components/InlineErrorState";
 import { useAuth } from "@/app/context/AuthContext";
 import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
+import type { LoaderResult } from "@/app/lib/bootstrapLoaders";
 import { formatTimestamp } from "@/app/lib/format";
 import {
   ALERT_RESOURCE_TYPES,
@@ -52,6 +54,79 @@ function maskWebhookUrl(url: string): string {
   return `${url.slice(0, 28)}…${url.slice(-10)}`;
 }
 
+export async function fetchNotificationChannels(
+  token: string,
+  signal?: AbortSignal,
+): Promise<LoaderResult<NotificationChannel[]>> {
+  try {
+    const res = await fetch(api.endpoints.notifications, {
+      signal,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    if (signal?.aborted) return { ok: false, aborted: true };
+    if (!res.ok) {
+      const error = await extractErrorMessage(res, "Could not load notification channels.");
+      if (signal?.aborted) return { ok: false, aborted: true };
+      return { ok: false, aborted: false, error };
+    }
+    const data = await res.json();
+    if (signal?.aborted) return { ok: false, aborted: true };
+    const list = Array.isArray(data?.channels)
+      ? data.channels
+      : Array.isArray(data)
+        ? data
+        : [];
+    return { ok: true, data: list as NotificationChannel[] };
+  } catch (err) {
+    if (signal?.aborted) return { ok: false, aborted: true };
+    return {
+      ok: false,
+      aborted: false,
+      error:
+        err instanceof SyntaxError
+          ? "Could not load notification channels."
+          : networkErrorMessage(),
+    };
+  }
+}
+
+export async function fetchScanSchedules(
+  token: string,
+  signal?: AbortSignal,
+): Promise<LoaderResult<ScanSchedule[]>> {
+  try {
+    const res = await fetch(api.endpoints.schedules, {
+      signal,
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (signal?.aborted) return { ok: false, aborted: true };
+    if (!res.ok) {
+      const error = await extractErrorMessage(res, "Could not load scheduled scans.");
+      if (signal?.aborted) return { ok: false, aborted: true };
+      return { ok: false, aborted: false, error };
+    }
+    const data = await res.json();
+    if (signal?.aborted) return { ok: false, aborted: true };
+    const list = Array.isArray(data?.schedules)
+      ? data.schedules
+      : Array.isArray(data)
+        ? data
+        : [];
+    return { ok: true, data: list as ScanSchedule[] };
+  } catch (err) {
+    if (signal?.aborted) return { ok: false, aborted: true };
+    return {
+      ok: false,
+      aborted: false,
+      error:
+        err instanceof SyntaxError ? "Could not load scheduled scans." : networkErrorMessage(),
+    };
+  }
+}
+
 export default function AlertsPanel({
   alertConfigs,
   triggeredAlerts,
@@ -76,6 +151,8 @@ export default function AlertsPanel({
   const [channelType, setChannelType] = useState<"slack" | "discord" | "email">("slack");
   const [webhookUrl, setWebhookUrl] = useState("");
   const [channelsLoadedFor, setChannelsLoadedFor] = useState<string | null>(null);
+  const [channelsLoadError, setChannelsLoadError] = useState<string | null>(null);
+  const [retryingChannels, setRetryingChannels] = useState(false);
   const [savingChannel, setSavingChannel] = useState(false);
   const [sendingDigest, setSendingDigest] = useState(false);
   const [digestError, setDigestError] = useState<string | null>(null);
@@ -84,6 +161,8 @@ export default function AlertsPanel({
   // Self-serve scheduled scans state
   const [schedules, setSchedules] = useState<ScanSchedule[]>([]);
   const [schedulesLoadedFor, setSchedulesLoadedFor] = useState<string | null>(null);
+  const [schedulesLoadError, setSchedulesLoadError] = useState<string | null>(null);
+  const [retryingSchedules, setRetryingSchedules] = useState(false);
   const [savingSchedule, setSavingSchedule] = useState(false);
   const [scheduleCadence, setScheduleCadence] = useState<"daily" | "weekly">("daily");
   const [scheduleRegions, setScheduleRegions] = useState<string[]>(["us-east-1"]);
@@ -91,6 +170,9 @@ export default function AlertsPanel({
   const [scheduleSendDigest, setScheduleSendDigest] = useState(true);
   const [scheduleError, setScheduleError] = useState<string | null>(null);
   const [scheduleNotice, setScheduleNotice] = useState<string | null>(null);
+
+  const channelsAbortRef = useRef<AbortController | null>(null);
+  const schedulesAbortRef = useRef<AbortController | null>(null);
 
   const loadingChannels = Boolean(user && !notificationsLocked && channelsLoadedFor !== user.uid);
   const loadingSchedules = Boolean(user && !schedulesLocked && schedulesLoadedFor !== user.uid);
@@ -111,76 +193,105 @@ export default function AlertsPanel({
   });
   const [formError, setFormError] = useState<string | null>(null);
 
+  const loadChannels = useCallback(async () => {
+    if (!user || notificationsLocked) return;
+    channelsAbortRef.current?.abort();
+    const controller = new AbortController();
+    channelsAbortRef.current = controller;
+    const uid = user.uid;
+
+    try {
+      const token = await user.getIdToken();
+      if (controller.signal.aborted) return;
+      const result = await fetchNotificationChannels(token, controller.signal);
+      if (controller.signal.aborted || (!result.ok && result.aborted)) return;
+      if (result.ok) {
+        setChannels(result.data);
+        setChannelsLoadError(null);
+      } else {
+        setChannelsLoadError(result.error);
+      }
+    } catch {
+      if (!controller.signal.aborted) {
+        setChannelsLoadError(networkErrorMessage());
+      }
+    } finally {
+      if (channelsAbortRef.current === controller) {
+        channelsAbortRef.current = null;
+      }
+      if (!controller.signal.aborted) {
+        setChannelsLoadedFor(uid);
+        setRetryingChannels(false);
+      }
+    }
+  }, [user, notificationsLocked]);
+
+  const handleRetryChannels = useCallback(() => {
+    setRetryingChannels(true);
+    void loadChannels();
+  }, [loadChannels]);
+
+  const loadSchedules = useCallback(async () => {
+    if (!user || schedulesLocked) return;
+    schedulesAbortRef.current?.abort();
+    const controller = new AbortController();
+    schedulesAbortRef.current = controller;
+    const uid = user.uid;
+
+    try {
+      const token = await user.getIdToken();
+      if (controller.signal.aborted) return;
+      const result = await fetchScanSchedules(token, controller.signal);
+      if (controller.signal.aborted || (!result.ok && result.aborted)) return;
+      if (result.ok) {
+        setSchedules(result.data);
+        setSchedulesLoadError(null);
+      } else {
+        setSchedulesLoadError(result.error);
+      }
+    } catch {
+      if (!controller.signal.aborted) {
+        setSchedulesLoadError(networkErrorMessage());
+      }
+    } finally {
+      if (schedulesAbortRef.current === controller) {
+        schedulesAbortRef.current = null;
+      }
+      if (!controller.signal.aborted) {
+        setSchedulesLoadedFor(uid);
+        setRetryingSchedules(false);
+      }
+    }
+  }, [user, schedulesLocked]);
+
+  const handleRetrySchedules = useCallback(() => {
+    setRetryingSchedules(true);
+    void loadSchedules();
+  }, [loadSchedules]);
+
   useEffect(() => {
     if (!user || notificationsLocked) return;
     let cancelled = false;
-    const uid = user.uid;
-
-    const loadChannels = async () => {
-      try {
-        const token = await user.getIdToken();
-        if (cancelled) return;
-        const res = await fetch(api.endpoints.notifications, {
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-        });
-        if (!res.ok || cancelled) return;
-        const data = await res.json();
-        if (cancelled) return;
-        const list = Array.isArray(data?.channels)
-          ? data.channels
-          : Array.isArray(data)
-            ? data
-            : [];
-        setChannels(list as NotificationChannel[]);
-      } catch {
-        // Non-fatal on initial load; user can still add channels.
-      } finally {
-        if (!cancelled) setChannelsLoadedFor(uid);
-      }
-    };
-
-    void loadChannels();
+    void Promise.resolve().then(() => {
+      if (!cancelled) void loadChannels();
+    });
     return () => {
       cancelled = true;
+      channelsAbortRef.current?.abort();
     };
-  }, [user, notificationsLocked]);
+  }, [user, notificationsLocked, loadChannels]);
 
   useEffect(() => {
     if (!user || schedulesLocked) return;
     let cancelled = false;
-    const uid = user.uid;
-
-    const loadSchedules = async () => {
-      try {
-        const token = await user.getIdToken();
-        if (cancelled) return;
-        const res = await fetch(api.endpoints.schedules, {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (!res.ok || cancelled) return;
-        const data = await res.json();
-        if (cancelled) return;
-        const list = Array.isArray(data?.schedules)
-          ? data.schedules
-          : Array.isArray(data)
-            ? data
-            : [];
-        setSchedules(list as ScanSchedule[]);
-      } catch {
-        // Non-fatal on initial load.
-      } finally {
-        if (!cancelled) setSchedulesLoadedFor(uid);
-      }
-    };
-
-    void loadSchedules();
+    void Promise.resolve().then(() => {
+      if (!cancelled) void loadSchedules();
+    });
     return () => {
       cancelled = true;
+      schedulesAbortRef.current?.abort();
     };
-  }, [user, schedulesLocked]);
+  }, [user, schedulesLocked, loadSchedules]);
 
   const handleAddChannel = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -501,7 +612,14 @@ export default function AlertsPanel({
             </form>
 
             <div className={styles.channelList}>
-              {loadingChannels ? (
+              {channelsLoadError ? (
+                <InlineErrorState
+                  message={channelsLoadError}
+                  onRetry={handleRetryChannels}
+                  retrying={retryingChannels}
+                  buttonClassName={styles.secondaryActionBtn}
+                />
+              ) : loadingChannels ? (
                 <div className={styles.emptyState}>Loading notification channels…</div>
               ) : channels.length === 0 ? (
                 <div className={styles.emptyState}>
@@ -654,7 +772,14 @@ export default function AlertsPanel({
             </form>
 
             <div className={styles.channelList} style={{ marginTop: "1rem" }}>
-              {loadingSchedules ? (
+              {schedulesLoadError ? (
+                <InlineErrorState
+                  message={schedulesLoadError}
+                  onRetry={handleRetrySchedules}
+                  retrying={retryingSchedules}
+                  buttonClassName={styles.secondaryActionBtn}
+                />
+              ) : loadingSchedules ? (
                 <div className={styles.emptyState}>Loading scheduled scans…</div>
               ) : schedules.length === 0 ? (
                 <div className={styles.emptyState}>No scheduled scans configured yet.</div>

@@ -1,10 +1,12 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import AccessibleTabs, { type AccessibleTabItem } from "@/app/components/AccessibleTabs";
 import styles from "@/app/src/(auth)/main_page/page.module.css";
 import DataTable from "@/app/components/DataTable";
+import InlineErrorState from "@/app/components/InlineErrorState";
 import { useAuth } from "@/app/context/AuthContext";
 import { useLiveAnnouncer } from "@/app/context/LiveAnnouncerContext";
 import { api, extractErrorMessage, networkErrorMessage } from "@/app/lib/config";
+import type { LoaderResult } from "@/app/lib/bootstrapLoaders";
 import { formatRelativeTime, formatTimestamp } from "@/app/lib/format";
 import type { ActionRecord, ExecutionLogItem, InfrastructureLogItem } from "@/app/lib/types";
 
@@ -16,6 +18,42 @@ interface LogsPanelProps {
 }
 
 type LogTab = "actions" | "scans" | "executions";
+
+export async function fetchLogTabData(
+  tab: "scans" | "executions",
+  token: string,
+  signal?: AbortSignal,
+): Promise<LoaderResult<InfrastructureLogItem[] | ExecutionLogItem[]>> {
+  const url = tab === "scans" ? api.endpoints.infrastructureLogs : api.endpoints.executionLogs;
+  const fallback =
+    tab === "scans" ? "Could not load scan history." : "Could not load remediation audit log.";
+  try {
+    const res = await fetch(`${url}?limit=50`, {
+      signal,
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (signal?.aborted) return { ok: false, aborted: true };
+    if (!res.ok) {
+      const error = await extractErrorMessage(res, fallback);
+      if (signal?.aborted) return { ok: false, aborted: true };
+      return { ok: false, aborted: false, error };
+    }
+    const data = await res.json();
+    if (signal?.aborted) return { ok: false, aborted: true };
+    const list = Array.isArray(data?.logs) ? data.logs : [];
+    return {
+      ok: true,
+      data: list as InfrastructureLogItem[] | ExecutionLogItem[],
+    };
+  } catch (err) {
+    if (signal?.aborted) return { ok: false, aborted: true };
+    return {
+      ok: false,
+      aborted: false,
+      error: err instanceof SyntaxError ? fallback : networkErrorMessage(),
+    };
+  }
+}
 
 /**
  * Neutralize spreadsheet formula injection (CWE-1236) before CSV quoting.
@@ -73,6 +111,12 @@ export default function LogsPanel({
   const [loadedScans, setLoadedScans] = useState(false);
   const [loadedExecutions, setLoadedExecutions] = useState(false);
   const [tabError, setTabError] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
+
+  const handleRetryTab = useCallback(() => {
+    if (subTab === "actions" || loadingTab === subTab) return;
+    setRetryNonce((n) => n + 1);
+  }, [subTab, loadingTab]);
 
   useEffect(() => {
     if (!user) return;
@@ -80,40 +124,27 @@ export default function LogsPanel({
     if (subTab === "scans" && loadedScans) return;
     if (subTab === "executions" && loadedExecutions) return;
 
-    let cancelled = false;
+    const controller = new AbortController();
+    const activeTab = subTab;
     const loadTabData = async () => {
-      setLoadingTab(subTab);
-      setTabError(null);
+      setLoadingTab(activeTab);
       announce(
-        subTab === "scans"
+        activeTab === "scans"
           ? "Loading scan history."
           : "Loading remediation audit log.",
       );
       try {
         const token = await user.getIdToken();
-        if (cancelled) return;
-        const url =
-          subTab === "scans" ? api.endpoints.infrastructureLogs : api.endpoints.executionLogs;
-        const res = await fetch(`${url}?limit=50`, {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (!res.ok) {
-          if (!cancelled) {
-            setTabError(
-              await extractErrorMessage(
-                res,
-                subTab === "scans"
-                  ? "Could not load scan history."
-                  : "Could not load remediation audit log.",
-              ),
-            );
-          }
+        if (controller.signal.aborted) return;
+        const result = await fetchLogTabData(activeTab, token, controller.signal);
+        if (controller.signal.aborted || (!result.ok && result.aborted)) return;
+        if (!result.ok) {
+          setTabError(result.error);
           return;
         }
-        const data = await res.json();
-        if (cancelled) return;
-        const list = Array.isArray(data?.logs) ? data.logs : [];
-        if (subTab === "scans") {
+        setTabError(null);
+        const list = result.data;
+        if (activeTab === "scans") {
           setScanLogs(list as InfrastructureLogItem[]);
           setLoadedScans(true);
           announce(
@@ -131,17 +162,17 @@ export default function LogsPanel({
           );
         }
       } catch {
-        if (!cancelled) setTabError(networkErrorMessage());
+        if (!controller.signal.aborted) setTabError(networkErrorMessage());
       } finally {
-        if (!cancelled) setLoadingTab(null);
+        if (!controller.signal.aborted) setLoadingTab(null);
       }
     };
 
     void loadTabData();
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [user, subTab, loadedScans, loadedExecutions, announce]);
+  }, [user, subTab, loadedScans, loadedExecutions, retryNonce, announce]);
 
   const handleExportCsv = () => {
     const dateStamp = new Date().toISOString().slice(0, 10);
@@ -287,7 +318,14 @@ export default function LogsPanel({
               id: "scans",
               label: `Scan History${loadedScans ? ` (${scanLogs.length})` : ""}`,
               panel:
-                loadingTab === "scans" ? (
+                tabError && subTab === "scans" ? (
+                  <InlineErrorState
+                    message={tabError}
+                    onRetry={handleRetryTab}
+                    retrying={loadingTab === "scans"}
+                    buttonClassName={styles.secondaryActionBtn}
+                  />
+                ) : loadingTab === "scans" ? (
                   <div className={styles.emptyState}>Loading scan history…</div>
                 ) : (
                   <DataTable
@@ -346,7 +384,14 @@ export default function LogsPanel({
               id: "executions",
               label: `Remediation Audit${loadedExecutions ? ` (${executionLogs.length})` : ""}`,
               panel:
-                loadingTab === "executions" ? (
+                tabError && subTab === "executions" ? (
+                  <InlineErrorState
+                    message={tabError}
+                    onRetry={handleRetryTab}
+                    retrying={loadingTab === "executions"}
+                    buttonClassName={styles.secondaryActionBtn}
+                  />
+                ) : loadingTab === "executions" ? (
                   <div className={styles.emptyState}>Loading remediation audit log…</div>
                 ) : (
                   <DataTable
@@ -405,13 +450,6 @@ export default function LogsPanel({
         tabListClassName={styles.tabFiltersBar}
         tabClassName={styles.tabFilterBtn}
         activeTabClassName={styles.tabFilterBtnActive}
-        afterTabList={
-          tabError ? (
-            <p role="alert" className={styles.awsError}>
-              {tabError}
-            </p>
-          ) : null
-        }
       />
     </div>
   );
