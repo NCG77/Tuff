@@ -1539,6 +1539,11 @@ export default function MainPage() {
                 <span className={styles.creditsBadge}>
                   {aiRemaining === null ? "..." : aiRemaining.toLocaleString()} AI left
                 </span>
+                {entitlements?.max_aws_accounts ? (
+                  <span className={styles.creditsBadge}>
+                    {awsAccountsCount} / {entitlements.max_aws_accounts} AWS accounts
+                  </span>
+                ) : null}
               </div>
               <button
                 type="button"
@@ -1604,8 +1609,6 @@ export default function MainPage() {
             triggeredAlerts={visibleAlerts}
             onAlertTabClick={() => setActiveTab("alerts")}
             driftSummary={driftSummary}
-            entitlements={entitlements}
-            awsAccountsCount={awsAccountsCount}
           />
         )}
 

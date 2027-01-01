@@ -422,6 +422,18 @@
   border-color: var(--success);
 }
 
+.alertStatCardTriggered {
+  cursor: pointer;
+  text-align: left;
+  background: var(--danger-bg);
+  border: 1px solid var(--danger-border);
+}
+
+.alertStatCardTriggered:hover {
+  background: var(--danger-bg);
+  border-color: var(--danger);
+}
+
 .statLabel {
   display: block;
   font-family: "Jost", sans-serif;
@@ -457,6 +469,22 @@
   font-size: 12px;
   font-weight: 600;
   color: var(--success);
+}
+
+.warning {
+  display: inline-block;
+  font-family: "Jost", sans-serif;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--warning);
+}
+
+.danger {
+  display: inline-block;
+  font-family: "Jost", sans-serif;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--danger);
 }
 
 .largeCard {
