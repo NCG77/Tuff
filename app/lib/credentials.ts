@@ -93,6 +93,16 @@ export function getDevSessionKeys(): DevSessionKeys | null {
   return process.env.NODE_ENV === "development" ? devSessionKeysInMemory : null;
 }
 
+/** Remove stored AWS role connection metadata for a single user without wiping in-memory dev keys. */
+export function clearAwsConnection(userId: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.removeItem(storageKey(userId));
+  } catch {
+    // Storage may be unavailable in private browsing or restricted contexts.
+  }
+}
+
 /** Remove every stored AWS connection and wipe in-memory dev keys. */
 export function clearCredentials(): void {
   devSessionKeysInMemory = null;

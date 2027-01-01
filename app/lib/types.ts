@@ -41,6 +41,14 @@ export interface Finding {
   };
 }
 
+/** Non-secret default AWS connection metadata returned in `GET /api/me/bootstrap` (`profile.active_aws_connection`). */
+export interface BootstrapActiveAwsConnection {
+  id?: number | string;
+  role_arn: string;
+  region: string;
+  account_alias?: string | null;
+}
+
 /** Saved cross-account IAM role connection returned by `/api/aws/onboarding` and `/api/aws/connection`. */
 export interface AwsConnectionItem {
   id?: number | string;

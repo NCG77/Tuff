@@ -688,6 +688,125 @@ class TestAwsOnboardingAndConnections:
         assert boot2["entitlements"]["max_aws_accounts"] == 10
         assert boot2["entitlements"]["audit_reports"] is True
 
+    def test_bootstrap_profile_includes_active_aws_connection_and_tracks_default_switch(self, startup_api):
+        tc = startup_api["client"]
+        uid = startup_api["uid"]
+        SessionCls = startup_api["session_cls"]
+
+        # Placeholder row with role_arn=None must not count as an active connection
+        with SessionCls() as db:
+            db.add(AwsConnection(user_id=uid, external_id="ext-placeholder", role_arn=None, region="us-east-1"))
+            db.commit()
+
+        boot_empty = tc.get("/api/me/bootstrap", params={"include": "profile"})
+        assert boot_empty.status_code == 200
+        profile_empty = boot_empty.json()["profile"]
+        assert profile_empty["aws_accounts_count"] == 0
+        assert profile_empty["active_aws_connection"] is None
+
+        role_1 = "arn:aws:iam::111111111111:role/TuffBootstrapOne"
+        role_2 = "arn:aws:iam::222222222222:role/TuffBootstrapTwo"
+        r1 = tc.post(
+            "/api/aws/connection",
+            json={"role_arn": role_1, "region": "us-west-2", "account_alias": "prod-primary", "verify": False},
+        )
+        assert r1.status_code == 200
+        conn_1_id = r1.json()["connection"]["id"]
+
+        boot_one = tc.get("/api/me/bootstrap", params={"include": "profile"}).json()["profile"]
+        assert boot_one["aws_accounts_count"] == 1
+        assert boot_one["active_aws_connection"] == {
+            "id": conn_1_id,
+            "role_arn": role_1,
+            "region": "us-west-2",
+            "account_alias": "prod-primary",
+        }
+        assert "external_id" not in boot_one["active_aws_connection"]
+
+        r2 = tc.post(
+            "/api/aws/connection",
+            json={"role_arn": role_2, "region": "eu-west-1", "account_alias": "staging-eu", "verify": False},
+        )
+        assert r2.status_code == 200
+        conn_2_id = r2.json()["connection"]["id"]
+
+        boot_two = tc.get("/api/me/bootstrap", params={"include": "profile"}).json()["profile"]
+        assert boot_two["aws_accounts_count"] == 2
+        assert boot_two["active_aws_connection"] == {
+            "id": conn_2_id,
+            "role_arn": role_2,
+            "region": "eu-west-1",
+            "account_alias": "staging-eu",
+        }
+
+        # Switch default back to conn_1 and verify new tabs receive the updated default
+        switch_res = tc.post(f"/api/aws/connection/{conn_1_id}/default")
+        assert switch_res.status_code == 200
+        boot_switched = tc.get("/api/me/bootstrap", params={"include": "profile"}).json()["profile"]
+        assert boot_switched["active_aws_connection"] == {
+            "id": conn_1_id,
+            "role_arn": role_1,
+            "region": "us-west-2",
+            "account_alias": "prod-primary",
+        }
+        assert "external_id" not in boot_switched["active_aws_connection"]
+
+    def test_analyze_and_execute_fallback_to_saved_default_role_without_role_arn(self, startup_api):
+        tc = startup_api["client"]
+        uid = startup_api["uid"]
+        SessionCls = startup_api["session_cls"]
+
+        default_role = "arn:aws:iam::333333333333:role/TuffDefaultFallback"
+        with SessionCls() as db:
+            db.add(
+                AwsConnection(
+                    user_id=uid,
+                    external_id="ext-default-fallback",
+                    role_arn=default_role,
+                    region="us-east-1",
+                    account_alias="fallback-acct",
+                    is_default=True,
+                )
+            )
+            db.commit()
+
+        # 1. /api/analyze with role_arn omitted resolves saved default role
+        with (
+            patch("app._scan_region", return_value=[]) as mock_scan_region,
+            patch("app._scan_global_resources", return_value=[]),
+        ):
+            analyze_res = tc.post(
+                "/api/analyze",
+                json={"region": "us-east-1", "use_ai": False},
+            )
+        assert analyze_res.status_code == 200
+        assert analyze_res.json()["data"] == []
+        mock_scan_region.assert_called_once()
+        resolved_creds = mock_scan_region.call_args.args[0]
+        assert resolved_creds["role_arn"] == default_role
+        assert resolved_creds["external_id"] == "ext-default-fallback"
+
+        # 2. /api/execute (dry_run=True) with role_arn omitted resolves saved default role
+        mock_engine = MagicMock(unsafe=True)
+        mock_engine.stop_ec2_instance.return_value = {"status": "dry_run", "message": "Dry run OK"}
+        with patch("app.AWSEngine", return_value=mock_engine) as mock_engine_cls:
+            exec_res = tc.post(
+                "/api/execute",
+                json={
+                    "region": "us-east-1",
+                    "resource_id": "i-0123456789abcdef0",
+                    "action_type": "stop_instance",
+                    "dry_run": True,
+                },
+            )
+        assert exec_res.status_code == 200
+        assert exec_res.json()["dry_run"] is True
+        mock_engine_cls.assert_called_once_with(
+            region="us-east-1",
+            role_arn=default_role,
+            external_id="ext-default-fallback",
+        )
+
     def test_aws_connection_enforces_tier_account_limit_and_allows_update(self, isolated_api):
         tc = isolated_api["client"]
         uid = isolated_api["uid"]

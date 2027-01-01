@@ -15,6 +15,7 @@ import {
 import { useAuth } from "@/app/context/AuthContext";
 import { useLiveAnnouncer } from "@/app/context/LiveAnnouncerContext";
 import {
+  clearAwsConnection,
   clearCredentials,
   getDevSessionKeys,
   getPreferredRegion,
@@ -24,6 +25,7 @@ import {
   setPreferredRegion,
   validateDevKeysInput,
   validateRoleArn,
+  type AwsConnectionMeta,
 } from "@/app/lib/credentials";
 import { formatCurrency } from "@/app/lib/format";
 import type {
@@ -43,7 +45,8 @@ interface AwsConnectFormProps {
   onCreditsChange?: (credits: number) => void;
   maxAccounts?: number;
   awsAccountsCount?: number;
-  onConnectionChange?: (connectedCount?: number) => void;
+  activeAwsConnection?: AwsConnectionMeta | null;
+  onConnectionChange?: (connectedCount?: number, activeConnection?: AwsConnectionMeta | null) => void;
   entitlements?: TierEntitlements | null;
   useAi?: boolean;
   onToggleUseAi?: (next: boolean) => void;
@@ -70,6 +73,7 @@ export default function AwsConnectForm({
   onCreditsChange,
   maxAccounts,
   awsAccountsCount,
+  activeAwsConnection,
   onConnectionChange,
   entitlements,
   useAi,
@@ -80,7 +84,7 @@ export default function AwsConnectForm({
   const { announce } = useLiveAnnouncer();
 
   const initial = useMemo(() => {
-    const stored = user ? loadAwsConnection(user.uid) : null;
+    const stored = activeAwsConnection ?? (user ? loadAwsConnection(user.uid) : null);
     const devKeys = getDevSessionKeys();
     return {
       roleArn: stored?.roleArn ?? "",
@@ -89,7 +93,7 @@ export default function AwsConnectForm({
       devAccessKey: devKeys?.accessKey ?? "",
       devSecretKey: devKeys?.secretKey ?? "",
     };
-  }, [user]);
+  }, [user, activeAwsConnection]);
 
   const [onboarding, setOnboarding] = useState<AwsOnboardingData | null>(null);
   const [loadingOnboarding, setLoadingOnboarding] = useState(false);
@@ -141,18 +145,28 @@ export default function AwsConnectForm({
       const savedConn =
         data.connections?.find((c) => c.is_default && c.role_arn) ||
         data.connections?.find((c) => Boolean(c.role_arn));
-      if (savedConn?.role_arn && !loadAwsConnection(user.uid)) {
-        setRoleArn((prev) => prev || savedConn.role_arn);
-        setRegion(savedConn.region || getPreferredRegion());
-        if (savedConn.account_alias) {
-          setAccountAlias((prev) => prev || savedConn.account_alias || "");
+      const currentStored = loadAwsConnection(user.uid);
+      if (savedConn?.role_arn) {
+        const storedStillValid = Boolean(
+          currentStored?.roleArn &&
+          data.connections?.some((c) => c.role_arn === currentStored.roleArn),
+        );
+        if (!storedStillValid) {
+          setRoleArn((prev) => prev || savedConn.role_arn);
+          setRegion(savedConn.region || getPreferredRegion());
+          if (savedConn.account_alias) {
+            setAccountAlias((prev) => prev || savedConn.account_alias || "");
+          }
+          saveAwsConnection(user.uid, {
+            roleArn: savedConn.role_arn,
+            region: savedConn.region || getPreferredRegion(),
+            accountAlias: savedConn.account_alias || undefined,
+          });
+          setHasStoredConnection(true);
         }
-        saveAwsConnection(user.uid, {
-          roleArn: savedConn.role_arn,
-          region: savedConn.region || getPreferredRegion(),
-          accountAlias: savedConn.account_alias || undefined,
-        });
-        setHasStoredConnection(true);
+      } else if (currentStored) {
+        clearAwsConnection(user.uid);
+        setHasStoredConnection(Boolean(getDevSessionKeys()));
       }
     },
     [user],
@@ -383,14 +397,14 @@ export default function AwsConnectForm({
         return;
       }
 
-      saveAwsConnection(user.uid, {
+      const savedMeta = saveAwsConnection(user.uid, {
         roleArn: trimmedArn,
         region,
         accountAlias: trimmedAlias || undefined,
       });
       setPreferredRegion(region);
       setHasStoredConnection(true);
-      onConnectionChange?.();
+      onConnectionChange?.(undefined, savedMeta);
       void fetchOnboarding();
 
       const analyzeRes = await fetch(api.endpoints.analyze, {
@@ -568,7 +582,7 @@ export default function AwsConnectForm({
       }
 
       const nextRegion = conn.region || getPreferredRegion();
-      saveAwsConnection(user.uid, {
+      const switchedMeta = saveAwsConnection(user.uid, {
         roleArn: conn.role_arn,
         region: nextRegion,
         accountAlias: conn.account_alias || undefined,
@@ -589,7 +603,7 @@ export default function AwsConnectForm({
             }
           : prev,
       );
-      onConnectionChange?.(savedConnections.length);
+      onConnectionChange?.(savedConnections.length, switchedMeta);
       setSuccess(`Active workspace switched to ${conn.account_alias || conn.role_arn}.`);
     } catch (err) {
       devLog("Failed to switch AWS workspace", err);
@@ -623,11 +637,12 @@ export default function AwsConnectForm({
       const updated = await fetchOnboarding();
       const remaining = (updated?.connections ?? []).filter((c) => Boolean(c.role_arn));
       const activeStored = loadAwsConnection(user.uid);
+      let nextActiveMeta: AwsConnectionMeta | null | undefined = undefined;
       if (activeStored?.roleArn === conn.role_arn || roleArn.trim() === conn.role_arn) {
         const replacement = remaining.find((c) => c.is_default) || remaining[0];
         if (replacement?.role_arn) {
           const nextRegion = replacement.region || getPreferredRegion();
-          saveAwsConnection(user.uid, {
+          nextActiveMeta = saveAwsConnection(user.uid, {
             roleArn: replacement.role_arn,
             region: nextRegion,
             accountAlias: replacement.account_alias || undefined,
@@ -638,12 +653,13 @@ export default function AwsConnectForm({
           setHasStoredConnection(true);
         } else {
           clearCredentials();
+          nextActiveMeta = null;
           setRoleArn("");
           setAccountAlias("");
           setHasStoredConnection(false);
         }
       }
-      onConnectionChange?.(remaining.length);
+      onConnectionChange?.(remaining.length, nextActiveMeta);
       setSuccess(`Removed workspace ${conn.account_alias || conn.role_arn}.`);
     } catch (err) {
       devLog("Failed to remove AWS workspace", err);

@@ -1156,6 +1156,36 @@ def _serialize_aws_connection(conn: AwsConnection) -> dict:
     }
 
 
+def _get_aws_connection_summary(db: Session, user_id: str) -> tuple[int, Optional[dict]]:
+    """Return ``(connected_count, active_default_connection_metadata)`` for ``user_id``.
+
+    Only non-secret connection metadata is returned (never ``external_id``).
+    """
+    configured = (
+        db.query(AwsConnection)
+        .filter(
+            AwsConnection.user_id == user_id,
+            AwsConnection.role_arn.isnot(None),
+            AwsConnection.role_arn != "",
+        )
+        .order_by(
+            AwsConnection.is_default.desc(),
+            AwsConnection.updated_at.desc(),
+            AwsConnection.created_at.desc(),
+        )
+        .all()
+    )
+    if not configured:
+        return 0, None
+    active = configured[0]
+    return len(configured), {
+        "id": active.id,
+        "role_arn": active.role_arn,
+        "region": active.region or "us-east-1",
+        "account_alias": active.account_alias,
+    }
+
+
 def _count_connected_aws_accounts(db: Session, user_id: str) -> int:
     """Count AwsConnection rows with a non-empty IAM Role ARN for ``user_id``."""
     return (
@@ -1358,6 +1388,7 @@ def bootstrap_me(
             entitlements = _entitlements_for(user_record.effective_tier)
 
         if "profile" in requested:
+            aws_accounts_count, active_aws_connection = _get_aws_connection_summary(db, uid)
             payload["profile"] = {
                 "tier": user_record.effective_tier,
                 "credits": user_record.credits,
@@ -1365,7 +1396,8 @@ def bootstrap_me(
                 "ai_remaining": _monthly_remaining(user_record, utcnow().strftime("%Y-%m")),
                 "credits_per_finding": CREDITS_PER_FINDING,
                 "entitlements": entitlements,
-                "aws_accounts_count": _count_connected_aws_accounts(db, uid),
+                "aws_accounts_count": aws_accounts_count,
+                "active_aws_connection": active_aws_connection,
             }
 
         if "alerts" in requested:

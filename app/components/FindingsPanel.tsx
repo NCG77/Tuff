@@ -26,6 +26,7 @@ import {
   getDevSessionKeys,
   getPreferredRegion,
   loadAwsConnection,
+  type AwsConnectionMeta,
 } from "@/app/lib/credentials";
 import type {
   DashboardTab,
@@ -67,6 +68,9 @@ interface FindingsPanelProps {
   onUpgradeClick?: () => void;
   driftSummary?: ScanDriftSummary | null;
   entitlements?: TierEntitlements | null;
+  activeAwsConnection?: AwsConnectionMeta | null;
+  awsAccountsCount?: number;
+  bootstrapLoading?: boolean;
   defaultAccountAlias?: string;
   dryRunArtifacts?: Record<string, DryRunArtifact>;
   activeJobs?: Record<string, RemediationJob>;
@@ -242,6 +246,9 @@ export default function FindingsPanel({
   onUpgradeClick,
   driftSummary,
   entitlements,
+  activeAwsConnection,
+  awsAccountsCount,
+  bootstrapLoading,
   defaultAccountAlias,
   dryRunArtifacts,
   activeJobs,
@@ -408,7 +415,7 @@ export default function FindingsPanel({
         setToolbarError("Your session expired. Please sign in again.");
         return;
       }
-      const conn = loadAwsConnection(user.uid);
+      const conn = activeAwsConnection ?? loadAwsConnection(user.uid);
       const devKeys = getDevSessionKeys();
       const region =
         finding.region && finding.region !== "global"
@@ -475,7 +482,7 @@ export default function FindingsPanel({
         );
       }
     },
-    [user],
+    [user, activeAwsConnection],
   );
 
   const handleCreateGithubPr = async (e: React.FormEvent) => {
@@ -538,9 +545,14 @@ export default function FindingsPanel({
       return;
     }
 
-    const conn = loadAwsConnection(user.uid);
+    const conn = activeAwsConnection ?? loadAwsConnection(user.uid);
     const devKeys = getDevSessionKeys();
-    if (!conn && !devKeys) {
+    const hasServerConnection = (awsAccountsCount ?? 0) > 0;
+    if (!conn?.roleArn && !devKeys && !hasServerConnection) {
+      if (bootstrapLoading) {
+        setIamError("Loading your saved AWS connection… Please try again in a moment.");
+        return;
+      }
       setIamError("Connect an AWS account (IAM Role ARN or local dev keys) first.");
       return;
     }

@@ -54,10 +54,14 @@ import {
   isColdStartLikely,
 } from "@/app/lib/fetch";
 import {
+  clearAwsConnection,
   getDevSessionKeys,
   getPreferredRegion,
   loadAwsConnection,
+  saveAwsConnection,
   setPreferredRegion,
+  validateRoleArn,
+  type AwsConnectionMeta,
 } from "@/app/lib/credentials";
 import { formatCurrency, sumSavings } from "@/app/lib/format";
 import {
@@ -93,6 +97,7 @@ type ProfileSlice = {
   credits: number;
   entitlements?: TierEntitlements | null;
   awsAccountsCount?: number;
+  activeAwsConnection?: AwsConnectionMeta | null;
 };
 type AlertsSlice = { configs: AlertConfig[]; triggered: TriggeredAlert[] };
 type LogsSlice = ActionRecord[];
@@ -284,6 +289,7 @@ export default function MainPage() {
   const [credits, setCredits] = useState<number>(0);
   const [entitlements, setEntitlements] = useState<TierEntitlements | null>(null);
   const [awsAccountsCount, setAwsAccountsCount] = useState<number>(0);
+  const [activeAwsConnection, setActiveAwsConnection] = useState<AwsConnectionMeta | null>(null);
   const [driftSummary, setDriftSummary] = useState<ScanDriftSummary | null>(null);
   const [isPricingModalOpen, setIsPricingModalOpen] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
@@ -307,6 +313,19 @@ export default function MainPage() {
   const alertWorkerRef = useRef<Worker | null>(null);
   const jobTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const lastServerEvalKeyRef = useRef<string>("");
+  const activeAwsConnectionRef = useRef<AwsConnectionMeta | null>(null);
+  const awsAccountsCountRef = useRef<number>(0);
+  const bootstrapPromiseRef = useRef<Promise<void> | null>(null);
+
+  const syncActiveAwsConnection = useCallback((next: AwsConnectionMeta | null) => {
+    activeAwsConnectionRef.current = next;
+    setActiveAwsConnection(next);
+  }, []);
+
+  const syncAwsAccountsCount = useCallback((next: number) => {
+    awsAccountsCountRef.current = next;
+    setAwsAccountsCount(next);
+  }, []);
 
   useEffect(() => {
     if (!loading && !user) router.replace("/src/login_page");
@@ -385,6 +404,14 @@ export default function MainPage() {
 
     const loadProfile = async () => {
       if (isInitialMount) {
+        const storedConn = loadAwsConnection(uid);
+        if (storedConn && validateRoleArn(storedConn.roleArn)) {
+          clearAwsConnection(uid);
+          syncActiveAwsConnection(null);
+        } else if (storedConn) {
+          syncActiveAwsConnection(storedConn);
+        }
+
         const cached = readDashboardCache<ProfileSlice>(uid, "profile");
         if (cached) {
           setTier(cached.tier);
@@ -393,7 +420,10 @@ export default function MainPage() {
             setEntitlements(cached.entitlements ?? null);
           }
           if (typeof cached.awsAccountsCount === "number") {
-            setAwsAccountsCount(cached.awsAccountsCount);
+            syncAwsAccountsCount(cached.awsAccountsCount);
+          }
+          if (!storedConn && cached.activeAwsConnection?.roleArn && !validateRoleArn(cached.activeAwsConnection.roleArn)) {
+            syncActiveAwsConnection(cached.activeAwsConnection);
           }
         }
         const cachedAlerts = readDashboardCache<AlertsSlice>(uid, "alerts");
@@ -443,16 +473,46 @@ export default function MainPage() {
               : typeof data.aws_accounts_count === "number"
                 ? data.aws_accounts_count
                 : 0;
+          const rawActiveConn = data.profile?.active_aws_connection;
+          const serverActiveConn: AwsConnectionMeta | null =
+            rawActiveConn &&
+            typeof rawActiveConn.role_arn === "string" &&
+            rawActiveConn.role_arn.trim() &&
+            !validateRoleArn(rawActiveConn.role_arn)
+              ? {
+                  roleArn: rawActiveConn.role_arn.trim(),
+                  region:
+                    typeof rawActiveConn.region === "string" && rawActiveConn.region.trim()
+                      ? rawActiveConn.region.trim()
+                      : getPreferredRegion(),
+                  accountAlias:
+                    typeof rawActiveConn.account_alias === "string" &&
+                    rawActiveConn.account_alias.trim()
+                      ? rawActiveConn.account_alias.trim()
+                      : undefined,
+                }
+              : null;
+
+          let hydratedConnection: AwsConnectionMeta | null = null;
+          if (accountsCountValue > 0 && serverActiveConn) {
+            hydratedConnection = saveAwsConnection(uid, serverActiveConn);
+            syncActiveAwsConnection(hydratedConnection);
+          } else {
+            clearAwsConnection(uid);
+            syncActiveAwsConnection(null);
+          }
+
           setAiRemaining(data.profile?.ai_remaining ?? null);
           setTier(tierValue);
           setCredits(creditsValue);
           setEntitlements(entitlementsValue);
-          setAwsAccountsCount(accountsCountValue);
+          syncAwsAccountsCount(accountsCountValue);
           writeDashboardCache<ProfileSlice>(uid, "profile", {
             tier: tierValue,
             credits: creditsValue,
             entitlements: entitlementsValue,
             awsAccountsCount: accountsCountValue,
+            activeAwsConnection: hydratedConnection,
           });
 
           if (isInitialMount) {
@@ -500,11 +560,20 @@ export default function MainPage() {
       }
     };
 
-    loadProfile();
+    const run = loadProfile();
+    if (isInitialMount) {
+      let tracked: Promise<void> | null = null;
+      tracked = run.finally(() => {
+        if (bootstrapPromiseRef.current === tracked) {
+          bootstrapPromiseRef.current = null;
+        }
+      });
+      bootstrapPromiseRef.current = tracked;
+    }
     return () => {
       cancelled = true;
     };
-  }, [user, profileVersion]);
+  }, [user, profileVersion, syncActiveAwsConnection, syncAwsAccountsCount]);
 
   // Alerts tab (and after a scan): load configs + history in one bootstrap call.
   useEffect(() => {
@@ -849,26 +918,35 @@ export default function MainPage() {
   }, [user, driftVersion, entitlements?.drift_history]);
 
   const handleConnectionChange = useCallback(
-    (nextCount?: number) => {
+    (nextCount?: number, nextConnection?: AwsConnectionMeta | null) => {
       setDriftSummary(null);
       setDriftVersion((version) => version + 1);
       setFindings([]);
       setSelectedFinding(null);
       setCostTabScanned(false);
+      const resolvedCount = typeof nextCount === "number" ? nextCount : awsAccountsCountRef.current;
       if (typeof nextCount === "number") {
-        setAwsAccountsCount(nextCount);
+        syncAwsAccountsCount(nextCount);
       }
+      const resolvedConnection =
+        nextConnection !== undefined
+          ? nextConnection
+          : user?.uid
+            ? loadAwsConnection(user.uid)
+            : null;
+      syncActiveAwsConnection(resolvedConnection);
       if (user?.uid) {
         writeDashboardCache<ProfileSlice>(user.uid, "profile", {
           tier,
           credits,
           entitlements,
-          awsAccountsCount: typeof nextCount === "number" ? nextCount : awsAccountsCount,
+          awsAccountsCount: resolvedCount,
+          activeAwsConnection: resolvedConnection,
         });
       }
       setProfileVersion((v) => v + 1);
     },
-    [user, tier, credits, entitlements, awsAccountsCount],
+    [user, tier, credits, entitlements, syncActiveAwsConnection, syncAwsAccountsCount],
   );
 
   const handleScanSuccess = useCallback(
@@ -1003,20 +1081,34 @@ export default function MainPage() {
       return;
     }
 
-    const conn = loadAwsConnection(user.uid);
-    const devKeys = getDevSessionKeys();
-    if (!conn?.roleArn && !devKeys) {
+    const ensureAwsAuthContext = async () => {
+      let conn = activeAwsConnectionRef.current ?? loadAwsConnection(user.uid);
+      let devKeys = getDevSessionKeys();
+      let hasServerConnection = awsAccountsCountRef.current > 0;
+      if (!conn?.roleArn && !devKeys && !hasServerConnection && bootstrapPromiseRef.current) {
+        await bootstrapPromiseRef.current;
+        conn = activeAwsConnectionRef.current ?? loadAwsConnection(user.uid);
+        devKeys = getDevSessionKeys();
+        hasServerConnection = awsAccountsCountRef.current > 0;
+      }
+      return { conn, devKeys, hasServerConnection };
+    };
+
+    const { conn, devKeys, hasServerConnection } = await ensureAwsAuthContext();
+    if (!conn?.roleArn && !devKeys && !hasServerConnection) {
       setError("Connect your AWS account before approving an action.");
       setShowAwsForm(true);
       return;
     }
 
-    const awsAuthPayload = conn?.roleArn
+    const awsAuthPayload: Record<string, string> = conn?.roleArn
       ? { role_arn: conn.roleArn }
-      : {
-          aws_access_key: devKeys!.accessKey,
-          aws_secret_key: devKeys!.secretKey,
-        };
+      : devKeys
+        ? {
+            aws_access_key: devKeys.accessKey,
+            aws_secret_key: devKeys.secretKey,
+          }
+        : {};
     const defaultRegion = conn?.region || devKeys?.region || getPreferredRegion();
 
     setError(null);
@@ -1148,20 +1240,29 @@ export default function MainPage() {
       return;
     }
 
-    const conn = loadAwsConnection(user.uid);
-    const devKeys = getDevSessionKeys();
-    if (!conn?.roleArn && !devKeys) {
+    let conn = activeAwsConnectionRef.current ?? loadAwsConnection(user.uid);
+    let devKeys = getDevSessionKeys();
+    let hasServerConnection = awsAccountsCountRef.current > 0;
+    if (!conn?.roleArn && !devKeys && !hasServerConnection && bootstrapPromiseRef.current) {
+      await bootstrapPromiseRef.current;
+      conn = activeAwsConnectionRef.current ?? loadAwsConnection(user.uid);
+      devKeys = getDevSessionKeys();
+      hasServerConnection = awsAccountsCountRef.current > 0;
+    }
+    if (!conn?.roleArn && !devKeys && !hasServerConnection) {
       setError("Connect your AWS account first, then run a scan.");
       setShowAwsForm(true);
       return;
     }
 
-    const awsAuthPayload = conn?.roleArn
+    const awsAuthPayload: Record<string, string> = conn?.roleArn
       ? { role_arn: conn.roleArn }
-      : {
-          aws_access_key: devKeys!.accessKey,
-          aws_secret_key: devKeys!.secretKey,
-        };
+      : devKeys
+        ? {
+            aws_access_key: devKeys.accessKey,
+            aws_secret_key: devKeys.secretKey,
+          }
+        : {};
 
     setScanningResource(resourceType);
     setError(null);
@@ -1221,7 +1322,8 @@ export default function MainPage() {
             tier,
             credits: data.credits_remaining,
             entitlements,
-            awsAccountsCount,
+            awsAccountsCount: awsAccountsCountRef.current,
+            activeAwsConnection: activeAwsConnectionRef.current,
           });
         }
       }
@@ -1360,12 +1462,27 @@ export default function MainPage() {
     }
   };
 
-  const handleStartScan = () => {
-    if (!user || (!loadAwsConnection(user.uid)?.roleArn && !getDevSessionKeys())) {
+  const handleStartScan = async () => {
+    if (!user) {
+      setError("Your session expired. Please sign in again.");
+      return;
+    }
+    let conn = activeAwsConnectionRef.current ?? loadAwsConnection(user.uid);
+    let devKeys = getDevSessionKeys();
+    let hasServerConnection = awsAccountsCountRef.current > 0;
+    if (!conn?.roleArn && !devKeys && !hasServerConnection && bootstrapPromiseRef.current) {
+      setNotice("Checking your saved AWS connection…");
+      await bootstrapPromiseRef.current;
+      conn = activeAwsConnectionRef.current ?? loadAwsConnection(user.uid);
+      devKeys = getDevSessionKeys();
+      hasServerConnection = awsAccountsCountRef.current > 0;
+    }
+    if (!conn?.roleArn && !devKeys && !hasServerConnection) {
       setError("AWS connection is not configured for this session. Connect your account first.");
       setShowAwsForm(true);
       return;
     }
+    setError(null);
     setActiveTab("cost");
     setCostTabScanned(false);
   };
@@ -1652,12 +1769,14 @@ export default function MainPage() {
                     tier,
                     credits: next,
                     entitlements,
-                    awsAccountsCount,
+                    awsAccountsCount: awsAccountsCountRef.current,
+                    activeAwsConnection: activeAwsConnectionRef.current,
                   });
                 }
               }}
               maxAccounts={entitlements?.max_aws_accounts}
               awsAccountsCount={awsAccountsCount}
+              activeAwsConnection={activeAwsConnection}
               onConnectionChange={handleConnectionChange}
               entitlements={entitlements}
               useAi={useAi}
@@ -1696,7 +1815,12 @@ export default function MainPage() {
                 onUpgradeClick={() => setIsPricingModalOpen(true)}
                 driftSummary={entitlements?.drift_history === true ? driftSummary : null}
                 entitlements={entitlements}
-                defaultAccountAlias={loadAwsConnection(user.uid)?.accountAlias}
+                activeAwsConnection={activeAwsConnection}
+                awsAccountsCount={awsAccountsCount}
+                bootstrapLoading={bootstrapDoneFor !== user.uid}
+                defaultAccountAlias={
+                  activeAwsConnection?.accountAlias ?? loadAwsConnection(user.uid)?.accountAlias
+                }
                 dryRunArtifacts={dryRunArtifacts}
                 activeJobs={activeJobs}
                 defaultActionForFinding={defaultActionFor}
