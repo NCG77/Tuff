@@ -1,6 +1,6 @@
 """Unit tests for backend FastAPI application endpoints, models, and utility functions."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 import hashlib
 import hmac
 import json
@@ -61,7 +61,7 @@ class TestAppHelpers:
         assert formatted == "2026-11-12T12:00:00Z"
 
     def test_format_datetime_aware(self):
-        dt = datetime(2026, 11, 12, 12, 0, 0, tzinfo=timezone.utc)
+        dt = datetime(2026, 11, 12, 12, 0, 0, tzinfo=UTC)
         formatted = format_datetime(dt)
         assert formatted == "2026-11-12T12:00:00Z"
 
@@ -1269,7 +1269,7 @@ def test_paypal_checkout_renewals_and_cancellation(isolated_api, gateway, monkey
     sub["status"] = "ACTIVE"
     event = {"event_type": "PAYMENT.SALE.COMPLETED", "resource": {
         "id": "sale-1", "billing_agreement_id": "I-DEMO",
-        "amount": {"total": price, "currency": "USD"}, "create_time": datetime.now(timezone.utc).isoformat(),
+        "amount": {"total": price, "currency": "USD"}, "create_time": datetime.now(UTC).isoformat(),
     }}
     assert tc.post("/api/webhooks/paypal", json=event, headers=headers).status_code == 401
     assert not tc.get("/api/subscriptions").json()["has_access"]
@@ -1382,7 +1382,7 @@ def test_recurring_subscription(isolated_api, gateway):
     assert tc.get("/api/subscriptions").json()["status"] == "cancelled"
     assert tc.post("/api/user/sync").json()["tier"] == "indie"
     with isolated_api["session_cls"]() as db:
-        db.get(UserSubscription, isolated_api["uid"]).paid_until = datetime.now(timezone.utc) - timedelta(days=1)
+        db.get(UserSubscription, isolated_api["uid"]).paid_until = datetime.now(UTC) - timedelta(days=1)
         db.commit()
     assert tc.post("/api/user/sync").json()["tier"] == "free"
 
@@ -2451,7 +2451,7 @@ class TestWave2LaunchFeatures:
         tc = isolated_api["client"]
         uid = isolated_api["uid"]
         SessionCls = isolated_api["session_cls"]
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        now = datetime.now(UTC).replace(tzinfo=None)
 
         with SessionCls() as db:
             eng = db.get_bind()
@@ -2520,7 +2520,7 @@ class TestWave2LaunchFeatures:
         tc = isolated_api["client"]
         uid = isolated_api["uid"]
         SessionCls = isolated_api["session_cls"]
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        now = datetime.now(UTC).replace(tzinfo=None)
 
         roles = [f"arn:aws:iam::11111111110{i}:role/Role{i}" for i in range(1, 6)]
         with SessionCls() as db:

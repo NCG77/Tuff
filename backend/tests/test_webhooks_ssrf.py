@@ -29,7 +29,7 @@ import sns_verify
 
 def _generate_signing_identity():
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    now = dt.datetime.now(dt.timezone.utc)
+    now = dt.datetime.now(dt.UTC)
     subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "sns.us-east-1.amazonaws.com")])
     cert = (
         x509.CertificateBuilder()

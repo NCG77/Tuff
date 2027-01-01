@@ -8,7 +8,6 @@ import logging
 import os
 import uuid
 from datetime import datetime, timedelta
-from typing import Optional
 
 from sqlalchemy import update
 from sqlalchemy.orm import Session
@@ -49,19 +48,19 @@ def _get_positive_int_env(name: str, default: int) -> int:
     return parsed
 
 
-def _get_max_workers(override: Optional[int] = None) -> int:
+def _get_max_workers(override: int | None = None) -> int:
     if override is not None:
         return max(1, int(override))
     return _get_positive_int_env("SCHEDULED_SCAN_MAX_WORKERS", _DEFAULT_MAX_WORKERS)
 
 
-def _get_lease_seconds(override: Optional[int] = None) -> int:
+def _get_lease_seconds(override: int | None = None) -> int:
     if override is not None:
         return max(1, int(override))
     return _get_positive_int_env("SCHEDULED_SCAN_LEASE_SECONDS", _DEFAULT_LEASE_SECONDS)
 
 
-def _session_dialect_name(db: Session) -> Optional[str]:
+def _session_dialect_name(db: Session) -> str | None:
     try:
         bind = db.get_bind()
     except Exception:
@@ -82,7 +81,7 @@ def _end_read_transaction(db: Session) -> None:
         db.rollback()
 
 
-def _active_connection(db: Session, uid: str, connection_id: Optional[int] = None) -> Optional[AwsConnection]:
+def _active_connection(db: Session, uid: str, connection_id: int | None = None) -> AwsConnection | None:
     query = db.query(AwsConnection).filter(
         AwsConnection.user_id == uid,
         AwsConnection.role_arn.isnot(None),
@@ -108,8 +107,8 @@ def run_scheduled_scan(
     uid: str,
     send_digest: bool = False,
     *,
-    connection_id: Optional[int] = None,
-    region: Optional[str] = None,
+    connection_id: int | None = None,
+    region: str | None = None,
     use_ai: bool = False,
 ) -> str:
     """Run a single workspace scan via ``scan_runner`` without invoking FastAPI routes."""
@@ -219,7 +218,7 @@ def _execute_claimed_schedule(
     factory,
     item: dict,
     *,
-    send_digest_override: Optional[bool] = None,
+    send_digest_override: bool | None = None,
 ) -> tuple[str, dict]:
     """Execute one claimed schedule in an isolated tenant-bound session and release its lease."""
     sched_id = item["id"]
@@ -306,9 +305,9 @@ def _execute_claimed_schedule(
 def run_all_eligible_scans(
     *,
     session_factory=None,
-    send_digest_override: Optional[bool] = None,
-    max_workers: Optional[int] = None,
-    lease_seconds: Optional[int] = None,
+    send_digest_override: bool | None = None,
+    max_workers: int | None = None,
+    lease_seconds: int | None = None,
 ) -> dict:
     """Claim due ``ScanSchedule`` rows with atomic leases and execute them in a bounded worker pool."""
     factory = session_factory or SessionLocal

@@ -41,6 +41,7 @@ from mcp_server import (
     tuff_prepare_remediation,
     tuff_remediate_resource,
 )
+from datetime import UTC
 
 
 @pytest.fixture(autouse=True)
@@ -706,7 +707,7 @@ class TestMCPToolsInvocation:
 
     @patch("mcp_server.bind_rls_user")
     def test_tuff_get_scan_history_omits_findings_column_from_sql(self, mock_bind_rls):
-        from datetime import datetime, timedelta, timezone
+        from datetime import datetime, timedelta
         import re
         from sqlalchemy import create_engine, event
         from sqlalchemy.orm import sessionmaker
@@ -720,7 +721,7 @@ class TestMCPToolsInvocation:
         )
         Base.metadata.create_all(bind=eng)
         SessionCls = sessionmaker(autocommit=False, autoflush=False, bind=eng)
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        now = datetime.now(UTC).replace(tzinfo=None)
 
         with SessionCls() as db:
             db.add_all([

@@ -9,7 +9,6 @@ import threading
 import time
 import uuid
 from collections import deque
-from typing import Optional
 
 import httpx
 
@@ -58,7 +57,7 @@ class _InMemorySlidingWindow:
         self._max_keys = max_keys
         self._last_gc = time.monotonic()
 
-    def check(self, key: str, limit: int, window_seconds: int) -> Optional[int]:
+    def check(self, key: str, limit: int, window_seconds: int) -> int | None:
         now = time.monotonic()
         cutoff = now - window_seconds
 
@@ -98,8 +97,8 @@ class UpstashSlidingWindowStore:
 
     def __init__(
         self,
-        rest_url: Optional[str] = None,
-        rest_token: Optional[str] = None,
+        rest_url: str | None = None,
+        rest_token: str | None = None,
         key_prefix: str = "tuff:rl:",
         timeout: float = 2.5,
     ) -> None:
@@ -108,7 +107,7 @@ class UpstashSlidingWindowStore:
         self._key_prefix = key_prefix
         self._timeout = timeout
         self._fallback = _InMemorySlidingWindow()
-        self._client: Optional[httpx.Client] = None
+        self._client: httpx.Client | None = None
         self._client_lock = threading.Lock()
 
     def _credentials(self) -> tuple[str, str]:
@@ -137,7 +136,7 @@ class UpstashSlidingWindowStore:
                 )
             return self._client
 
-    def check(self, key: str, limit: int, window_seconds: int) -> Optional[int]:
+    def check(self, key: str, limit: int, window_seconds: int) -> int | None:
         """Return ``None`` if allowed, or retry-after seconds if rate-limited."""
         if limit <= 0:
             return max(1, int(window_seconds))
@@ -199,7 +198,7 @@ class UpstashSlidingWindowStore:
 default_store = UpstashSlidingWindowStore()
 
 
-def check(key: str, limit: int, window_seconds: int) -> Optional[int]:
+def check(key: str, limit: int, window_seconds: int) -> int | None:
     """Check and consume one slot for ``key`` in ``window_seconds``.
 
     Returns ``None`` when the request is allowed, or the number of seconds to

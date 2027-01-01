@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Dict
 
 import httpx
 
@@ -36,7 +35,7 @@ def send_email(
     text_body: str = "",
     *,
     timeout: float = 10.0,
-) -> Dict[str, object]:
+) -> dict[str, object]:
     """Send an email via Resend. Gracefully skips when unconfigured or rate-limited."""
     api_key = _clean_env("RESEND_API_KEY")
     from_email = _clean_env("RESEND_FROM_EMAIL")
@@ -53,7 +52,7 @@ def send_email(
         return {"sent": False, "skipped": True, "reason": "invalid_recipient"}
 
     safe_subject = str(subject or "").replace("\r", " ").replace("\n", " ").strip()
-    payload: Dict[str, object] = {
+    payload: dict[str, object] = {
         "from": from_email,
         "to": [to_email.strip()],
         "subject": safe_subject,

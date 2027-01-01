@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, UTC
 from unittest.mock import patch
 
 import pytest
@@ -271,7 +271,7 @@ class TestConfirmations:
         assert consumed["consumed_at"] is not None
 
     def test_expired_token_rejected(self, db_session):
-        past = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=310)
+        past = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=310)
         with patch.object(confirmations, "_utcnow", return_value=past):
             issued = confirmations.issue_confirmation(
                 db_session,

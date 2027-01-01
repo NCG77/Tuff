@@ -11,8 +11,8 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from calendar import monthrange
-from datetime import datetime, timedelta, timezone
-from typing import Literal, Optional, Union
+from datetime import datetime, timedelta, UTC
+from typing import Literal
 from urllib.parse import quote, urlencode, urlparse
 
 import httpx
@@ -230,7 +230,7 @@ SUPPORTED_ACTIONS = {
 }
 
 
-def format_datetime(dt: Optional[datetime]) -> Optional[str]:
+def format_datetime(dt: datetime | None) -> str | None:
     """Serialise a stored UTC timestamp as an explicit UTC ISO-8601 string.
 
     Timestamps are stored naive-UTC. Emitting them without a zone made
@@ -242,8 +242,8 @@ def format_datetime(dt: Optional[datetime]) -> Optional[str]:
     if not isinstance(dt, datetime):
         return str(dt)
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 @asynccontextmanager
@@ -535,10 +535,10 @@ def _validate_region(value: str, allow_all: bool = False) -> str:
 class ScanRequest(BaseModel):
     aws_access_key: str = Field(default="", max_length=4096)
     aws_secret_key: str = Field(default="", max_length=4096)
-    role_arn: Optional[str] = Field(default=None, max_length=256)
+    role_arn: str | None = Field(default=None, max_length=256)
     region: str = "us-east-1"
     use_ai: bool = True
-    services: Optional[list[str]] = Field(default=None, max_length=20)
+    services: list[str] | None = Field(default=None, max_length=20)
 
     @field_validator("region")
     @classmethod
@@ -549,12 +549,12 @@ class ScanRequest(BaseModel):
 class ExecuteConfirmRequest(BaseModel):
     aws_access_key: str = Field(default="", max_length=4096)
     aws_secret_key: str = Field(default="", max_length=4096)
-    role_arn: Optional[str] = Field(default=None, max_length=256)
+    role_arn: str | None = Field(default=None, max_length=256)
     region: str = "us-east-1"
     resource_id: str = Field(min_length=1, max_length=255)
     action_type: str
-    target_type: Optional[str] = None
-    scan_id: Optional[str] = Field(default=None, max_length=128)
+    target_type: str | None = None
+    scan_id: str | None = Field(default=None, max_length=128)
 
     @field_validator("region")
     @classmethod
@@ -579,7 +579,7 @@ class ExecuteConfirmRequest(BaseModel):
 
     @field_validator("target_type")
     @classmethod
-    def check_target_type(cls, value: Optional[str]) -> Optional[str]:
+    def check_target_type(cls, value: str | None) -> str | None:
         if value is None or not value.strip():
             return None
         value = value.strip().lower()
@@ -591,14 +591,14 @@ class ExecuteConfirmRequest(BaseModel):
 class ExecuteRequest(BaseModel):
     aws_access_key: str = Field(default="", max_length=4096)
     aws_secret_key: str = Field(default="", max_length=4096)
-    role_arn: Optional[str] = Field(default=None, max_length=256)
+    role_arn: str | None = Field(default=None, max_length=256)
     dry_run: bool = False
     region: str = "us-east-1"
     resource_id: str = Field(min_length=1, max_length=255)
     action_type: str
-    target_type: Optional[str] = None
-    confirmation_token: Optional[str] = Field(default=None, max_length=256)
-    confirm_resource_id: Optional[str] = Field(default=None, max_length=255)
+    target_type: str | None = None
+    confirmation_token: str | None = Field(default=None, max_length=256)
+    confirm_resource_id: str | None = Field(default=None, max_length=255)
 
     @field_validator("region")
     @classmethod
@@ -623,7 +623,7 @@ class ExecuteRequest(BaseModel):
 
     @field_validator("target_type")
     @classmethod
-    def check_target_type(cls, value: Optional[str]) -> Optional[str]:
+    def check_target_type(cls, value: str | None) -> str | None:
         if value is None or not value.strip():
             return None
         value = value.strip().lower()
@@ -637,7 +637,7 @@ class AlertConfigRequest(BaseModel):
     metric: str
     threshold: float = Field(ge=0, le=1_000_000)
     thresholdType: str
-    connection_id: Optional[int] = None
+    connection_id: int | None = None
 
     @field_validator("metric")
     @classmethod
@@ -659,14 +659,14 @@ class AlertConfigRequest(BaseModel):
 class AlertFindingItem(BaseModel):
     id: str = Field(min_length=1, max_length=255)
     type: str = Field(default="", max_length=256)
-    cpu: Optional[Union[float, int, str]] = None
-    save: Optional[Union[float, int, str]] = None
-    cur: Optional[Union[float, int, str]] = None
+    cpu: float | int | str | None = None
+    save: float | int | str | None = None
+    cur: float | int | str | None = None
 
 
 class AlertEvaluateRequest(BaseModel):
     findings: list[AlertFindingItem] = Field(default_factory=list, max_length=MAX_FINDINGS_PER_SCAN)
-    connection_id: Optional[int] = None
+    connection_id: int | None = None
 
 
 class LegacyOrderVerifyRequest(BaseModel):
@@ -710,7 +710,7 @@ class SubscriptionRequest(BaseModel):
 class AwsConnectionRequest(BaseModel):
     role_arn: str = Field(default="", max_length=256)
     region: str = "us-east-1"
-    account_alias: Optional[str] = Field(default=None, max_length=128)
+    account_alias: str | None = Field(default=None, max_length=128)
     verify: bool = False
 
     @field_validator("region")
@@ -723,7 +723,7 @@ class LeastPrivilegeRequest(BaseModel):
     principal_name: str = Field(default="", max_length=256)
     lookback_days: int = Field(default=30, ge=1, le=90)
     region: str = "us-east-1"
-    role_arn: Optional[str] = Field(default=None, max_length=256)
+    role_arn: str | None = Field(default=None, max_length=256)
     aws_access_key: str = Field(default="", max_length=4096)
     aws_secret_key: str = Field(default="", max_length=4096)
 
@@ -735,10 +735,10 @@ class LeastPrivilegeRequest(BaseModel):
 
 class NotificationChannelRequest(BaseModel):
     channel_type: str = Field(min_length=1, max_length=32)
-    webhook_url: Optional[str] = Field(default=None, max_length=2048)
-    target: Optional[str] = Field(default=None, max_length=2048)
+    webhook_url: str | None = Field(default=None, max_length=2048)
+    target: str | None = Field(default=None, max_length=2048)
     enabled: bool = True
-    connection_id: Optional[int] = None
+    connection_id: int | None = None
 
 
 class GitHubPRRequest(BaseModel):
@@ -747,9 +747,9 @@ class GitHubPRRequest(BaseModel):
     base_branch: str = Field(default="main", max_length=128)
     terraform_diff: str = Field(default="", max_length=100_000)
     github_token: str = Field(default="", max_length=512)
-    title: Optional[str] = Field(default=None, max_length=200)
-    branch_name: Optional[str] = Field(default=None, max_length=128)
-    resource_id: Optional[str] = Field(default=None, max_length=255)
+    title: str | None = Field(default=None, max_length=200)
+    branch_name: str | None = Field(default=None, max_length=128)
+    resource_id: str | None = Field(default=None, max_length=255)
 
 
 class HumanizeRequest(BaseModel):
@@ -762,9 +762,9 @@ class ActionLogRequest(BaseModel):
     resource_id: str = Field(min_length=1, max_length=255)
     action: str = Field(min_length=1, max_length=32)
     resource_type: str = Field(min_length=1, max_length=128)
-    connection_id: Optional[int] = None
-    reason: Optional[str] = Field(default=None, max_length=1000)
-    expires_at: Optional[datetime] = None
+    connection_id: int | None = None
+    reason: str | None = Field(default=None, max_length=1000)
+    expires_at: datetime | None = None
 
     @field_validator("action")
     @classmethod
@@ -836,7 +836,7 @@ def _is_postgres(db: Session) -> bool:
     return bool(bind is not None and bind.dialect.name == "postgresql")
 
 
-def _lookup_subscription_owner(db: Session, rzp_sub_id: str) -> Optional[str]:
+def _lookup_subscription_owner(db: Session, rzp_sub_id: str) -> str | None:
     if _is_postgres(db):
         row = db.execute(
             text("SELECT lookup_subscription_owner(:sid)"), {"sid": rzp_sub_id}
@@ -850,7 +850,7 @@ def _lookup_subscription_owner(db: Session, rzp_sub_id: str) -> Optional[str]:
     return user[0] if user else None
 
 
-def _lookup_order_owner(db: Session, rzp_order_id: str) -> Optional[str]:
+def _lookup_order_owner(db: Session, rzp_order_id: str) -> str | None:
     if _is_postgres(db):
         row = db.execute(
             text("SELECT lookup_order_owner(:oid)"), {"oid": rzp_order_id}
@@ -860,7 +860,7 @@ def _lookup_order_owner(db: Session, rzp_order_id: str) -> Optional[str]:
     return order[0] if order else None
 
 
-def _lookup_paypal_subscription_owner(db: Session, pp_sub_id: str) -> Optional[str]:
+def _lookup_paypal_subscription_owner(db: Session, pp_sub_id: str) -> str | None:
     if _is_postgres(db):
         row = db.execute(
             text("SELECT lookup_paypal_subscription_owner(:sid)"), {"sid": pp_sub_id}
@@ -876,7 +876,7 @@ def _lookup_paypal_subscription_owner(db: Session, pp_sub_id: str) -> Optional[s
 
 def _lookup_webhook_token(
     db: Session, token_hash: str
-) -> Optional[tuple[str, int, Optional[str]]]:
+) -> tuple[str, int, str | None] | None:
     if _is_postgres(db):
         row = db.execute(
             text(
@@ -996,8 +996,8 @@ def _ai_budget(record: UserSubscription, month: str) -> int:
 
 
 def _resolve_owned_connection(
-    db: Session, user_id: str, connection_id: Optional[int]
-) -> Optional[AwsConnection]:
+    db: Session, user_id: str, connection_id: int | None
+) -> AwsConnection | None:
     if connection_id is None:
         return None
     conn = (
@@ -1251,7 +1251,7 @@ Outputs:
 """
 
 
-def _parse_order_plan(raw_plan: Optional[str], fallback_tier: Optional[str] = None) -> tuple[str, str]:
+def _parse_order_plan(raw_plan: str | None, fallback_tier: str | None = None) -> tuple[str, str]:
     raw = (raw_plan or "").strip().lower()
     if ":" in raw:
         tier_part, cycle_part = raw.split(":", 1)
@@ -1274,7 +1274,7 @@ def _validate_webhook_url(raw_url: str, channel_type: str = "slack") -> str:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-def _parse_metric(raw) -> Optional[float]:
+def _parse_metric(raw) -> float | None:
     """Read a number out of a display string such as ``"$174/mo"`` or ``"3.2%"``.
 
     ``float()`` on these raises, which previously surfaced as a 500 from alert
@@ -1544,7 +1544,7 @@ def _apply_razorpay_sub(user: UserSubscription, sub: dict) -> None:
     if count > (user.paid_cycles or 0):
         if not sub.get("current_end"):
             raise HTTPException(502, "Awaiting Razorpay billing period.")
-        user.paid_until = datetime.fromtimestamp(sub["current_end"], timezone.utc).replace(tzinfo=None)
+        user.paid_until = datetime.fromtimestamp(sub["current_end"], UTC).replace(tzinfo=None)
         user.subscription_tier = user.billing_tier
         grant = PLAN_CATALOG[user.billing_tier][user.billing_cycle]["credits"]
         user.credits += grant * (count - (user.paid_cycles or 0))
@@ -1564,7 +1564,7 @@ _PAYPAL_STATE_MAP = {
 }
 
 
-def _fetch_paypal_sub(pp_sub_id: str, paypal: Optional[PayPalBilling] = None) -> dict:
+def _fetch_paypal_sub(pp_sub_id: str, paypal: PayPalBilling | None = None) -> dict:
     client = paypal or PayPalBilling()
     return client._subscription_details(pp_sub_id)
 
@@ -1602,7 +1602,7 @@ def _reconcile_billing(user: UserSubscription) -> None:
     _apply_remote_subscription(user, provider, payload)
 
 
-def _resolve_paypal_origin(origin: Optional[str]) -> str:
+def _resolve_paypal_origin(origin: str | None) -> str:
     resolved = origin if origin in _configured_origins else next(iter(_configured_origins), "")
     paypal = PayPalBilling()
     if paypal.mode == "live" and urlparse(resolved).scheme != "https":
@@ -1615,11 +1615,11 @@ def _resolve_paypal_origin(origin: Optional[str]) -> str:
 def _create_paypal_remote(
     db: Session,
     uid: str,
-    old_pp_id: Optional[str],
-    old_rzp_id: Optional[str],
+    old_pp_id: str | None,
+    old_rzp_id: str | None,
     tier: str,
     cycle: str,
-    origin: Optional[str],
+    origin: str | None,
     *,
     request_salt: str = "",
 ) -> tuple[str, str, str]:
@@ -2097,11 +2097,11 @@ def _grant_paypal_payment(db, user, sale):
     if db.get(PayPalSale, sale_id):
         return
     try:
-        paid_at = datetime.fromisoformat(sale["create_time"].replace("Z", "+00:00"))
+        paid_at = datetime.fromisoformat(sale["create_time"])
         if not paid_at.tzinfo:
             raise ValueError("Missing offset")
-        paid_at = paid_at.astimezone(timezone.utc).replace(tzinfo=None)
-    except (KeyError, AttributeError, ValueError) as exc:
+        paid_at = paid_at.astimezone(UTC).replace(tzinfo=None)
+    except (KeyError, AttributeError, TypeError, ValueError) as exc:
         raise HTTPException(422, "PayPal payment timestamp is invalid.") from exc
     offset = 12 if user.billing_cycle == "yearly" else 1
     year, month = divmod(paid_at.year * 12 + paid_at.month - 1 + offset, 12)
@@ -2827,7 +2827,7 @@ def _list_enabled_regions(creds: dict) -> list:
     return list_enabled_regions(creds, engine_builder=lambda c, r, db=None: _build_aws_engine(c, r))
 
 
-def _notify_critical_security_drift(db: Session, uid: str, role_arn: Optional[str]) -> None:
+def _notify_critical_security_drift(db: Session, uid: str, role_arn: str | None) -> None:
     """Best-effort dispatch to enabled channels when critical security drift appears."""
     try:
         logs = (
@@ -2902,7 +2902,7 @@ def analyze_infrastructure(
     user_id = current_user["uid"]
     creds = _resolve_aws_credentials(db, user_id, request)
 
-    def _app_engine_builder(c: dict, reg: str, db: Optional[Session] = None) -> AWSEngine:
+    def _app_engine_builder(c: dict, reg: str, db: Session | None = None) -> AWSEngine:
         if c.get("role_arn"):
             return AWSEngine(
                 region=reg,
@@ -4020,7 +4020,7 @@ def run_internal_scheduled_scans(
 @app.get("/api/logs/execution")
 def get_execution_logs(
     limit: int = Query(50, ge=1, le=200),
-    connection_id: Optional[int] = Query(None),
+    connection_id: int | None = Query(None),
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_tenant_db),
 ):
@@ -4223,7 +4223,7 @@ def create_alert_config(
 
 @app.get("/api/alerts/config")
 def get_alert_configs(
-    connection_id: Optional[int] = Query(None),
+    connection_id: int | None = Query(None),
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_tenant_db),
 ):
@@ -4433,7 +4433,7 @@ def evaluate_alerts(
 @app.get("/api/alerts/triggered")
 def get_triggered_alerts(
     limit: int = Query(100, ge=1, le=500),
-    connection_id: Optional[int] = Query(None),
+    connection_id: int | None = Query(None),
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_tenant_db),
 ):
@@ -4544,7 +4544,7 @@ def save_action_log(
         log_id = str(uuid.uuid4())
         expires_at = request.expires_at
         if expires_at is not None and expires_at.tzinfo is not None:
-            expires_at = expires_at.astimezone(timezone.utc).replace(tzinfo=None)
+            expires_at = expires_at.astimezone(UTC).replace(tzinfo=None)
         db.add(
             ActionLog(
                 id=log_id,
@@ -4576,7 +4576,7 @@ def save_action_log(
 @app.get("/api/action-logs")
 def get_action_logs(
     limit: int = Query(100, ge=1, le=500),
-    connection_id: Optional[int] = Query(None),
+    connection_id: int | None = Query(None),
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_tenant_db),
 ):
@@ -4679,8 +4679,8 @@ def _deliver_channel_message(
 
 
 def _build_digest_html_and_text(
-    log: Optional[InfrastructureLog],
-    drift: Optional[dict] = None,
+    log: InfrastructureLog | None,
+    drift: dict | None = None,
 ) -> tuple[str, str, str]:
     findings = (log.findings or []) if log and isinstance(log.findings, list) else []
     total_savings = round(
@@ -4730,8 +4730,8 @@ def _build_digest_html_and_text(
 
 def _build_digest_payload(
     channel_type: str,
-    log: Optional[InfrastructureLog],
-    drift: Optional[dict] = None,
+    log: InfrastructureLog | None,
+    drift: dict | None = None,
 ) -> dict:
     findings = (log.findings or []) if log and isinstance(log.findings, list) else []
     total_savings = round(
@@ -4819,7 +4819,7 @@ def _build_digest_payload(
 
 @app.get("/api/integrations/notifications")
 def list_notification_channels(
-    connection_id: Optional[int] = Query(None),
+    connection_id: int | None = Query(None),
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_tenant_db),
 ):
@@ -4949,7 +4949,7 @@ def send_notification_digest(
     return JSONResponse(content=_dispatch_digest(db, uid))
 
 
-def _dispatch_digest(db: Session, uid: str, expected_scan_id: Optional[str] = None) -> dict:
+def _dispatch_digest(db: Session, uid: str, expected_scan_id: str | None = None) -> dict:
     """Deliver scan digest to enabled channels; returns plain dict (no JSONResponse)."""
     logs = _workspace_scans(db, uid, _active_connection(db, uid)).limit(2).all()
     latest_log = logs[0] if logs else None
@@ -4996,7 +4996,7 @@ def _dispatch_digest(db: Session, uid: str, expected_scan_id: Optional[str] = No
     }
 
 
-def _safe_slug(raw: Optional[str]) -> str:
+def _safe_slug(raw: str | None) -> str:
     cleaned = re.sub(r"[^a-z0-9-]+", "-", (raw or "").strip().lower()).strip("-")
     return (cleaned[:64] or "remediation")
 
@@ -5195,8 +5195,8 @@ def _md_cell(val: object) -> str:
 def export_audit_report(
     format: str = Query("json"),
     brand_name: str = Query("Tuff FinOps", min_length=1, max_length=100),
-    logo_url: Optional[str] = Query(None, max_length=512),
-    account_alias: Optional[str] = Query(None, max_length=100),
+    logo_url: str | None = Query(None, max_length=512),
+    account_alias: str | None = Query(None, max_length=100),
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_tenant_db),
 ):
@@ -5211,7 +5211,7 @@ def export_audit_report(
     uid = current_user["uid"]
     _require_feature(db, uid, "audit_reports")
 
-    validated_logo_url: Optional[str] = None
+    validated_logo_url: str | None = None
     if brand_name != "Tuff FinOps" or (logo_url and logo_url.strip()):
         _require_feature(db, uid, "white_label_reports")
     if logo_url and logo_url.strip():

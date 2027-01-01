@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Optional
 
 import httpx
 
@@ -29,7 +28,7 @@ def turnstile_configured() -> bool:
     return bool(_secret_key())
 
 
-def verify_turnstile_token(token: str, remote_ip: Optional[str] = None) -> bool:
+def verify_turnstile_token(token: str, remote_ip: str | None = None) -> bool:
     """Verify a Cloudflare Turnstile token against siteverify.
 
     - Returns ``True`` without a network call only when unconfigured outside

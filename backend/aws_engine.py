@@ -4,8 +4,9 @@ import logging
 import re
 import shlex
 import threading
-from datetime import datetime, timedelta, timezone
-from typing import Any, Iterable, Optional
+from datetime import datetime, timedelta, UTC
+from typing import Any
+from collections.abc import Iterable
 
 import boto3
 from botocore.config import Config
@@ -132,7 +133,7 @@ _SERVICE_ALIASES: dict[str, str] = {
 }
 
 
-def normalize_service_filter(services: Optional[Iterable[str]]) -> Optional[set[str]]:
+def normalize_service_filter(services: Iterable[str] | None) -> set[str] | None:
     """Normalize a requested ``services`` filter into canonical ``SCANNER_GROUPS`` keys."""
     if services is None:
         return None
@@ -683,14 +684,14 @@ def generate_remediation_artifacts(finding: dict) -> dict:
 class AWSEngine:
     def __init__(
         self,
-        aws_access_key: Optional[str] = "",
-        aws_secret_key: Optional[str] = "",
+        aws_access_key: str | None = "",
+        aws_secret_key: str | None = "",
         region: str = "us-east-1",
         role_arn: str = "",
         external_id: str = "",
         session_name: str = "tuff-audit",
         *,
-        region_name: Optional[str] = None,
+        region_name: str | None = None,
         allow_empty_external_id: bool = False,
         db=None,
     ):
@@ -709,9 +710,9 @@ class AWSEngine:
         self._db = db
         self._s3_lock = threading.Lock()
         self._s3_client = None
-        self._s3_buckets_cache: Optional[list[dict]] = None
+        self._s3_buckets_cache: list[dict] | None = None
         self._s3_bucket_regions: dict[str, str] = {}
-        self._scan_cache: Optional[dict[str, Any]] = None
+        self._scan_cache: dict[str, Any] | None = None
         self.region = resolved_region
         self.role_arn = role_arn_clean
         self.external_id = external_id_clean
@@ -821,8 +822,8 @@ class AWSEngine:
             Namespace=namespace,
             MetricName=metric_name,
             Dimensions=dimensions,
-            StartTime=datetime.now(timezone.utc) - timedelta(days=LOOKBACK_DAYS),
-            EndTime=datetime.now(timezone.utc),
+            StartTime=datetime.now(UTC) - timedelta(days=LOOKBACK_DAYS),
+            EndTime=datetime.now(UTC),
             Period=86400,
             Statistics=[statistic],
         )
@@ -890,7 +891,7 @@ class AWSEngine:
                 self._scan_cache["get_metric_data_unavailable"] = True
             return self._fallback_metric_statistics_batch(cw_client, queries)
 
-        end_time = datetime.now(timezone.utc)
+        end_time = datetime.now(UTC)
         start_time = end_time - timedelta(days=lookback_days)
 
         for chunk_start in range(0, len(queries), _CLOUDWATCH_GET_METRIC_DATA_MAX_QUERIES):
@@ -1011,15 +1012,15 @@ class AWSEngine:
         return costs
 
     @staticmethod
-    def _resource_age_hours(timestamp: Optional[datetime]) -> Optional[float]:
+    def _resource_age_hours(timestamp: datetime | None) -> float | None:
         if not timestamp:
             return None
         if timestamp.tzinfo is None:
-            timestamp = timestamp.replace(tzinfo=timezone.utc)
-        return (datetime.now(timezone.utc) - timestamp).total_seconds() / 3600.0
+            timestamp = timestamp.replace(tzinfo=UTC)
+        return (datetime.now(UTC) - timestamp).total_seconds() / 3600.0
 
     @staticmethod
-    def _instance_age_hours(instance: dict) -> Optional[float]:
+    def _instance_age_hours(instance: dict) -> float | None:
         return AWSEngine._resource_age_hours(instance.get("LaunchTime"))
 
     def _asg_instance_ids(self) -> dict[str, str]:
@@ -1312,7 +1313,7 @@ class AWSEngine:
                 volume_type = volume['VolumeType']
                 create_time = volume.get('CreateTime')
 
-                if create_time and (datetime.now(timezone.utc) - create_time).days < MIN_VOLUME_AGE_DAYS:
+                if create_time and (datetime.now(UTC) - create_time).days < MIN_VOLUME_AGE_DAYS:
                     continue
 
                 findings.append({
@@ -2399,13 +2400,13 @@ class AWSEngine:
             if not isinstance(next_token, str) or not next_token:
                 break
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         for snap in snapshots:
             start_time = snap.get("StartTime")
             if not start_time:
                 continue
             if start_time.tzinfo is None:
-                start_time = start_time.replace(tzinfo=timezone.utc)
+                start_time = start_time.replace(tzinfo=UTC)
             age_days = (now - start_time).days
             if age_days < min_age_days:
                 continue
@@ -2758,7 +2759,7 @@ class AWSEngine:
         self,
         group_id: str,
         protocol: str = "",
-        port: Optional[int] = None,
+        port: int | None = None,
         cidr: str = "",
     ) -> str:
         """Revoke overly permissive public ingress rules from a security group.
@@ -3068,7 +3069,7 @@ class AWSEngine:
         """Create a tagged pre-deletion safety snapshot for an EBS volume."""
         if not volume_id:
             raise ValueError("volume_id must not be empty")
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+        timestamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
         snap_name = f"tuff-pre-delete-{volume_id}-{timestamp}"
         resp = self.client("ec2").create_snapshot(
             VolumeId=volume_id,
@@ -3117,7 +3118,7 @@ class AWSEngine:
     ) -> dict:
         """Synthesize a least-privilege IAM policy from CloudTrail events and validate it."""
         cloudtrail = self.client("cloudtrail")
-        end_time = datetime.now(timezone.utc)
+        end_time = datetime.now(UTC)
         start_time = end_time - timedelta(days=lookback_days)
 
         events = []
@@ -3206,7 +3207,7 @@ class AWSEngine:
     def execute_full_scan(
         self,
         include_global: bool = False,
-        services: Optional[Iterable[str]] = None,
+        services: Iterable[str] | None = None,
     ) -> list:
         """Run regional scanners, tolerating individual failures.
 

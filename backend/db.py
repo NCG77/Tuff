@@ -16,7 +16,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 import logging
 import os
 import re
@@ -198,7 +198,7 @@ def utcnow() -> datetime:
     stored is UTC; ``format_datetime`` in app.py re-attaches the zone on the
     way out so clients don't misread the value as local time.
     """
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 class UserSubscription(Base):

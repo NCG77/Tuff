@@ -5,15 +5,15 @@ Revises: 0003_saas_launch_tables
 Create Date: 2026-12-31 00:00:00
 """
 
-from typing import Sequence, Union
+from collections.abc import Sequence
 
 from alembic import op
 import sqlalchemy as sa
 
 revision: str = "0004_scan_schedule_leases"
-down_revision: Union[str, Sequence[str], None] = "0003_saas_launch_tables"
-branch_labels: Union[str, Sequence[str], None] = None
-depends_on: Union[str, Sequence[str], None] = None
+down_revision: str | Sequence[str] | None = "0003_saas_launch_tables"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
 
 
 def _has_column(inspector: sa.Inspector, table: str, column: str) -> bool:
