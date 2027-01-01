@@ -46,6 +46,20 @@ from db import (
     bind_rls_user,
 )
 from redaction import redact_secrets_in_text
+from remediation_service import (
+    RemediationValidationError,
+    SUPPORTED_REMEDIATION_ACTIONS,
+    build_remediation_finding,
+    execute_sync_remediation,
+    run_preflight_checks,
+    validate_retention_days,
+)
+from scan_runner import (
+    entitlements_for,
+    normalize_tier,
+    refund_ai_quota,
+    reserve_ai_quota,
+)
 import security
 from security import verify_mcp_bearer_token
 
@@ -67,34 +81,9 @@ _RESOURCE_ID_PATTERN = re.compile(r"^[A-Za-z0-9/][A-Za-z0-9._\-/]{0,254}$")
 _INSTANCE_TYPE_PATTERN = re.compile(r"^[a-z0-9]+\.[a-z0-9]+$")
 _MIN_LIMIT = 1
 _MAX_LIMIT = 50
-_MAX_RETENTION_DAYS = 3653
-
-# Matches app.py single `ai_explanations_per_month` limit table; legacy "pro" maps to "startup".
-_TIER_AI_LIMITS: Dict[str, int] = {
-    "free": 15,
-    "indie": 10_000,
-    "startup": 50_000,
-    "agency": 200_000,
-}
-_DESTRUCTIVE_ALLOWED_TIERS = frozenset({"startup", "agency", "pro"})
-
-_SUPPORTED_REMEDIATION_ACTIONS = frozenset({
-    "stop_instance",
-    "delete_instance",
-    "delete_volume",
-    "delete_vpc",
-    "stop_rds",
-    "delete_rds",
-    "secure_s3",
-    "scale_instance",
-    "set_log_retention",
-    "release_eip",
-    "delete_nat_gateway",
-    "revoke_sg_ingress",
-})
 
 
-class _ClientSafeError(ValueError):
+class _ClientSafeError(RemediationValidationError):
     """Validation or precondition error whose redacted message is safe to return."""
 
 
@@ -110,16 +99,9 @@ def _is_live_destructive_allowed() -> bool:
     return os.getenv("TUFF_ALLOW_LIVE_DESTRUCTIVE", "false").strip().lower() == "true"
 
 
-def _normalize_tier(raw_tier: Optional[str]) -> str:
-    tier = (raw_tier or "free").strip().lower()
-    if tier == "pro":
-        return "startup"
-    return tier if tier in _TIER_AI_LIMITS else "free"
-
-
 def _sanitize_error(exc: Exception, fallback: str) -> str:
     """Return a client-safe, secret-redacted error message."""
-    if isinstance(exc, (_ClientSafeError, PermissionError, confirmations.ConfirmationError)):
+    if isinstance(exc, (RemediationValidationError, PermissionError, confirmations.ConfirmationError)):
         return redact_secrets_in_text(str(exc))
     return redact_secrets_in_text(fallback)
 
@@ -161,19 +143,13 @@ def _validate_instance_type(instance_type: str) -> str:
 
 def _validate_action(action_type: str) -> str:
     action = (action_type or "").strip().lower()
-    if action not in _SUPPORTED_REMEDIATION_ACTIONS:
+    if action not in SUPPORTED_REMEDIATION_ACTIONS:
         raise _ClientSafeError(f"Unsupported action_type: {action}")
     return action
 
 
 def _validate_retention_days(retention_days: int) -> int:
-    if isinstance(retention_days, bool) or not isinstance(retention_days, int):
-        raise _ClientSafeError("retention_days must be a positive integer.")
-    if retention_days <= 0:
-        raise _ClientSafeError("retention_days must be positive.")
-    if retention_days > _MAX_RETENTION_DAYS:
-        raise _ClientSafeError(f"retention_days must not exceed {_MAX_RETENTION_DAYS}.")
-    return retention_days
+    return validate_retention_days(retention_days)
 
 
 def _validate_limit(limit: int) -> int:
@@ -229,7 +205,7 @@ def _get_tenant_tier(tenant_id: str) -> str:
         )
         if record is None:
             return "free"
-        return _normalize_tier(record.effective_tier)
+        return normalize_tier(record.effective_tier)
     finally:
         db.close()
 
@@ -244,43 +220,21 @@ def _reserve_ai_quota(
 
     Returns ``(reserved_count, month)``. ``reserved_count == 0`` means quota is exhausted.
     """
-    if count <= 0:
-        return 0, _utcnow_naive().strftime("%Y-%m")
-
     month = _utcnow_naive().strftime("%Y-%m")
+    if count <= 0:
+        return 0, month
+
     db = SessionLocal()
     try:
         bind_rls_user(db, tenant_id)
-        record = (
-            db.query(UserSubscription)
-            .filter(UserSubscription.user_id == tenant_id)
-            .with_for_update()
-            .first()
+        return reserve_ai_quota(
+            db,
+            tenant_id,
+            count,
+            month=month,
+            partial=partial,
+            create_if_missing=True,
         )
-        if record is None:
-            record = UserSubscription(
-                user_id=tenant_id,
-                subscription_tier="free",
-                ai_month=month,
-                ai_used=0,
-            )
-            db.add(record)
-            db.flush()
-
-        tier = _normalize_tier(record.effective_tier)
-        monthly_limit = _TIER_AI_LIMITS.get(tier, _TIER_AI_LIMITS["free"])
-        used = int(record.ai_used or 0) if record.ai_month == month else 0
-        remaining = max(0, monthly_limit - used)
-
-        if remaining <= 0 or (not partial and remaining < count):
-            db.rollback()
-            return 0, month
-
-        reserved = min(count, remaining) if partial else count
-        record.ai_month = month
-        record.ai_used = used + reserved
-        db.commit()
-        return reserved, month
     except Exception:
         db.rollback()
         raise
@@ -295,15 +249,7 @@ def _refund_ai_quota(tenant_id: str, month: str, count: int) -> None:
     db = SessionLocal()
     try:
         bind_rls_user(db, tenant_id)
-        record = (
-            db.query(UserSubscription)
-            .filter(UserSubscription.user_id == tenant_id)
-            .with_for_update()
-            .first()
-        )
-        if record is not None and record.ai_month == month:
-            record.ai_used = max(0, int(record.ai_used or 0) - count)
-            db.commit()
+        refund_ai_quota(db, tenant_id, count, month)
     except Exception as exc:
         db.rollback()
         logger.warning("Failed to refund AI quota for tenant: %s", _redact_exc(exc))
@@ -540,48 +486,14 @@ def _build_artifact_finding(
     target_type: str = "t3.micro",
 ) -> Dict[str, Any]:
     """Map an action or finding attributes to the dict expected by generate_remediation_artifacts."""
-    action_map = {
-        "stop_instance": ("ec2", "Idle Instance", {}),
-        "delete_instance": ("ec2", "Stopped Instance", {}),
-        "scale_instance": (
-            "ec2",
-            "Scaling Candidate",
-            {"suggested_type": target_type, "current_instance_type": "<current_type>"},
-        ),
-        "delete_volume": ("ebs_volume", "Unattached Volume", {}),
-        "secure_s3": ("s3_bucket", "Public Access Block Disabled", {}),
-        "stop_rds": ("rds", "Idle Database Instance", {}),
-        "delete_rds": ("rds", "Idle Database Instance", {}),
-        "delete_vpc": ("vpc", "Unused VPC", {}),
-        "set_log_retention": ("cloudwatch_log_group", "Unbounded Log Retention", {}),
-        "release_eip": ("elastic_ip", "Unattached Elastic IP", {"allocation_id": resource_id}),
-        "delete_nat_gateway": ("nat_gateway", "Idle NAT Gateway", {}),
-        "revoke_sg_ingress": ("security_group", "Open Security Group Ingress", {}),
-    }
-    if action and action in action_map:
-        rtype, mapped_issue, metrics = action_map[action]
-        return {
-            "resource_id": resource_id,
-            "resource_type": rtype,
-            "issue": mapped_issue,
-            "region": region,
-            "metrics": metrics,
-        }
-
-    metrics: Dict[str, Any] = {}
-    issue_lower = issue.lower()
-    if resource_type.strip().lower() == "ec2" and (
-        "over-provisioned" in issue_lower or "scaling" in issue_lower
-    ):
-        metrics["suggested_type"] = target_type or "t3.medium"
-        metrics["current_instance_type"] = "<current_type>"
-    return {
-        "resource_id": resource_id,
-        "resource_type": resource_type,
-        "issue": issue,
-        "region": region,
-        "metrics": metrics,
-    }
+    return build_remediation_finding(
+        resource_id=resource_id,
+        action=action,
+        issue=issue,
+        resource_type=resource_type,
+        region=region,
+        target_type=target_type,
+    )
 
 
 def _run_preflight_checks(
@@ -591,38 +503,7 @@ def _run_preflight_checks(
     retention_days: int,
 ) -> None:
     """Validate target existence and safety preconditions without mutating AWS."""
-    if not resource_id or not resource_id.strip():
-        raise _ClientSafeError("resource_id must not be empty.")
-
-    if action in ("stop_instance", "scale_instance"):
-        engine.assert_instance_stoppable(resource_id)
-    elif action == "delete_instance":
-        engine.assert_instance_terminable(resource_id)
-    elif action == "delete_volume":
-        engine.assert_volume_deletable(resource_id)
-    elif action == "stop_rds":
-        engine.assert_rds_stoppable(resource_id)
-    elif action == "delete_rds":
-        pages = engine.client("rds").describe_db_instances(DBInstanceIdentifier=resource_id)
-        databases = pages.get("DBInstances") or []
-        if not databases:
-            raise _ClientSafeError(f"RDS instance {resource_id} not found.")
-        if databases[0].get("DeletionProtection"):
-            raise _ClientSafeError(
-                f"RDS instance {resource_id} has deletion protection enabled."
-            )
-    elif action == "delete_vpc":
-        vpcs = engine.client("ec2").describe_vpcs(VpcIds=[resource_id]).get("Vpcs", [])
-        if not vpcs:
-            raise _ClientSafeError(f"VPC {resource_id} not found.")
-    elif action == "set_log_retention":
-        _validate_retention_days(retention_days)
-    elif action == "revoke_sg_ingress":
-        sgs = engine.client("ec2").describe_security_groups(GroupIds=[resource_id]).get(
-            "SecurityGroups", []
-        )
-        if not sgs:
-            raise _ClientSafeError(f"Security group {resource_id} not found.")
+    run_preflight_checks(engine, action, resource_id, retention_days=retention_days)
 
 
 def _execute_remediation(
@@ -633,62 +514,6 @@ def _execute_remediation(
     retention_days: int,
 ) -> Tuple[str, str]:
     """Execute a validated live remediation action against AWS; returns (message, snapshot_id)."""
-    snapshot_id = ""
-    if action == "stop_instance":
-        engine.assert_instance_stoppable(resource_id)
-        engine.client("ec2").stop_instances(InstanceIds=[resource_id])
-        return f"Stopped idle EC2 instance {resource_id}.", snapshot_id
-
-    if action == "delete_instance":
-        engine.assert_instance_terminable(resource_id)
-        engine.client("ec2").terminate_instances(InstanceIds=[resource_id])
-        return f"Terminated EC2 instance {resource_id}.", snapshot_id
-
-    if action == "delete_volume":
-        engine.assert_volume_deletable(resource_id)
-        snapshot_id = engine.snapshot_volume_before_delete(resource_id) or ""
-        engine.client("ec2").delete_volume(VolumeId=resource_id)
-        suffix = f" (safety snapshot: {snapshot_id})." if snapshot_id else "."
-        return f"Deleted unattached EBS volume {resource_id}{suffix}", snapshot_id
-
-    if action == "delete_vpc":
-        return engine.delete_vpc_safely(resource_id), snapshot_id
-
-    if action == "stop_rds":
-        engine.assert_rds_stoppable(resource_id)
-        engine.client("rds").stop_db_instance(DBInstanceIdentifier=resource_id)
-        return f"Stopped idle RDS instance {resource_id}.", snapshot_id
-
-    if action == "delete_rds":
-        pages = engine.client("rds").describe_db_instances(DBInstanceIdentifier=resource_id)
-        databases = pages.get("DBInstances") or []
-        if not databases:
-            raise _ClientSafeError(f"RDS instance {resource_id} not found.")
-        if databases[0].get("DeletionProtection"):
-            raise _ClientSafeError(
-                f"RDS instance {resource_id} has deletion protection enabled."
-            )
-        safe_prefix = re.sub(r"[^A-Za-z0-9-]", "-", resource_id)[:30].strip("-") or "db"
-        snapshot_id = f"tuff-final-{safe_prefix}-{_utcnow_naive().strftime('%Y%m%d%H%M%S')}"
-        engine.client("rds").delete_db_instance(
-            DBInstanceIdentifier=resource_id,
-            SkipFinalSnapshot=False,
-            FinalDBSnapshotIdentifier=snapshot_id,
-        )
-        return f"Deleted RDS instance {resource_id} after taking final snapshot {snapshot_id}.", snapshot_id
-
-    if action == "secure_s3":
-        engine.client("s3").put_public_access_block(
-            Bucket=resource_id,
-            PublicAccessBlockConfiguration={
-                "BlockPublicAcls": True,
-                "IgnorePublicAcls": True,
-                "BlockPublicPolicy": True,
-                "RestrictPublicBuckets": True,
-            },
-        )
-        return f"Enabled Public Access Block on S3 bucket {resource_id}.", snapshot_id
-
     if action == "scale_instance":
         engine.assert_instance_stoppable(resource_id)
         ec2 = engine.client("ec2")
@@ -701,21 +526,67 @@ def _execute_remediation(
             InstanceId=resource_id, InstanceType={"Value": target_type}
         )
         ec2.start_instances(InstanceIds=[resource_id])
-        return f"Resized instance {resource_id} to {target_type} and restarted it.", snapshot_id
+        return f"Resized instance {resource_id} to {target_type} and restarted it.", ""
 
-    if action == "set_log_retention":
-        return engine.set_log_group_retention(resource_id, retention_days=retention_days), snapshot_id
+    return execute_sync_remediation(
+        engine,
+        action,
+        resource_id,
+        retention_days=retention_days,
+        now_fn=_utcnow_naive,
+    )
 
-    if action == "release_eip":
-        return engine.release_elastic_ip(resource_id), snapshot_id
 
-    if action == "delete_nat_gateway":
-        return engine.delete_nat_gateway(resource_id), snapshot_id
+def _validate_and_build_remediation_inputs(
+    resource_id: str,
+    action_type: str,
+    region: str,
+    target_type: str,
+    retention_days: int,
+) -> Tuple[str, str, str, Optional[str], int, Dict[str, Any]]:
+    """Validate remediation tool inputs and build deterministic CLI/Terraform artifacts."""
+    action = _validate_action(action_type)
+    validated_id = _validate_resource_id(resource_id)
+    validated_region = _validate_region(region)
+    bound_target = _bound_target_type(action, target_type)
+    validated_retention = (
+        _validate_retention_days(retention_days)
+        if action == "set_log_retention"
+        else retention_days
+    )
+    artifacts = generate_remediation_artifacts(
+        _build_artifact_finding(
+            resource_id=validated_id,
+            action=action,
+            region=validated_region,
+            target_type=bound_target or target_type,
+        )
+    )
+    return action, validated_id, validated_region, bound_target, validated_retention, artifacts
 
-    if action == "revoke_sg_ingress":
-        return engine.revoke_security_group_ingress(resource_id), snapshot_id
 
-    raise _ClientSafeError(f"Unsupported action_type: {action}")
+def _resolve_remediation_engine(
+    tenant_id: str,
+    region: str,
+    connection_id: Optional[int] = None,
+) -> Tuple[AWSEngine, str, Optional[int]]:
+    """Resolve the AWS engine, effective region, and connection_id for HTTP or stdio mode."""
+    resolved_conn_id = connection_id
+    resolved_region = region
+    if _is_http_mode():
+        resolved_region, conn_role, conn_ext, resolved_conn_id = _resolve_tenant_aws_connection(
+            tenant_id=tenant_id,
+            region=region,
+            connection_id=connection_id,
+        )
+        engine = AWSEngine(
+            region_name=resolved_region,
+            role_arn=conn_role,
+            external_id=conn_ext,
+        )
+    else:
+        engine = _resolve_aws_engine(resolved_region, connection_id=connection_id)
+    return engine, resolved_region, resolved_conn_id
 
 
 def _check_destructive_gates(action: str, resource_id: str, region: str) -> Optional[Dict[str, Any]]:
@@ -735,7 +606,7 @@ def _check_destructive_gates(action: str, resource_id: str, region: str) -> Opti
 
     tenant_id = _current_tenant_id.get()
     tier = _get_tenant_tier(tenant_id)
-    if tier not in _DESTRUCTIVE_ALLOWED_TIERS:
+    if not entitlements_for(tier)["destructive_remediation"]:
         return {
             "dry_run": False,
             "status": "blocked_tier_required",
@@ -1302,36 +1173,27 @@ def tuff_prepare_remediation(
         return limited
 
     try:
-        action = _validate_action(action_type)
-        validated_id = _validate_resource_id(resource_id)
-        validated_region = _validate_region(region)
-        bound_target = _bound_target_type(action, target_type)
-        validated_retention = _validate_retention_days(retention_days) if action == "set_log_retention" else retention_days
-
-        artifacts = generate_remediation_artifacts(
-            _build_artifact_finding(
-                resource_id=validated_id,
-                action=action,
-                region=validated_region,
-                target_type=bound_target or target_type,
-            )
+        (
+            action,
+            validated_id,
+            validated_region,
+            bound_target,
+            validated_retention,
+            artifacts,
+        ) = _validate_and_build_remediation_inputs(
+            resource_id=resource_id,
+            action_type=action_type,
+            region=region,
+            target_type=target_type,
+            retention_days=retention_days,
         )
 
         tenant_id = _current_tenant_id.get()
-        resolved_conn_id = connection_id
-        if _is_http_mode():
-            validated_region, conn_role, conn_ext, resolved_conn_id = _resolve_tenant_aws_connection(
-                tenant_id=tenant_id,
-                region=validated_region,
-                connection_id=connection_id,
-            )
-            engine = AWSEngine(
-                region_name=validated_region,
-                role_arn=conn_role,
-                external_id=conn_ext,
-            )
-        else:
-            engine = _resolve_aws_engine(validated_region, connection_id=connection_id)
+        engine, validated_region, resolved_conn_id = _resolve_remediation_engine(
+            tenant_id=tenant_id,
+            region=validated_region,
+            connection_id=connection_id,
+        )
 
         _run_preflight_checks(engine, action, validated_id, validated_retention)
 
@@ -1400,19 +1262,19 @@ def tuff_remediate_resource(
         return limited
 
     try:
-        action = _validate_action(action_type)
-        validated_id = _validate_resource_id(resource_id)
-        validated_region = _validate_region(region)
-        bound_target = _bound_target_type(action, target_type)
-        validated_retention = _validate_retention_days(retention_days) if action == "set_log_retention" else retention_days
-
-        artifacts = generate_remediation_artifacts(
-            _build_artifact_finding(
-                resource_id=validated_id,
-                action=action,
-                region=validated_region,
-                target_type=bound_target or target_type,
-            )
+        (
+            action,
+            validated_id,
+            validated_region,
+            bound_target,
+            validated_retention,
+            artifacts,
+        ) = _validate_and_build_remediation_inputs(
+            resource_id=resource_id,
+            action_type=action_type,
+            region=region,
+            target_type=target_type,
+            retention_days=retention_days,
         )
 
         if not dry_run and not ALLOW_WRITE:
@@ -1436,20 +1298,11 @@ def tuff_remediate_resource(
             if gate_error is not None:
                 return gate_error
 
-        resolved_conn_id = connection_id
-        if _is_http_mode():
-            validated_region, conn_role, conn_ext, resolved_conn_id = _resolve_tenant_aws_connection(
-                tenant_id=tenant_id,
-                region=validated_region,
-                connection_id=connection_id,
-            )
-            engine = AWSEngine(
-                region_name=validated_region,
-                role_arn=conn_role,
-                external_id=conn_ext,
-            )
-        else:
-            engine = _resolve_aws_engine(validated_region, connection_id=connection_id)
+        engine, validated_region, resolved_conn_id = _resolve_remediation_engine(
+            tenant_id=tenant_id,
+            region=validated_region,
+            connection_id=connection_id,
+        )
 
         if dry_run:
             _run_preflight_checks(engine, action, validated_id, validated_retention)

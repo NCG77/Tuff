@@ -94,6 +94,13 @@ from egress import (
 )
 from email_service import send_email
 from paypal_billing import PayPalBilling, decimal_amount
+from remediation_service import (
+    RemediationValidationError,
+    SUPPORTED_REMEDIATION_ACTIONS,
+    build_remediation_finding,
+    execute_sync_remediation,
+    run_preflight_checks,
+)
 from scan_runner import (
     MAX_FINDINGS_PER_SCAN,
     TIER_ENTITLEMENTS,
@@ -2989,47 +2996,17 @@ def _build_minimal_finding(finding: dict, analysis: dict) -> dict:
 # ---------------------------------------------------------------------------
 
 
-_ACTION_TO_RESOURCE_META = {
-    "stop_instance": ("EC2", "Idle Instance"),
-    "delete_instance": ("EC2", "Stopped Instance"),
-    "scale_instance": ("EC2", "Scaling Candidate"),
-    "delete_volume": ("EBS_Volume", "Unattached Volume"),
-    "delete_vpc": ("VPC", "Unused VPC"),
-    "stop_rds": ("RDS", "Idle Database Instance"),
-    "delete_rds": ("RDS", "Idle Database Instance"),
-    "secure_s3": ("S3_Bucket", "Public Access Block Disabled"),
-    "revoke_sg_ingress": ("Security_Group", "Overly Permissive Ingress Rule"),
-    "set_log_retention": ("cloudwatch_log_group", "Unbounded Log Retention"),
-    "release_eip": ("elastic_ip", "Unattached Elastic IP"),
-    "delete_nat_gateway": ("nat_gateway", "Idle NAT Gateway"),
-}
-
-
 def _finding_for_execute_request(request: ExecuteRequest) -> dict:
-    res_type, issue = _ACTION_TO_RESOURCE_META.get(
-        request.action_type, ("AWS_Resource", request.action_type)
+    return build_remediation_finding(
+        resource_id=request.resource_id,
+        action=request.action_type,
+        region=request.region,
+        target_type=request.target_type or "t3.micro",
     )
-    metrics = {}
-    if request.action_type == "scale_instance":
-        metrics["suggested_type"] = request.target_type or "t3.micro"
-    return {
-        "resource_id": request.resource_id,
-        "resource_type": res_type,
-        "issue": issue,
-        "region": request.region,
-        "metrics": metrics,
-    }
 
 
 def _run_preflight_check(aws_engine: AWSEngine, action_type: str, resource_id: str) -> None:
-    if action_type in {"stop_instance", "scale_instance"}:
-        aws_engine.assert_instance_stoppable(resource_id)
-    elif action_type == "delete_instance":
-        aws_engine.assert_instance_terminable(resource_id)
-    elif action_type == "delete_volume":
-        aws_engine.assert_volume_deletable(resource_id)
-    elif action_type == "stop_rds":
-        aws_engine.assert_rds_stoppable(resource_id)
+    run_preflight_checks(aws_engine, action_type, resource_id)
 
 
 @app.post("/api/execute/confirm")
@@ -3161,70 +3138,7 @@ def execute_remediation(
                 "timestamp": format_datetime(utcnow()),
             })
 
-        if request.action_type == "stop_instance":
-            aws_engine.assert_instance_stoppable(resource_id)
-            aws_engine.client("ec2").stop_instances(InstanceIds=[resource_id])
-            msg = f"Stopped idle EC2 instance {resource_id}."
-
-        elif request.action_type == "delete_instance":
-            aws_engine.assert_instance_terminable(resource_id)
-            aws_engine.client("ec2").terminate_instances(InstanceIds=[resource_id])
-            msg = f"Terminated EC2 instance {resource_id}."
-
-        elif request.action_type == "delete_volume":
-            aws_engine.assert_volume_deletable(resource_id)
-            snapshot_id = aws_engine.snapshot_volume_before_delete(resource_id)
-            aws_engine.client("ec2").delete_volume(VolumeId=resource_id)
-            msg = (
-                f"Created safety snapshot {snapshot_id} and deleted "
-                f"unattached EBS volume {resource_id}."
-            )
-
-        elif request.action_type == "delete_vpc":
-            msg = aws_engine.delete_vpc_safely(resource_id)
-
-        elif request.action_type == "stop_rds":
-            aws_engine.assert_rds_stoppable(resource_id)
-            aws_engine.client("rds").stop_db_instance(DBInstanceIdentifier=resource_id)
-            msg = f"Stopped idle RDS instance {resource_id}. Storage is still billed while stopped."
-
-        elif request.action_type == "delete_rds":
-            pages = aws_engine.client("rds").describe_db_instances(DBInstanceIdentifier=resource_id)
-            databases = pages.get("DBInstances") or []
-            if databases and databases[0].get("DeletionProtection"):
-                raise RuntimeError(
-                    f"RDS {resource_id} has deletion protection enabled. "
-                    "Disable it in AWS, then retry."
-                )
-            snapshot_id = f"tuff-final-{resource_id[:30]}-{utcnow().strftime('%Y%m%d%H%M%S')}"
-            aws_engine.client("rds").delete_db_instance(
-                DBInstanceIdentifier=resource_id,
-                SkipFinalSnapshot=False,
-                FinalDBSnapshotIdentifier=snapshot_id,
-            )
-            msg = f"Deleted RDS instance {resource_id} after taking final snapshot {snapshot_id}."
-
-        elif request.action_type == "secure_s3":
-            aws_engine.client("s3").put_public_access_block(
-                Bucket=resource_id,
-                PublicAccessBlockConfiguration={
-                    "BlockPublicAcls": True,
-                    "IgnorePublicAcls": True,
-                    "BlockPublicPolicy": True,
-                    "RestrictPublicBuckets": True,
-                },
-            )
-            msg = f"Enabled Public Access Block on S3 bucket {resource_id}."
-
-        elif request.action_type == "revoke_sg_ingress":
-            result = aws_engine.revoke_security_group_ingress(resource_id)
-            msg = (
-                result
-                if isinstance(result, str) and result
-                else f"Revoked overly permissive ingress rules on security group {resource_id}."
-            )
-
-        elif request.action_type == "scale_instance":
+        if request.action_type == "scale_instance":
             aws_engine.assert_instance_stoppable(resource_id)
             ec2 = aws_engine.client("ec2")
             target_type = request.target_type or "t3.micro"
@@ -3261,17 +3175,15 @@ def execute_remediation(
                 },
             )
 
-        elif request.action_type == "set_log_retention":
-            msg = aws_engine.set_log_group_retention(resource_id)
-
-        elif request.action_type == "release_eip":
-            msg = aws_engine.release_elastic_ip(resource_id)
-
-        elif request.action_type == "delete_nat_gateway":
-            msg = aws_engine.delete_nat_gateway(resource_id)
-
-        else:  # pragma: no cover - the request model already rejects these
+        if request.action_type not in SUPPORTED_REMEDIATION_ACTIONS:  # pragma: no cover - the request model already rejects these
             raise HTTPException(status_code=400, detail="Unsupported action.")
+
+        msg, snapshot_id = execute_sync_remediation(
+            aws_engine,
+            request.action_type,
+            resource_id,
+            now_fn=utcnow,
+        )
 
         logger.info("Execution successful: %s", msg)
 
@@ -3281,7 +3193,12 @@ def execute_remediation(
             role_arn=creds.get("role_arn") or None,
             resource_id=resource_id,
             action_type=request.action_type,
-            result={"status": "success", "message": msg, "timestamp": format_datetime(utcnow())},
+            result={
+                "status": "success",
+                "message": msg,
+                "timestamp": format_datetime(utcnow()),
+                **({"snapshot_id": snapshot_id} if snapshot_id else {}),
+            },
             execution_status="success",
         )
         db.add(exec_log)
@@ -3301,7 +3218,7 @@ def execute_remediation(
         logger.exception("Execution failed on resource %s", request.resource_id)
         _safe_rollback(db)
 
-        if isinstance(e, RuntimeError) and "deletion protection" in str(e).lower():
+        if isinstance(e, (RuntimeError, RemediationValidationError)) and "deletion protection" in str(e).lower():
             user_message = (
                 "This database has deletion protection turned on in AWS. "
                 "Turn it off in your AWS console first, then try again."
