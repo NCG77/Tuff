@@ -147,3 +147,63 @@ jobs:
           FIREBASE_PROJECT_ID: ci-placeholder
           TEST_POSTGRES_URL: postgresql+psycopg://postgres:ci_postgres_password@localhost:5432/tuff_ci
         run: pytest backend/tests/test_rls_postgres.py
+
+  backend-docker:
+    name: Backend (Docker Build & Smoke Test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build backend Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: backend
+          file: backend/Dockerfile
+          tags: tuff-backend:ci
+          load: true
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test /api/health/live in container
+        run: |
+          set -euo pipefail
+
+          docker run -d \
+            --name tuff-backend-smoke \
+            -p 127.0.0.1:8000:8000 \
+            -e ENVIRONMENT=test \
+            -e FIREBASE_PROJECT_ID=ci-placeholder \
+            tuff-backend:ci
+
+          for attempt in $(seq 1 30); do
+            if [ "$(docker inspect -f '{{.State.Running}}' tuff-backend-smoke 2>/dev/null || echo false)" != "true" ]; then
+              echo "Backend container exited unexpectedly before passing health check."
+              docker logs tuff-backend-smoke || true
+              exit 1
+            fi
+
+            response="$(curl -sS -w '\n%{http_code}' http://127.0.0.1:8000/api/health/live 2>/dev/null || true)"
+            status_code="$(printf '%s\n' "$response" | tail -n1)"
+            body="$(printf '%s\n' "$response" | sed '$d')"
+
+            if [ "$status_code" = "200" ] && [ "$body" = '{"status":"ok"}' ]; then
+              echo "Health check passed on attempt ${attempt}: HTTP ${status_code} ${body}"
+              exit 0
+            fi
+
+            sleep 1
+          done
+
+          echo "Timed out waiting for /api/health/live (last status=${status_code:-none}, body=${body:-empty})."
+          docker logs tuff-backend-smoke || true
+          exit 1
+
+      - name: Clean up smoke test container
+        if: always()
+        run: docker rm -f tuff-backend-smoke >/dev/null 2>&1 || true
