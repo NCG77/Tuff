@@ -444,6 +444,185 @@ class TestScanFunctions:
         assert findings[0]["issue"] == "Unused VPC"
         assert findings[0]["severity"] == "medium"
 
+    def test_scan_vpc_short_circuits_on_active_eni(self, mock_engine):
+        mock_ec2 = MagicMock()
+        vpc = {"VpcId": "vpc-active-eni", "IsDefault": False}
+        paginator = MagicMock()
+        paginator.paginate.return_value = [{"Vpcs": [vpc]}]
+        mock_ec2.get_paginator.return_value = paginator
+
+        mock_ec2.describe_network_interfaces.return_value = {
+            "NetworkInterfaces": [{"NetworkInterfaceId": "eni-123"}]
+        }
+        mock_engine.client = MagicMock(return_value=mock_ec2)
+
+        findings = mock_engine.scan_vpc()
+        assert findings == []
+        mock_ec2.describe_network_interfaces.assert_called_once_with(
+            Filters=[{"Name": "vpc-id", "Values": ["vpc-active-eni"]}]
+        )
+        for unused_describe in (
+            mock_ec2.describe_nat_gateways,
+            mock_ec2.describe_subnets,
+            mock_ec2.describe_internet_gateways,
+            mock_ec2.describe_egress_only_internet_gateways,
+            mock_ec2.describe_route_tables,
+            mock_ec2.describe_security_groups,
+            mock_ec2.describe_network_acls,
+            mock_ec2.describe_vpc_endpoints,
+            mock_ec2.describe_vpc_peering_connections,
+            mock_ec2.describe_vpn_gateways,
+        ):
+            unused_describe.assert_not_called()
+
+        # Verify early-return dictionary keeps the same shape as full inventory
+        inventory = mock_engine._vpc_dependency_inventory(
+            mock_ec2, "vpc-active-eni", stop_if_active=True
+        )
+        assert inventory["eni_count"] == 1
+        assert inventory["nat_gateway_count"] == 0
+        assert inventory["subnet_count"] == 0
+        assert inventory["hard_blockers"] == ["1 network interface(s)"]
+        assert inventory["cleanup_items"] == []
+        assert inventory["route_tables"] == []
+
+    def test_scan_vpc_short_circuits_on_active_nat_gateway(self, mock_engine):
+        mock_ec2 = MagicMock()
+        vpc = {"VpcId": "vpc-active-nat", "IsDefault": False}
+        paginator = MagicMock()
+        paginator.paginate.return_value = [{"Vpcs": [vpc]}]
+        mock_ec2.get_paginator.return_value = paginator
+
+        mock_ec2.describe_network_interfaces.return_value = {"NetworkInterfaces": []}
+        mock_ec2.describe_nat_gateways.return_value = {
+            "NatGateways": [{"NatGatewayId": "nat-123", "State": "available"}]
+        }
+        mock_engine.client = MagicMock(return_value=mock_ec2)
+
+        findings = mock_engine.scan_vpc()
+        assert findings == []
+        mock_ec2.describe_network_interfaces.assert_called_once_with(
+            Filters=[{"Name": "vpc-id", "Values": ["vpc-active-nat"]}]
+        )
+        mock_ec2.describe_nat_gateways.assert_called_once_with(
+            Filters=[{"Name": "vpc-id", "Values": ["vpc-active-nat"]}]
+        )
+        for unused_describe in (
+            mock_ec2.describe_subnets,
+            mock_ec2.describe_internet_gateways,
+            mock_ec2.describe_egress_only_internet_gateways,
+            mock_ec2.describe_route_tables,
+            mock_ec2.describe_security_groups,
+            mock_ec2.describe_network_acls,
+            mock_ec2.describe_vpc_endpoints,
+            mock_ec2.describe_vpc_peering_connections,
+            mock_ec2.describe_vpn_gateways,
+        ):
+            unused_describe.assert_not_called()
+
+    def test_scan_vpc_does_not_short_circuit_on_deleted_nat_gateway(self, mock_engine):
+        mock_ec2 = MagicMock()
+        vpc = {"VpcId": "vpc-deleted-nat", "IsDefault": False}
+        paginator = MagicMock()
+        paginator.paginate.return_value = [{"Vpcs": [vpc]}]
+        mock_ec2.get_paginator.return_value = paginator
+
+        mock_ec2.describe_network_interfaces.return_value = {"NetworkInterfaces": []}
+        mock_ec2.describe_nat_gateways.return_value = {
+            "NatGateways": [
+                {"NatGatewayId": "nat-del1", "State": "deleted"},
+                {"NatGatewayId": "nat-del2", "State": "deleting"},
+            ]
+        }
+        for describe in (
+            mock_ec2.describe_subnets,
+            mock_ec2.describe_internet_gateways,
+            mock_ec2.describe_egress_only_internet_gateways,
+            mock_ec2.describe_route_tables,
+            mock_ec2.describe_security_groups,
+            mock_ec2.describe_network_acls,
+            mock_ec2.describe_vpc_endpoints,
+            mock_ec2.describe_vpc_peering_connections,
+            mock_ec2.describe_vpn_gateways,
+        ):
+            describe.return_value = {}
+        mock_engine.client = MagicMock(return_value=mock_ec2)
+
+        findings = mock_engine.scan_vpc()
+        assert len(findings) == 1
+        assert findings[0]["resource_id"] == "vpc-deleted-nat"
+        mock_ec2.describe_subnets.assert_called_once()
+        mock_ec2.describe_vpn_gateways.assert_called_once()
+
+    def test_scan_vpc_client_error_falls_through_safely(self, mock_engine):
+        mock_ec2 = MagicMock()
+        vpc = {"VpcId": "vpc-err", "IsDefault": False}
+        paginator = MagicMock()
+        paginator.paginate.return_value = [{"Vpcs": [vpc]}]
+        mock_ec2.get_paginator.return_value = paginator
+
+        client_err = ClientError(
+            {"Error": {"Code": "UnauthorizedOperation", "Message": "Access denied"}},
+            "DescribeNetworkInterfaces",
+        )
+        mock_ec2.describe_network_interfaces.side_effect = client_err
+        mock_ec2.describe_nat_gateways.side_effect = client_err
+        for describe in (
+            mock_ec2.describe_subnets,
+            mock_ec2.describe_internet_gateways,
+            mock_ec2.describe_egress_only_internet_gateways,
+            mock_ec2.describe_route_tables,
+            mock_ec2.describe_security_groups,
+            mock_ec2.describe_network_acls,
+            mock_ec2.describe_vpc_endpoints,
+            mock_ec2.describe_vpc_peering_connections,
+            mock_ec2.describe_vpn_gateways,
+        ):
+            describe.return_value = {}
+        mock_engine.client = MagicMock(return_value=mock_ec2)
+
+        findings = mock_engine.scan_vpc()
+        assert len(findings) == 1
+        assert findings[0]["resource_id"] == "vpc-err"
+        mock_ec2.describe_subnets.assert_called_once()
+
+    def test_delete_vpc_safely_collects_full_inventory_when_active(self, mock_engine):
+        mock_ec2 = MagicMock()
+        mock_ec2.describe_vpcs.return_value = {
+            "Vpcs": [{"VpcId": "vpc-full", "IsDefault": False}]
+        }
+        mock_ec2.describe_network_interfaces.return_value = {
+            "NetworkInterfaces": [{"NetworkInterfaceId": "eni-1"}]
+        }
+        mock_ec2.describe_nat_gateways.return_value = {
+            "NatGateways": [{"NatGatewayId": "nat-1", "State": "available"}]
+        }
+        mock_ec2.describe_vpc_endpoints.return_value = {
+            "VpcEndpoints": [{"VpcEndpointId": "vpce-1"}]
+        }
+        for describe in (
+            mock_ec2.describe_subnets,
+            mock_ec2.describe_internet_gateways,
+            mock_ec2.describe_egress_only_internet_gateways,
+            mock_ec2.describe_route_tables,
+            mock_ec2.describe_security_groups,
+            mock_ec2.describe_network_acls,
+            mock_ec2.describe_vpc_peering_connections,
+            mock_ec2.describe_vpn_gateways,
+        ):
+            describe.return_value = {}
+        mock_engine.client = MagicMock(return_value=mock_ec2)
+
+        with pytest.raises(RuntimeError) as exc_info:
+            mock_engine.delete_vpc_safely("vpc-full")
+
+        msg = str(exc_info.value)
+        assert "1 network interface(s)" in msg
+        assert "1 NAT gateway(s)" in msg
+        assert "1 VPC endpoint(s)" in msg
+        mock_ec2.describe_vpc_endpoints.assert_called_once()
+        mock_ec2.describe_vpn_gateways.assert_called_once()
+
     def test_scan_scaling_candidates(self, mock_engine):
         mock_ec2 = MagicMock()
         mock_cw = MagicMock()
