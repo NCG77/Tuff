@@ -115,7 +115,7 @@ Loads dashboard slices in a single authenticated database session.
 - `alerts_limit` *(integer, default: `100`, range `1..500`)*
 
 **Slice Payloads:**
-- `profile` — `tier`, `credits`, `user_id`, `ai_remaining`, `credits_per_finding`, `entitlements`, and `aws_accounts_count`.
+- `profile` — `tier`, `credits`, `user_id`, `ai_remaining`, `credits_per_finding`, `entitlements`, `aws_accounts_count`, and `active_aws_connection` (`{ id, role_arn, region, account_alias }` or `null` when no AWS role is configured).
 - `alerts` — `{ configs: [...], triggered: [...] }`.
 - `logs` — Recent `ActionLog` entries (up to `logs_limit`).
 - `latest_scan` — Latest `completed` or `partial` `InfrastructureLog` (`scan_id`, `region`, `findings_count`, `findings`, `status`, `timestamp`), or `null` if none exist.
